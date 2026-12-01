@@ -237,10 +237,82 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, policy, targe
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-@pytest.mark.parametrize("policy", ["conservative", "ordered"])
-def test_torch_compile_long_softmax(policy, target, execution_backend, monkeypatch):
+@pytest.mark.parametrize(
+    "rows,columns,dim,keepdim,dtype,policy",
+    [
+        (33, 33, 1, False, torch.float16, "ordered"),
+        (7, 7, -2, True, torch.bfloat16, "conservative"),
+        (7, 7, 1, False, torch.float32, "ordered"),
+        (16385, 7, -2, True, torch.float32, "ordered"),
+        (16385, 7, 1, False, torch.float16, "conservative"),
+        (32769, 9, 1, False, torch.bfloat16, "ordered"),
+        (1, 7, -2, True, torch.float32, "conservative"),
+    ],
+)
+def test_torch_compile_middle_axis_reductions(rows, columns, dim, keepdim, dtype, policy, target, execution_backend, monkeypatch):
     def model(x):
-        return x.softmax(-1)
+        return x.sum(dim, keepdim=keepdim), x.mean(dim, keepdim=keepdim), x.amax(dim, keepdim=keepdim)
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+
+    # The only contribution is in the last row of batch 1, at column 3.
+    sparse = torch.zeros((2, rows, columns), dtype=dtype, device="npu")
+    sparse[1, -1, 3] = 7
+    first_outputs = compiled(sparse)
+    for result, value in zip(first_outputs, (7, 7 / rows, 7), strict=True):
+        expected = torch.zeros((2, columns), dtype=dtype)
+        expected[1, 3] = value
+        torch.testing.assert_close(result.cpu(), expected.unsqueeze(1) if keepdim else expected, atol=0, rtol=2 * torch.finfo(dtype).eps)
+    if rows == 1:
+        pointers = {t.untyped_storage().data_ptr() for t in (sparse, *first_outputs)}
+        assert len(pointers) == 4
+
+    # Rows and columns have different values even when their extents coincide.
+    x = torch.arange(columns, dtype=dtype).repeat(2, rows, 1)
+    x[1].neg_()
+    x[0, ::3] += 1
+    x[0, 0, 0], x[0, :, 1], x[0, -1, 2] = float("nan"), float("-inf"), float("inf")
+    x[1, :, 1], x[1, -1, 1] = -0.0, 0.0
+    x[1, :, 2], x[1, 0, 2] = 0.0, -0.0
+    x[1, :, 4], x[1, -1, 4] = -8, -3
+    x[1, :, 5], x[1, 0, 5], x[1, -1, 5] = 0.0, 8, -8
+    if dtype == torch.float32:
+        # Two signs of the smallest subnormal and values near the normal boundary.
+        boundary_bits = torch.tensor([1, -0x7FFFFFFF, 0x007FFFFF, 0x00800001], dtype=torch.int32)
+        x[0, :, 3:7] = boundary_bits.view(torch.float32)
+        x[1, :, 6], x[1, -1, 6] = 0, torch.finfo(dtype).tiny
+    all_negative_zero = ((x == 0) & x.signbit()).all(dim, keepdim=keepdim)
+    x = x.to("npu")
+    for op, actual, expected in zip(("sum", "mean", "amax"), compiled(x), model(x), strict=True):
+        actual, expected = actual.cpu(), expected.cpu()
+        torch.testing.assert_close(actual, expected, equal_nan=True, atol=0, rtol=2 * torch.finfo(dtype).eps)
+        if dtype == torch.float32 and op == "mean":
+            assert torch.equal(actual.reshape(2, columns)[0, 3:5].view(torch.int32), boundary_bits[:2])
+        zeros = expected == 0
+        if op != "amax" and rows > 1:
+            # CANN's sum and mean may preserve -0 for an all-negative-zero column.
+            zeros &= ~(all_negative_zero & expected.signbit())
+        assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit()), op
+    if rows == 1:
+        for result in first_outputs:
+            torch.testing.assert_close(result, sparse if keepdim else sparse.squeeze(1))
+
+    rules = {"middle_axis_max", "middle_axis_sum"}
+    if rows > 1:  # A singleton mean divides by one and lowers to a sum.
+        rules.add("middle_axis_mean")
+    _assert_reduction_kernels(reports, kernels, execution_backend, rules)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("dim", [-1, -2], ids=["last_axis", "middle_axis"])
+def test_torch_compile_long_softmax(dim, policy, target, execution_backend, monkeypatch):
+    def model(x):
+        return x.softmax(dim)
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
@@ -248,14 +320,21 @@ def test_torch_compile_long_softmax(policy, target, execution_backend, monkeypat
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     x = torch.linspace(-3, 3, 16385, dtype=torch.float32).repeat(2, 1)
-    x[1].fill_(float("-inf"))
+    if dim == -2:
+        x = torch.stack((x, -x, 0.5 * x), dim=-1)
+        all_inf = (1, slice(None), 0)
+        prefix = "middle_axis"
+    else:
+        all_inf = (1, slice(None))
+        prefix = "last_axis"
+    x[all_inf].fill_(float("-inf"))
     x = x.to("npu")
     for values in (torch.ones_like(x), x):
         actual = compiled(values).cpu()
         expected = model(values).cpu()
         torch.testing.assert_close(actual, expected, equal_nan=True, rtol=2e-6, atol=0)
-    assert actual[1].isnan().all()
-    _assert_reduction_kernels(reports, kernels, execution_backend, {"last_axis_max", "last_axis_sum"})
+    assert actual[all_inf].isnan().all()
+    _assert_reduction_kernels(reports, kernels, execution_backend, {f"{prefix}_max", f"{prefix}_sum"})
 
 
 @tilelang.testing.requires_ascend

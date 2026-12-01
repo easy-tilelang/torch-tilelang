@@ -32,18 +32,19 @@ def _compile(program, target, execution_backend):
     return kernel
 
 
-def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False):
+def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False, dim=-1):
     source = te.placeholder(shape, dtype=dtype, name="input")
-    axis = te.reduce_axis((0, shape[-1]), name="k")
-    out_shape = (*shape[:-1], 1) if keepdims else shape[:-1]
+    dim %= len(shape)
+    axis = te.reduce_axis((0, shape[dim]), name="k")
+    out_shape = shape[:dim] + ((1,) if keepdims else ()) + shape[dim + 1:]
 
     def expression(*indices):
-        index = indices[:-1] if keepdims else indices
-        return (te.max if op == "max" else te.sum)(source[(*index, axis)], axis=axis)
+        index = (*indices[:dim], axis, *indices[dim + int(keepdims):])
+        return (te.max if op == "max" else te.sum)(source[index], axis=axis)
 
     reduced = te.compute(out_shape, expression, name="reduced")
     output = (
-        te.compute(out_shape, lambda *indices: reduced[indices] / tirx.const(shape[-1], dtype), name="mean") if op == "mean" else reduced
+        te.compute(out_shape, lambda *indices: reduced[indices] / tirx.const(shape[dim], dtype), name="mean") if op == "mean" else reduced
     )
     return te.create_prim_func([source, output])
 
@@ -101,11 +102,58 @@ def test_last_axis_reduction_codegen(op, target):
         assert "asc_vf_call" in source
 
 
-def test_non_last_axis_reduction_is_not_misidentified():
-    source = te.placeholder((64, 128), dtype="float32")
-    axis = te.reduce_axis((0, 64), "k")
-    output = te.compute((128,), lambda i: te.sum(source[axis, i], axis=axis))
+@pytest.mark.parametrize("shape,dim", [((64, 128), 0), ((5, 5, 5), 0), ((2, 5, 5, 5), 2)])
+def test_unsupported_reduction_axis_is_not_misidentified(shape, dim):
+    assert try_schedule_reduction(reduction_program(shape=shape, dim=dim)) is None
+
+
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [((2, 7, 7), 1, False), ((2, 7, 7), 1, True), ((2, 7, 7), 2, False), ((2, 1, 7), 1, True), ((1, 7, 1), 1, False)],
+)
+def test_reduction_rule_follows_legalized_input_indices(shape, dim, keepdim):
+    import torch
+
+    gm = torch.fx.symbolic_trace(lambda x: (x.sum(dim, keepdim), x.mean(dim, keepdim), x.amax(dim, keepdim)))
+    mod = fx_to_relax(gm, (torch.empty(shape, device="meta"),))
+    rules = set()
+    for func in mod.functions.values():
+        if isinstance(func, tirx.PrimFunc):
+            scheduled = try_schedule_reduction(func)
+            assert scheduled is not None
+            rules.add(str(scheduled.attrs["tl.graph_schedule"]))
+    prefix = "middle_axis_" if dim == 1 else "last_axis_"
+    # Legalization simplifies division by one in a singleton mean.
+    ops = ("sum", "max") if shape[dim] == 1 else ("sum", "mean", "max")
+    assert rules == {prefix + op for op in ops}
+
+
+@pytest.mark.parametrize("transpose_input", [False, True], ids=["output", "input"])
+def test_middle_axis_reduction_rejects_permuted_spatial_indices(transpose_input):
+    source = te.placeholder((5, 5, 5), dtype="float32")
+    axis = te.reduce_axis((0, 5), "m")
+    reduced = te.compute((5, 5), lambda b, n: te.sum(source[n, axis, b] if transpose_input else source[b, axis, n], axis=axis))
+    output = reduced if transpose_input else te.compute((5, 5), lambda b, n: reduced[n, b] / 5)
     assert try_schedule_reduction(te.create_prim_func([source, output])) is None
+
+
+def test_middle_axis_reduction_requires_complete_axis():
+    source = te.placeholder((2, 7, 5), dtype="float32")
+    axis = te.reduce_axis((0, 6), "m")
+    output = te.compute((2, 5), lambda b, n: te.sum(source[b, axis, n], axis=axis))
+    assert try_schedule_reduction(te.create_prim_func([source, output])) is None
+
+
+def test_middle_axis_reduction_rejects_repeated_updates():
+    program = reduction_program(shape=(2, 7, 5), dim=1)
+    reduction = next(node for node in nodes(program, tirx.SBlockRealize) if node.block.init is not None)
+
+    def repeat(node):
+        if node.same_as(reduction):
+            return tirx.For(tirx.Var("duplicate", "int32"), 0, 2, tirx.ForKind.SERIAL, node)
+
+    body = tirx.stmt_functor.ir_transform(program.body, None, repeat, ["tirx.SBlockRealize"])
+    assert try_schedule_reduction(program.with_body(body)) is None
 
 
 @pytest.mark.parametrize("op", ["sum", "mean", "max"])
@@ -118,13 +166,24 @@ def test_large_reduction_schedules_bounded_parallel_loops(op):
 
 
 @pytest.mark.parametrize("target", _TARGETS)
-@pytest.mark.parametrize("shape,op", [((1, 2**31 - 1), "sum"), ((1, 2**31 - 1), "max"), ((2**31 - 1, 1), "sum")])
-def test_large_reduction_codegen_at_int32_limit(shape, op, target):
+@pytest.mark.parametrize(
+    "shape,op,dim",
+    [
+        ((1, 2**31 - 1), "sum", -1),
+        ((1, 2**31 - 1), "max", -1),
+        ((2**31 - 1, 1), "sum", -1),
+        ((1, 2**31 - 1, 1), "sum", 1),
+        ((1, 2, 2**30 - 1), "max", 1),
+        ((1, 2**30 - 1, 2), "mean", 1),
+    ],
+)
+def test_large_reduction_codegen_at_int32_limit(shape, op, dim, target):
     # Rounding a row to whole chunks or the row count to whole core groups
     # can produce a loop domain larger than signed int32.
     config = GraphConfig(target=target, num_cores=31)
-    scheduled = try_schedule_reduction(reduction_program(op, shape=shape, dtype="float32"), config)
+    scheduled = try_schedule_reduction(reduction_program(op, shape=shape, dtype="float32", dim=dim), config)
     assert scheduled is not None
+    assert scheduled.attrs["tl.graph_schedule"] == ("middle_axis_" if dim == 1 else "last_axis_") + op
     assert lower_for_source(scheduled, config).kernel_source
 
 

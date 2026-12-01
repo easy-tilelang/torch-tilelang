@@ -14,6 +14,7 @@ from .fx_ops import function_name, native_function_reason
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
 _BINARY_ARITHMETIC = {"add", "sub", "subtract", "mul", "multiply", "div", "divide", "truediv", "true_divide"}
+_REDUCTIONS = {"sum", "mean", "amax", "softmax"}
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
-    if (not node.args and name not in {"silu", "rms_norm"}) or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2):
+    if (
+        (not node.args and name not in _REDUCTIONS | {"silu", "rms_norm"})
+        or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2)
+    ):
         return "TileLang requires tensor operands passed positionally"
     if node.kwargs.get("rounding_mode") is not None:
         return "native division rounding mode"
@@ -89,7 +93,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             size % 16 for size in (*lhs.shape, *rhs.shape)
         ):
             return "GEMM requires matching fp16/bf16 matrices and M/N/K divisible by 16"
-    if name in {"sum", "mean", "amax", "softmax"}:
+    if name in _REDUCTIONS:
         x = inputs[0]
         if name == "softmax" and len(node.args) > 2:
             return "native softmax with additional positional arguments"
@@ -101,8 +105,9 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             dim = dim[0]
         if dim is None and x.ndim == 1 and name != "softmax":
             dim = 0
-        if x.ndim == 0 or type(dim) is not int or dim not in (-1, x.ndim - 1):
-            return "only complete final-axis reductions are scheduled"
+        supported_axes = (-2, -1, 1, 2) if x.ndim == 3 else (-1, x.ndim - 1)
+        if x.ndim == 0 or type(dim) is not int or dim not in supported_axes:
+            return "only the final axis or the middle axis of a rank-3 tensor is scheduled"
         if x.numel() > 2**31 - 1:
             return "reduction input exceeds the signed 32-bit element limit"
 

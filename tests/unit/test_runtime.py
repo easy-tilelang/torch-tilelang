@@ -320,6 +320,56 @@ def test_frontend_honors_explicit_reduction_dtype():
     torch.testing.assert_close(runner(x), x.sum(-1, dtype=torch.float32))
 
 
+def test_ordered_middle_axis_accepts_keyword_inputs(monkeypatch):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def model(x):
+        return (
+            torch.sum(input=x, dim=(1,), dtype=torch.float32),
+            torch.ops.aten.mean.dim(self=x, dim=[-2], keepdim=True),
+            torch.amax(input=x, dim=1),
+            torch.softmax(input=x, dim=-2, dtype=torch.float32),
+        )
+
+    x = torch.ones(2, 3, 5, dtype=torch.float16)
+    gm = torch.fx.symbolic_trace(model)
+    FakeTensorProp(gm).propagate(x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, (x,))
+    assert len(run.graph_report.partitions) == 1 and not run.graph_report.native_nodes
+    outputs = fx_to_relax(gm, (x,))["main"].ret_struct_info.fields
+    for info, expected in zip(outputs, model(x), strict=True):
+        assert tuple(map(int, info.shape.values)) == tuple(expected.shape)
+        assert info.dtype == str(expected.dtype).removeprefix("torch.")
+
+
+@pytest.mark.parametrize("softmax", [
+    lambda x: torch.softmax(x, 1, torch.float32), lambda x: torch.nn.functional.softmax(x, 1, 3, torch.float32),
+])
+def test_middle_axis_softmax_positional_dtype(softmax):
+    x = torch.ones(2, 3, 5, dtype=torch.float16)
+    gm = torch.fx.symbolic_trace(softmax)
+    assert fx_to_relax(gm, (x,))["main"].ret_struct_info.dtype == "float32"
+
+
+def test_implicit_functional_softmax_on_rank_three_reduces_batch():
+    gm = torch.fx.symbolic_trace(lambda x: torch.nn.functional.softmax(input=x))
+    mod = fx_to_relax(gm, (torch.empty((2, 3, 5), device="meta"),))
+    shapes = {
+        symbol.name_hint: tuple(map(int, func.buffer_map[func.params[-1]].shape))
+        for symbol, func in mod.functions.items() if symbol.name_hint in ("max", "sum")
+    }
+    assert shapes == {"max": (1, 3, 5), "sum": (1, 3, 5)}
+
+
+@pytest.mark.parametrize("shape,dim", [((2, 3, 5), 0), ((2, 3, 5), (1, 2)), ((2, 3), 0), ((1, 2, 3, 5), -2)])
+def test_ordered_keeps_other_reduction_axes_native(monkeypatch, shape, dim):
+    x = torch.empty(shape)
+    gm = _trace_ordered(lambda x: x.sum(dim=dim), x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(gm, (x,))
+    (native,) = run.graph_report.native_nodes
+    assert not run.graph_report.partitions and "axis" in native.reason
+
+
 @pytest.mark.parametrize(
     "model",
     [lambda x: x.sum(-1, dtype=torch.float16), lambda x: x.softmax(-1, dtype=torch.float16)],

@@ -238,7 +238,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd>完整末轴的 <code>sum</code>、<code>mean</code>、<code>amax</code> 支持长行，每块最多 16384 个元素。Softmax 和单末轴的标准 <code>nn.RMSNorm</code> 复用长行归约。RMSNorm 支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 支持完整末轴及三维输入的中间轴，归约每块最多 16384 个元素。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -301,9 +301,9 @@
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/ordered.py">有序分区限制</a></dd>
         </div>
         <div>
-          <dt>末轴归约与 Softmax</dt>
-          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除完整末轴。长行在一个归约内核中按块合并，尾块只读有效元素。<code>mean</code> 按整行长度缩放，<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。<code>softmax</code> 及 <code>nn.Softmax(dim=-1)</code> 展开为最大值、减法、指数、求和与除法。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
-          <dd>对于全为 <code>-0.0</code> 的行，<code>sum</code> 和 <code>mean</code> 的 FP32 累加可返回 <code>+0.0</code>，PyTorch NPU eager 在部分形状和类型下返回 <code>-0.0</code>。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
+          <dt>末轴、三维中间轴归约与 Softmax</dt>
+          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。Softmax 在相同的轴上展开为最大值、减法、指数、求和与除法。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。含多个元素的切片全为 <code>-0.0</code> 时，FP32 累加可返回 <code>+0.0</code>，PyTorch NPU eager 在部分形状和类型下返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>
         <div>
@@ -338,7 +338,7 @@
         <li><strong>只扩展现有规则无法生成的内核。</strong> 新逐元素数学指令先核对 <code>elementwise.py</code> 的 <code>_SCALAR_INTRINSICS</code>、<code>_validate_scalar</code> 和低精度计算规则，可对照 <code>exp / sqrt / rsqrt</code>。如果目标代码生成器尚不能发出该指令，可分解成已有运算，或在 TileLang 中补对应目标的实现。新归约方式或 GEMM 后处理看 <code>operators.py</code> 的 <code>try_schedule_reduction</code>、<code>try_schedule_gemm</code>。引入全新调度族时才在 <code>schedule_primfunc</code> 登记。沿用现有 <code>call_tir</code> 张量接口即可复用运行时。<a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素</a> · <a href="../src/torch_tilelang/schedules/ascend/operators.py">归约与 GEMM</a> · <a href="../src/torch_tilelang/schedules/ascend/schedule.py">调度分派</a></li>
         <li><strong>证明新算子确实进入了编译分区。</strong> 补 FX 转换、支持参数和拒绝边界用例。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查目标适配器、内核数和回退次数。混合图使用有序分区时，还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_runtime.py">前端与分区测试</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>
       </ol>
-      <p class="note"><strong>例：把 <code>sum</code> 扩展到非末轴。</strong> FX 已能识别 <code>sum</code>，前端也已把 <code>dim</code> 传给 Relax。改动集中在 <code>try_schedule_reduction</code> 的归约轴与访存规则，以及 <code>_native_reason</code> 对新支持轴的检查。可从现有的非末轴拒绝用例出发，为新增范围补正例，再保留其他越界情况的拒绝测试。<a href="../tests/ascend/test_operators.py">归约边界测试</a></p>
+      <p class="note"><strong>三维中间轴归约示例。</strong> FX 前端把 <code>dim</code> 传给 Relax。有序分区按输入秩检查归约轴，<code>try_schedule_reduction</code> 再从输入下标识别归约变量的位置。即使 M 和 N 相等，也能区分 <code>x[b,m,n]</code> 沿 M 和沿 N 的两种归约。<a href="../tests/ascend/test_operators.py">归约边界测试</a></p>
     </section>
 
     <section id="verification" class="content-section" aria-labelledby="verification-title">

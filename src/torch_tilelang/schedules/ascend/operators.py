@@ -5,11 +5,12 @@ recognition proves the indexing contract before replacing loops with Ascend
 tile operations; an unmatched function is left to the graph fallback path.
 """
 
+from ctypes import c_float
 import math
 
 from tilelang import tvm
 from tilelang.ascend import language as T
-from tvm import s_tir, tirx
+from tvm import s_tir, te, tirx
 
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
@@ -110,6 +111,9 @@ def _complete_regions(func, output):
                 if not _equal(minimum, axis.dom.min) or not _equal(extent, axis.dom.extent):
                     return False
                 seen.add(value)
+            if any(it.iter_type == tirx.IterVar.CommReduce for it in stmt.block.iter_vars):
+                if any(var not in seen and not _equal(extent, 1) for var, (_, extent) in domains.items()):
+                    return False
             return visit(stmt.block, in_block)
         if isinstance(stmt, tirx.SBlock):
             if stmt.iter_vars:
@@ -189,11 +193,46 @@ def _settings(config, rows):
     return min(cores, rows), threads
 
 
-def try_schedule_reduction(func, config=None):
-    """Schedule one canonical last-axis sum/max, optionally followed by mean.
+def _reduction_axis(block, source, input_value, source_shape, output_shape):
+    """Prove one complete reduction axis and the order of the surviving axes."""
+    spatial = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.DataPar]
+    reductions = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.CommReduce]
+    rank = len(source_shape)
+    if len(reductions) != 1 or len(spatial) not in (rank - 1, rank) or len(block.iter_vars) != len(spatial) + 1:
+        return None
+    reduction = reductions[0]
+    load = _strip_cast(input_value)
+    if not isinstance(load, tirx.BufferLoad) or not _same(load.buffer, source):
+        return None
+    axis = next((i for i, index in enumerate(load.indices) if _equal(index, reduction.var)), None)
+    if axis != rank - 1 and not (rank == 3 and axis == 1):
+        return None
+    squeezed = source_shape[:axis] + source_shape[axis + 1:]
+    if output_shape not in (squeezed, (*squeezed[:axis], 1, *squeezed[axis:])):
+        return None
 
-    Input and output may have arbitrary static ranks, but the reduction must
-    cover the complete last axis and leave every preceding axis unchanged.
+    axes = list(spatial)
+    if len(axes) == rank:
+        singleton = axes.pop(axis)
+        if not _equal(singleton.dom.min, 0) or not _equal(singleton.dom.extent, 1):
+            return None
+    axes.insert(axis, reduction)
+    if any(not _equal(it.dom.min, 0) or not _equal(it.dom.extent, extent) for it, extent in zip(axes, source_shape)):
+        return None
+    if not _input_load(input_value, source, [it.var for it in axes]):
+        return None
+    expected = [it.var for it in spatial]
+    indices = block.body.indices
+    if len(indices) == len(expected) + 1:
+        expected.insert(axis, 0)
+    if len(indices) != len(expected) or not all(_equal(a, b) for a, b in zip(indices, expected)):
+        return None
+    return axis
+
+
+def try_schedule_reduction(func, config=None):
+    """Schedule a complete last-axis or rank-three middle-axis sum, mean or max.
+
     Float16 and bfloat16 inputs are accumulated in float32. Max also tracks
     NaNs and all-negative-infinity rows explicitly instead of relying on
     target-specific physical identities and NaN handling.
@@ -207,27 +246,6 @@ def try_schedule_reduction(func, config=None):
     source, output = (normalized.buffer_map[param] for param in normalized.params)
     source_shape, output_shape = _shape(source), _shape(output)
     if not source_shape or output_shape is None:
-        return None
-    extent = source_shape[-1]
-    chunk_size = min(extent, 16384)
-    num_chunks = (extent + chunk_size - 1) // chunk_size
-    # Flattening the padded loop domain can produce an extent of 2**31.
-    column_dtype = "uint32" if num_chunks * chunk_size >= 2**31 else "int32"
-    rows = math.prod(source_shape[:-1])
-    if output_shape not in (source_shape[:-1], (*source_shape[:-1], 1)):
-        return None
-    spatial = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.DataPar]
-    reduction = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.CommReduce]
-    prefix_rank = len(source_shape) - 1
-    if len(reduction) != 1 or len(spatial) not in (prefix_rank, prefix_rank + 1):
-        return None
-    if len(spatial) == prefix_rank + 1 and (not _equal(spatial[-1].dom.min, 0) or not _equal(spatial[-1].dom.extent, 1)):
-        return None
-    expected = [it.var for it in spatial[:prefix_rank]] + [reduction[0].var]
-    if any(
-        not _equal(it.dom.min, 0) or not _equal(it.dom.extent, size)
-        for it, size in zip([*spatial[:prefix_rank], reduction[0]], source_shape)
-    ):
         return None
     update, initial = block.body, block.init
     if (
@@ -249,16 +267,16 @@ def try_schedule_reduction(func, config=None):
             return None
     else:
         return None
-    if not (
-        (_accumulator_load(value.a, update.buffer, update.indices) and _input_load(value.b, source, expected))
-        or (_accumulator_load(value.b, update.buffer, update.indices) and _input_load(value.a, source, expected))
-    ):
+    if _accumulator_load(value.a, update.buffer, update.indices):
+        input_value = value.b
+    elif _accumulator_load(value.b, update.buffer, update.indices):
+        input_value = value.a
+    else:
         return None
-    expected_output = [it.var for it in spatial]
-    if len(update.indices) == len(expected_output) + 1:
-        expected_output += [0]
-    if len(update.indices) != len(expected_output) or not all(_equal(a, b) for a, b in zip(update.indices, expected_output)):
+    axis = _reduction_axis(block, source, input_value, source_shape, output_shape)
+    if axis is None:
         return None
+    extent = source_shape[axis]
     scale = 1.0
     scalar = tirx.Var("graph_reduction_result", str(update.buffer.dtype))
     post_template = tirx.Cast(output.dtype, scalar)
@@ -290,27 +308,73 @@ def try_schedule_reduction(func, config=None):
             or not all(_equal(a, b) for a, b in zip(loads[0].indices, final.indices))
         ):
             return None
-        post_template = tirx.stmt_functor.ir_transform(
-            tirx.Evaluate(final.value), None, lambda node: scalar if isinstance(node, tirx.BufferLoad) else None
-        ).value
+
+        def replace_result(node):
+            if isinstance(node, tirx.BufferLoad):
+                return scalar
+            if (isinstance(node, tirx.Div) and isinstance(node.b, tirx.FloatImm) and str(node.b.dtype) == "float32"
+                    and axis != len(source_shape) - 1 and extent > 1):
+                # Scalar division flushes subnormal means on Ascend. For
+                # |sum| < divisor * FLT_MIN, eager's FP32 reciprocal multiply
+                # preserves these values. Leave the surrounding casts intact.
+                # FloatImm.value stores a double even for FP32. Round the
+                # divisor as on device before computing its reciprocal.
+                divisor = c_float(node.b.value).value
+                near_underflow = tirx.abs(node.a) < tirx.const(math.ldexp(divisor, -126), "float32")
+                scaled = node.a * tirx.const(1.0 / divisor, "float32")
+                return tirx.if_then_else(near_underflow, scaled, node)
+            return None
+
+        post_template = tirx.stmt_functor.ir_transform(tirx.Evaluate(final.value), None, replace_result).value
+    outer = math.prod(source_shape[:axis])
+    inner = math.prod(source_shape[axis + 1:])
+    rows = outer * inner
+    chunk_size = min(extent, 16384)
+    num_chunks = (extent + chunk_size - 1) // chunk_size
+    # Flattening the padded loop domain can produce an extent of 2**31.
+    column_dtype = "uint32" if num_chunks * chunk_size * inner >= 2**31 else "int32"
     cores, threads = _settings(config, rows)
     row_tiles = (rows + cores - 1) // cores
     row_dtype = "uint32" if row_tiles * cores >= 2**31 else "int32"
     threads = min(threads, 1 << (extent - 1).bit_length())
     in_dtype, out_dtype = str(source.dtype), str(output.dtype)
-    from .elementwise import legalize_scalar_arithmetic
+    from .elementwise import legalize_scalar_arithmetic, schedule_elementwise
 
     post_template = legalize_scalar_arithmetic(post_template)
 
     def apply_post(value):
         return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
 
+    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
+        # A singleton middle sum/mean preserves -0 and subnormal values.
+        # Copy to the result buffer without adding the reduction's +0 seed.
+        x = te.placeholder(source_shape, dtype=in_dtype, name="input")
+        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
+        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
+
+    def max_class(value):
+        # Ordered floating comparisons in generated PTO can lose NaNs.
+        # Reduce a class alongside the value: NaN > +0 > ordinary > -inf.
+        bits = T.reinterpret(value, "uint32")
+        return T.if_then_else(
+            (bits & T.uint32(0x7FFFFFFF)) > T.uint32(0x7F800000), T.float32(3),
+            T.if_then_else(bits == 0, T.float32(2), T.if_then_else(bits == T.uint32(0xFF800000), T.float32(0), T.float32(1))),
+        )
+
+    def restore_max(value, kind):
+        if axis != len(source_shape) - 1:
+            # A middle-axis maximum of zero is +0 if any input was +0.
+            zero_bits = T.if_then_else(kind == 2, T.uint32(0), T.uint32(0x80000000))
+            is_zero = (T.reinterpret(value, "uint32") & T.uint32(0x7FFFFFFF)) == 0
+            value = T.if_then_else(is_zero, T.reinterpret(zero_bits, "float32"), value)
+        return T.if_then_else(kind == 3, T.float32(math.nan), T.if_then_else(kind == 0, T.float32(-math.inf), value))
+
     @T.prim_func
     def graph_reduce(X: T.Tensor(source_shape, in_dtype), Y: T.Tensor(output_shape, out_dtype)):
         with T.Kernel(cores) as bx:
             # _shape proved both buffers compact. Express their row views in
             # elements: T.reshape's intermediate bit count can overflow int32.
-            x = T.Tensor((rows, extent), in_dtype, X.data)
+            x = T.Tensor((outer, extent, inner), in_dtype, X.data)
             y = T.Tensor((rows,), out_dtype, Y.data)
             for tile in T.serial(row_tiles):
                 row = T.Cast(row_dtype, tile) * cores + bx
@@ -322,12 +386,9 @@ def try_schedule_reduction(func, config=None):
                             for i in T.Parallel(1):
                                 result[i] = T.float32(0) if op == "sum" else T.float32(-math.inf)
                         if op == "max":
-                            nan_count = T.alloc_reducer((1,), "float32", op="sum")
-                            valid_count = T.alloc_reducer((1,), "float32", op="sum")
-                            nan_result = T.alloc_fragment((1,), "float32")
-                            valid_result = T.alloc_fragment((1,), "float32")
-                            T.reducer_init(nan_count)
-                            T.reducer_init(valid_count)
+                            classes = T.alloc_reducer((1,), "float32", op="max")
+                            max_kind = T.alloc_fragment((1,), "float32")
+                            T.reducer_init(classes)
                         for chunk in T.serial(num_chunks):
                             if num_chunks > 1:
                                 # TileLang combines the seed once at finalize, after
@@ -338,28 +399,21 @@ def try_schedule_reduction(func, config=None):
                             for k in T.Parallel(chunk_size):
                                 column = T.Cast(column_dtype, chunk) * chunk_size + k
                                 if column < extent:
-                                    value = T.Cast("float32", x[row, column])
+                                    value = T.Cast("float32", x[row // inner, column, row % inner])
                                     T.reducer_update(partial[0], value)
                                     if op == "max":
-                                        T.reducer_update(nan_count[0], T.if_then_else(T.isnan(value), T.float32(1), T.float32(0)))
-                                        T.reducer_update(valid_count[0], T.if_then_else(value > T.float32(-math.inf), T.float32(1), T.float32(0)))
+                                        T.reducer_update(classes[0], max_class(value))
                             T.finalize_reducer(partial, result)
                         if op == "max":
-                            T.finalize_reducer(nan_count, nan_result)
-                            T.finalize_reducer(valid_count, valid_result)
+                            T.finalize_reducer(classes, max_kind)
                         for i in T.Parallel(1):
                             if op == "max":
-                                y[row] = apply_post(
-                                    T.if_then_else(
-                                        nan_result[i] > 0,
-                                        T.float32(math.nan),
-                                        T.if_then_else(valid_result[i] > 0, result[i], T.float32(-math.inf)),
-                                    )
-                                )
+                                y[row] = apply_post(restore_max(result[i], max_kind[i]))
                             else:
                                 y[row] = apply_post(result[i])
 
-    return _finish(graph_reduce, func, "last_axis_" + ("mean" if scale != 1 else op))
+    rule = "last_axis_" if axis == len(source_shape) - 1 else "middle_axis_"
+    return _finish(graph_reduce, func, rule + ("mean" if scale != 1 else op))
 
 
 @tirx.functor.mutator

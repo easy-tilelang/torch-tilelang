@@ -158,9 +158,13 @@ class _AscendFXImporter(TorchFXImporter):
             value = self.block_builder.emit(relax.op.astype(value, output_dtype))
         return value
 
+    def _reduction_input(self, node):
+        arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+        return self.env[arg]
+
     def _reduction(self, node, op, *, cast_input=False):
         args = self.retrieve_args(node)
-        value = args[0]
+        value = self._reduction_input(node)
         dim = args[1] if len(args) > 1 else node.kwargs.get("dim", None)
         keepdim = args[2] if len(args) > 2 else node.kwargs.get("keepdim", False)
         output_dtype = self._convert_data_type(node.kwargs.get("dtype") or value.struct_info.dtype)
@@ -186,13 +190,20 @@ class _AscendFXImporter(TorchFXImporter):
 
     def _softmax(self, node):
         args = self.retrieve_args(node)
-        value = args[0]
-        dim = args[1] if len(args) > 1 else node.kwargs.get("dim", -1)
-        output_dtype = self._convert_data_type(node.kwargs.get("dtype") or value.struct_info.dtype)
+        value = self._reduction_input(node)
+        dim = args[1] if len(args) > 1 else node.kwargs.get("dim")
+        if dim is None:
+            if node.target is not torch.nn.functional.softmax:
+                raise UnsupportedGraphError("Softmax requires an explicit dimension")
+            # F.softmax's legacy default depends on rank (rank three reduces batch).
+            dim = 0 if value.struct_info.ndim in (0, 1, 3) else 1
+        dtype_index = 3 if node.target is torch.nn.functional.softmax else 2
+        dtype = args[dtype_index] if len(args) > dtype_index else node.kwargs.get("dtype")
+        output_dtype = self._convert_data_type(dtype or value.struct_info.dtype)
         return self._softmax_value(value, dim, output_dtype)
 
     def _softmax_module(self, node):
-        value = self.retrieve_args(node)[0]
+        value = self._reduction_input(node)
         dtype = value.struct_info.dtype
         dim = self.named_modules[node.target].dim
         if dim is None:

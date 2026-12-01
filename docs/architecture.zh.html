@@ -805,7 +805,7 @@ y2 = compiled(x2, bias)</code></pre>
         <h4>调度分派 · <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a></h4>
         <ul>
           <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>首先尝试逐元素调度。</span></li>
-          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴归约和二维 GEMM。</span></li>
+          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴归约、三维中间轴归约和二维 GEMM。</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="fusion">
@@ -940,7 +940,7 @@ y2 = compiled(x2, bias)</code></pre>
       <div class="mechanism-grid">
         <article class="mechanism-card">
           <h3>数值语义与结果校验</h3>
-          <p>归约与 GEMM 使用 FP32 累加，并保留低精度运算的舍入边界、NaN 和有符号零语义。采用基线前先与 Torch 参考结果对验，按各输出是否依赖归约选择误差容限。</p>
+          <p>归约与 GEMM 使用 FP32 累加，并保留低精度运算的舍入边界。归约校验包括 NaN 和有符号零。采用基线前先与 Torch 参考结果对验，按各输出是否依赖归约选择误差容限。</p>
           <a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner</a>
         </article>
         <article class="mechanism-card">
@@ -973,7 +973,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="verification-row">
           <h3>调度与源码生成</h3>
-          <p>检查逐元素、末轴归约和 GEMM 的调度结构、拒绝边界及 AscendC/PTO 源码生成。无需执行设备内核，但需要对应 codegen 和相关工具链。</p>
+          <p>检查逐元素、末轴归约、三维中间轴归约和 GEMM 的调度结构、拒绝边界及 AscendC/PTO 源码生成。无需执行设备内核，但需要对应 codegen 和相关工具链。</p>
           <a href="../tests/ascend/test_schedule.py">test_schedule.py</a>
         </article>
         <article class="verification-row">
@@ -1284,20 +1284,15 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 207,
+    "start": 329,
     "lines": [
-      "    source, output = (normalized.buffer_map[param] for param in normalized.params)",
-      "    source_shape, output_shape = _shape(source), _shape(output)",
-      "    if not source_shape or output_shape is None:",
-      "        return None",
-      "    extent = source_shape[-1]",
+      "    outer = math.prod(source_shape[:axis])",
+      "    inner = math.prod(source_shape[axis + 1:])",
+      "    rows = outer * inner",
       "    chunk_size = min(extent, 16384)",
       "    num_chunks = (extent + chunk_size - 1) // chunk_size",
       "    # Flattening the padded loop domain can produce an extent of 2**31.",
-      "    column_dtype = \"uint32\" if num_chunks * chunk_size >= 2**31 else \"int32\"",
-      "    rows = math.prod(source_shape[:-1])",
-      "    if output_shape not in (source_shape[:-1], (*source_shape[:-1], 1)):",
-      "        return None"
+      "    column_dtype = \"uint32\" if num_chunks * chunk_size * inner >= 2**31 else \"int32\""
     ]
   },
   "measure": {
