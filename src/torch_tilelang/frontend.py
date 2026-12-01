@@ -11,7 +11,7 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
-    FUNCTION_NAMES, function_name, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
+    FUNCTION_NAMES, function_name, gemm_shape_reason, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
     rms_norm_args, rms_norm_argument_reason,
 )
 
@@ -82,12 +82,17 @@ def validate_inputs(inputs: Sequence[object], *, require_npu: bool = True) -> to
 class _AscendFXImporter(TorchFXImporter):
     """Keep Torch output dtypes while accumulating reduced values in fp32."""
 
+    def __init__(self, *, matrix_matmul_only):
+        super().__init__()
+        self.matrix_matmul_only = matrix_matmul_only
+
     def create_convert_map(self):
         mapping = super().create_convert_map()
         mapping.update(
             {
                 "matmul": self._matmul,
                 "mm": self._matmul,
+                "bmm": self._matmul,
                 "sum": self._sum,
                 "mean": self._mean,
                 "amax": self._amax,
@@ -159,14 +164,20 @@ class _AscendFXImporter(TorchFXImporter):
         if lhs.struct_info.dtype != rhs.struct_info.dtype:
             raise UnsupportedGraphError("GEMM operands must have the same dtype")
         output_dtype = lhs.struct_info.dtype
-        if (
-            output_dtype == "float16" and lhs.struct_info.ndim == rhs.struct_info.ndim == 2
-            and int(lhs.struct_info.shape[1]) == int(rhs.struct_info.shape[0]) == 1
-        ):
-            # Ascend Torch evaluates a one-term FP16 dot product as an outer
-            # product. Adding it to a zero accumulator would lose -0.
-            if int(lhs.struct_info.shape[0]) * int(rhs.struct_info.shape[1]) > 2**31 - 1:
-                raise UnsupportedGraphError("GEMM matrix exceeds the signed 32-bit element limit")
+        name = node.target if node.op == "call_method" else function_name(node.target)
+        batched = name == "bmm"
+        lhs_shape = tuple(map(int, lhs.struct_info.shape.values))
+        rhs_shape = tuple(map(int, rhs.struct_info.shape.values))
+        matrices = len(lhs_shape) == len(rhs_shape) == 2
+        if name != "matmul" or matrices or self.matrix_matmul_only:
+            reason = gemm_shape_reason(lhs_shape, rhs_shape, batched=batched)
+            if reason is not None:
+                raise UnsupportedGraphError(reason)
+        if batched and output_dtype not in ("float16", "bfloat16"):
+            raise UnsupportedGraphError("bmm requires matching fp16/bf16 matrices")
+        if (batched or (matrices and output_dtype == "float16")) and lhs_shape[-1] == 1:
+            # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
+            # product. Initializing a Cube accumulator to zero can lose -0.
             return self.block_builder.emit(relax.op.multiply(lhs, rhs))
         value = self.block_builder.emit(relax.op.matmul(lhs, rhs, out_dtype="float32"))
         if output_dtype != "float32":
@@ -345,17 +356,19 @@ class _AscendFXImporter(TorchFXImporter):
         return self._binary_arithmetic(node, op)
 
 
-def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]) -> tvm.IRModule:
+def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False) -> tvm.IRModule:
     """Convert one pure FX partition to unscheduled ``relax.call_tir`` IR.
 
     Tensor values are not executed by conversion. Device validation belongs to
     the backend, so CPU tensors can also be used for hardware-free IR tests.
+    Backend partitions restrict generic matmul to matrices. Standalone IR
+    conversion also accepts Torch matmul's vector and batch broadcasting forms.
     """
     validate_inputs(example_inputs, require_npu=False)
     if _has_forward_hooks(gm):
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
-    importer = _AscendFXImporter()
+    importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only)
     # TVM indexes its FX converters by __name__, which omits the dispatcher
     # namespace. Check identities here too: fx_to_relax is a public entry point.
     custom_map = {}

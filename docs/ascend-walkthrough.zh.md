@@ -275,7 +275,7 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，重写 `create_convert_map`（`frontend.py:58`）：
-   - `matmul/mm`：同 dtype，fp32 累加后回退输出 dtype；
+   - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
    - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
    - `add/sub/mul/div`：含标量 opmath 与 dtype 提升；
    - `pow`：仅支持常数指数 2；
@@ -304,7 +304,7 @@ elementwise → reduction → gemm
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **reduction**（`operators.py:192`）：last-axis sum/max/mean，fp32 累加，max 显式处理 NaN 与全 `-inf`。
-- **gemm**（`operators.py:374`）：NN/NT 2-D GEMM，tile 化，可选 bias/relu/cast epilogue（L0C→UB）。
+- **gemm** 和 **batched_gemm** 共用 Cube 分块。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
 
 若全部不匹配 → `UnsupportedScheduleError`，进入 fallback 路径。
 

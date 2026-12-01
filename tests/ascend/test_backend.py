@@ -515,6 +515,74 @@ def test_torch_compile_gemm_singleton_k(dtype, target, execution_backend, monkey
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize(
+    "batch,m,k,n,dtype,policy,entry",
+    [
+        pytest.param(3, 17, 33, 19, torch.float16, "ordered", "function", id="fp16_tails"),
+        pytest.param(3, 17, 33, 19, torch.bfloat16, "conservative", "method", id="bf16_tails"),
+        pytest.param(1, 16, 32, 16, torch.bfloat16, "ordered", "aten", id="aligned_single_batch"),
+        pytest.param(3, 1, 17, 1, torch.float16, "ordered", "function", id="singleton_mn"),
+    ],
+)
+def test_torch_compile_bmm(batch, m, k, n, dtype, policy, entry, target, execution_backend, monkeypatch):
+    def model(a, b):
+        if entry == "method":
+            return a.bmm(b)
+        if entry == "aten":
+            return torch.ops.aten.bmm.default(a, b)
+        return torch.bmm(mat2=b, input=a)
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+
+    # Both operands vary by batch. The only nonzero output is in the final tile.
+    a = torch.zeros(batch, m, k, dtype=dtype)
+    b = torch.zeros(batch, k, n, dtype=dtype)
+    batch_ids = torch.arange(batch, dtype=dtype)
+    a[:, -1, 0], a[:, -1, -1] = batch_ids + 1, 2
+    b[:, 0, -1], b[:, -1, -1] = 4, batch_ids + 3
+    expected = torch.zeros(batch, m, n, dtype=dtype)
+    expected[:, -1, -1] = 10 + 6 * batch_ids
+    torch.testing.assert_close(compiled(a.to("npu"), b.to("npu")).cpu(), expected, rtol=0, atol=0)
+
+    generator = torch.Generator().manual_seed(23)
+    a = torch.randint(-2, 3, (batch, m, k), generator=generator).to(dtype)
+    b = torch.randint(-2, 3, (batch, k, n), generator=generator).to(dtype)
+    # A narrow accumulator would lose the unit between these two large terms.
+    large = 2 / torch.finfo(dtype).eps
+    a[:, 0, :] = 0
+    a[:, 0, 0], a[:, 0, 1], a[:, 0, -1] = large, 1, -large
+    b[:, 0, 0], b[:, 1, 0], b[:, -1, 0] = 1, 1, 1
+    a, b = a.to("npu"), b.to("npu")
+    expected = torch.bmm(a, b).cpu()
+    assert (expected[:, 0, 0] == 1).all()
+    torch.testing.assert_close(compiled(a, b).cpu(), expected, rtol=0, atol=0)
+    _assert_graph_kernels(reports, kernels, execution_backend, {"batched_gemm"})
+    assert sum(kernel.prim_func.attrs.get("tl.graph_schedule") == "batched_gemm" for kernel in kernels) == 1
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("batch,dtype,policy", [(1, torch.float16, "conservative"), (3, torch.bfloat16, "ordered")])
+def test_torch_compile_bmm_singleton_k(batch, dtype, policy, target, execution_backend, monkeypatch):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(torch.bmm, backend=backend, fullgraph=True, dynamic=False)
+
+    info = torch.finfo(dtype)
+    special = torch.tensor([-0.0, 0.0, -2.0, 1.5, float("-inf"), float("inf"), float("nan"), info.tiny, info.tiny * info.eps], dtype=dtype)
+    a = special.repeat(batch * 3)[: batch * 17].view(batch, 17, 1).to("npu")
+    b = special.roll(2).repeat(batch * 3)[: batch * 19].view(batch, 1, 19).to("npu")
+    for lhs, rhs in ((torch.full_like(a, -0.0), torch.ones_like(b)), (a, b)):
+        _assert_exact_values(compiled(lhs, rhs).cpu(), torch.bmm(lhs, rhs).cpu())
+    _assert_graph_kernels(reports, kernels, execution_backend, set())
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 def test_fused_cube_vector_graph_has_one_kernel(target, execution_backend):
     def model(x, weight, bias):
         return torch.relu(x @ weight + bias)

@@ -26,6 +26,7 @@ _ATEN_OVERLOADS = {
     "softmax": ("int",),
     "matmul": ("default",),
     "mm": ("default",),
+    "bmm": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),
@@ -33,6 +34,7 @@ _ATEN_OVERLOADS = {
     "pow": ("Tensor_Scalar",),
 }
 FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
+GEMM_NAMES = {"mm", "matmul", "bmm"}
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
 
 
@@ -45,6 +47,20 @@ def matmul_args(node: torch.fx.Node):
 
 def has_default_matmul_output(node: torch.fx.Node) -> bool:
     return len(node.args) <= 2 and node.kwargs.get("out_dtype") is None and node.kwargs.get("out") is None
+
+
+def gemm_shape_reason(lhs, rhs, *, batched: bool) -> str | None:
+    rank = 3 if batched else 2
+    if len(lhs) != rank or len(rhs) != rank:
+        return "bmm requires two rank-3 tensors" if batched else "GEMM requires two matrices"
+    if batched and lhs[0] != rhs[0]:
+        return "bmm requires matching batch sizes"
+    if lhs[-1] != rhs[-2]:
+        return "GEMM requires matching contraction dimensions"
+    output = (*lhs[:-1], rhs[-1])
+    if any(math.prod(shape) > 2**31 - 1 for shape in (lhs, rhs, output)):
+        return "GEMM matrix exceeds the signed 32-bit element limit"
+    return None
 
 
 def rms_norm_args(node: torch.fx.Node):

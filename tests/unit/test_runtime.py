@@ -332,6 +332,120 @@ def test_gemm_binds_keyword_and_repeated_operands(monkeypatch, policy):
     assert part.compiled_calls == 1 and part.fallback_calls == 0
 
 
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_bmm_binds_all_entry_points_and_repeated_operands(monkeypatch, policy, dtype):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def model(x, y):
+        return torch.bmm(mat2=y, input=x), x.bmm(mat2=y), torch.ops.aten.bmm.default(mat2=y, self=x), x.bmm(x)
+
+    x = (torch.arange(3 * 5 * 5).reshape(3, 5, 5) % 7).to(dtype)
+    y = (torch.arange(3 * 5 * 9).reshape(3, 5, 9) % 11).to(dtype)
+    gm = torch.fx.symbolic_trace(model)
+    FakeTensorProp(gm).propagate(x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x, y))
+    torch.testing.assert_close(run(x, y), model(x, y))
+    (part,) = run.graph_report.partitions
+    assert part.compiled_calls == 1 and part.fallback_calls == 0
+    assert not run.graph_report.native_nodes
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
+    x, y = (torch.empty(shape, dtype=dtype) for shape in ((1, 17, 33), (1, 33, 19)))
+    gm = torch.fx.symbolic_trace(lambda a, b: a.bmm(b))
+    mod = fx_to_relax(gm, (x, y))
+    info = mod["main"].ret_struct_info
+    assert tuple(map(int, info.shape.values)) == (1, 17, 19)
+    assert info.dtype == str(dtype).removeprefix("torch.")
+    (gemm,) = [func for symbol, func in mod.functions.items() if symbol.name_hint.startswith("matmul")]
+    assert gemm.buffer_map[gemm.params[-1]].dtype == "float32"
+
+
+def test_raw_matmul_still_converts_broadcast_batches():
+    x = torch.arange(8, dtype=torch.float16).reshape(1, 2, 4)
+    y = torch.arange(60, dtype=torch.float16).reshape(3, 4, 5)
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.matmul(x, y))
+    runner = build_runner(fx_to_relax(gm, (x, y)), kernel_compiler=_cpu_kernel_compiler)
+    torch.testing.assert_close(runner(x, y), torch.matmul(x, y))
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("k", [1, 4])
+def test_rank3_matmul_stays_native(monkeypatch, k, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    x, y = (torch.ones(shape, dtype=torch.float16) for shape in ((3, 2, k), (3, k, 5)))
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.matmul(x, y))
+    FakeTensorProp(gm).propagate(x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, (x, y))
+    torch.testing.assert_close(run(x, y), gm(x, y))
+    assert all(part.compiled_calls == 0 and part.fallback_calls == 1 for part in run.graph_report.partitions)
+    if policy == "ordered":
+        (native,) = run.graph_report.native_nodes
+        assert native.name == "matmul"
+
+
+@pytest.mark.parametrize(
+    "lhs,rhs,lhs_dtype,rhs_dtype",
+    [
+        ((2, 4), (4, 5), torch.float16, torch.float16),
+        ((1, 2, 4), (3, 4, 5), torch.float16, torch.float16),
+        ((3, 2, 4), (3, 2, 5), torch.float16, torch.float16),
+        ((3, 2, 4), (3, 4, 5), torch.float16, torch.bfloat16),
+        ((3, 2, 4), (3, 4, 5), torch.float32, torch.float32),
+        ((0, 2, 4), (0, 4, 5), torch.float16, torch.float16),
+    ],
+    ids=["rank", "broadcast_batch", "k", "mixed_dtype", "float32", "empty"],
+)
+def test_bmm_frontend_rejects_unsupported_signatures(lhs, rhs, lhs_dtype, rhs_dtype):
+    x, y = torch.empty(lhs, dtype=lhs_dtype), torch.empty(rhs, dtype=rhs_dtype)
+    gm = torch.fx.symbolic_trace(lambda a, b: torch.bmm(a, b))
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x, y))
+
+
+@pytest.mark.parametrize(
+    ("m", "k", "n"), [(32768, 32768, 16), (16, 32768, 32768), (32768, 1, 32768), (32768, 16, 32768)]
+)
+def test_bmm_element_limit_includes_batch(monkeypatch, m, k, n):
+    x, y = (torch.empty(shape, dtype=torch.float16, device="meta") for shape in ((2, m, k), (2, k, n)))
+    gm = _trace_ordered(torch.bmm, x, y)
+    with pytest.raises(UnsupportedGraphError, match="32-bit"):
+        fx_to_relax(gm, (x, y))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(gm, (x, y))
+    (native,) = run.graph_report.native_nodes
+    assert not run.graph_report.partitions and "32-bit" in native.reason
+
+
+@pytest.mark.parametrize(
+    "target,use_out",
+    [
+        (torch.bmm, True),
+        (torch.bmm, False),
+        (torch.ops.aten.bmm.out, True),
+        (torch.ops.aten.bmm.dtype, False),
+        (torch.ops.aten.bmm.dtype_out, True),
+    ],
+)
+def test_bmm_explicit_outputs_stay_native(target, use_out):
+    from torch_tilelang.backend import _SupportedOperators
+
+    graph = torch.fx.Graph()
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    kwargs = {"out": x} if use_out else {}
+    if not use_out or target is torch.ops.aten.bmm.dtype_out:
+        kwargs["out_dtype"] = torch.float32
+    value = graph.call_function(target, (x, y), kwargs)
+    graph.output(value)
+    gm = torch.fx.GraphModule({}, graph)
+    inputs = (torch.ones(2, 3, 3, dtype=torch.float16),) * 2
+    assert not _SupportedOperators().is_node_supported({}, value)
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, inputs)
+
+
 def test_gemm_explicit_output_dtype_stays_native(monkeypatch):
     x = torch.empty(17, 17, dtype=torch.float16)
     gm = torch.fx.symbolic_trace(lambda a, b: torch.mm(a, b, out_dtype=torch.float32))

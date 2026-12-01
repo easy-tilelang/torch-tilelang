@@ -16,7 +16,7 @@ def gemm_dma_reason(a_shape, b_shape) -> str | None:
     # TileLang computes input row strides in signed 32-bit bytes.
     if max(a_shape[-1], b_shape[-1]) * 2 > 2**31 - 1:
         return "GEMM input row stride exceeds the signed 32-bit byte limit"
-    if any(size % 16 for size in (*a_shape, *b_shape)):
+    if any(size % 16 for size in (*a_shape[-2:], *b_shape[-2:])):
         if tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is None:
             return "GEMM tail tiles require AscendInsertOOBPadding in this TileLang build"
     return None

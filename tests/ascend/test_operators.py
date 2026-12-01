@@ -75,6 +75,23 @@ def gemm_program(m=64, n=64, k=64, dtype="float16", out_dtype="float32", transpo
     return te.create_prim_func([*inputs, output])
 
 
+def _bmm_program(m=16, n=16, k=16, *, fused=False, fixed_batch=None):
+    source = te.placeholder((3, m, k), dtype="bfloat16", name="input")
+    weight = te.placeholder((3, k, n), dtype="bfloat16", name="weight")
+    axis = te.reduce_axis((0, k), name="k")
+
+    def dot(batch, i, j):
+        a = source[0 if fixed_batch == "lhs" else batch, i, axis]
+        b = weight[0 if fixed_batch == "rhs" else batch, axis, j]
+        return te.sum(a.astype("float32") * b.astype("float32"), axis=axis)
+
+    product = te.compute((3, m, n), dot, name="matmul")
+    output = product
+    if fused:
+        output = te.compute(product.shape, lambda b, i, j: product[0 if fixed_batch == "cast" else b, i, j].astype("bfloat16"), name="cast")
+    return te.create_prim_func([source, weight, output])
+
+
 @pytest.mark.parametrize("op", ["sum", "max", "mean"])
 @pytest.mark.parametrize("keepdims", [False, True])
 def test_last_axis_reduction_has_float32_epoch(op, keepdims):
@@ -331,6 +348,14 @@ def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
     monkeypatch.setattr(tilelang.tvm, "get_global_func", without_padding)
     assert try_schedule_gemm(gemm_program(m=17)) is None
     assert try_schedule_gemm(gemm_program()) is not None
+    # The batch count is three in both cases. Only matrix axes need padding.
+    assert try_schedule_gemm(_bmm_program(m=17)) is None
+    assert try_schedule_gemm(_bmm_program()) is not None
+
+
+@pytest.mark.parametrize("fixed_batch", ["lhs", "rhs", "cast"])
+def test_bmm_requires_matching_batch_indices(fixed_batch):
+    assert try_schedule_gemm(_bmm_program(fused=True, fixed_batch=fixed_batch)) is None
 
 
 def test_gemm_rejects_narrowed_products():
@@ -412,7 +437,6 @@ def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, targe
 
     m, n, k = 17, 19, 33
     dtype = torch.bfloat16 if fused else torch.float16
-    out_dtype = dtype if fused else torch.float32
     program = gemm_program(
         m=m,
         n=n,
@@ -435,20 +459,43 @@ def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, targe
         bias = torch.linspace(-1, 1, n).to(dtype)
         expected = (expected.to(dtype) + bias).relu()
         inputs.append(bias)
+    _assert_guarded_gemm(compiled, inputs, expected)
+
+
+def _assert_guarded_gemm(compiled, inputs, expected):
+    import torch
 
     # Poison storage past each logical input and pass the original unpadded ABI.
     guard = 1024
     arguments = []
     for value in inputs:
-        storage = torch.full((value.numel() + guard,), float("nan"), device="npu", dtype=dtype)
+        storage = torch.full((value.numel() + guard,), float("nan"), device="npu", dtype=value.dtype)
         view = storage[: value.numel()].view(value.shape)
         view.copy_(value)
         arguments.append(view)
-    output = torch.full((guard + m * n + guard,), -123.0, dtype=out_dtype, device="npu")
-    compiled(*arguments, output[guard:-guard].view(m, n))
-    expected_storage = torch.full(output.shape, -123.0, dtype=out_dtype)
-    expected_storage[guard:-guard].view(m, n).copy_(expected)
+    output = torch.full((guard + expected.numel() + guard,), -123.0, dtype=expected.dtype, device="npu")
+    compiled(*arguments, output[guard:-guard].view(expected.shape))
+    expected_storage = torch.full(output.shape, -123.0, dtype=expected.dtype)
+    expected_storage[guard:-guard].view(expected.shape).copy_(expected)
     torch.testing.assert_close(output.cpu(), expected_storage, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("fused", [False, True], ids=["fp32", "fused-bf16-cast"])
+def test_bmm_tails_preserve_neighboring_storage(fused, target, execution_backend):
+    import torch
+
+    batch, m, k, n = 3, 17, 33, 19
+    program = _bmm_program(m=m, k=k, n=n, fused=fused)
+    scheduled = try_schedule_gemm(program, SimpleNamespace(num_cores=2))
+    assert scheduled.attrs["tl.graph_schedule"] == "batched_gemm"
+    assert len(calls(scheduled, "tl.tileop.gemm")) == 1
+    compiled = _compile(scheduled, target, execution_backend, out_idx=[])
+    a = ((torch.arange(batch * m * k).reshape(batch, m, k) % 17 - 8) / 8).to(torch.bfloat16)
+    b = ((torch.arange(batch * k * n).reshape(batch, k, n) % 23 - 11) / 8).to(torch.bfloat16)
+    expected = torch.bmm(a.float(), b.float())
+    _assert_guarded_gemm(compiled, [a, b], expected.bfloat16() if fused else expected)
 
 
 @tilelang.testing.requires_ascend

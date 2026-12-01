@@ -449,7 +449,7 @@ class _Epilogue(tirx.PyStmtExprMutator):
 
 
 def try_schedule_gemm(func, config=None):
-    """Schedule a canonical 2-D GEMM and a local bias/relu/cast epilogue.
+    """Schedule a canonical GEMM or dense equal-batch GEMM with FP32 accumulation.
 
     Both logical NN and NT right operands are supported. NN is explicitly
     transposed by GM-to-L1 dn2nz, then the existing L1 NT GEMM lowering is used.
@@ -465,21 +465,31 @@ def try_schedule_gemm(func, config=None):
     buffers = [normalized.buffer_map[param] for param in normalized.params]
     a, b, output = buffers[0], buffers[1], buffers[-1]
     a_shape, b_shape, out_shape = _shape(a), _shape(b), _shape(output)
-    if len(a_shape) != 2 or len(b_shape) != 2 or len(out_shape) != 2 or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16"):
+    rank = len(out_shape)
+    if rank not in (2, 3) or len(a_shape) != rank or len(b_shape) != rank or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16"):
+        return None
+    batched = rank == 3
+    batch_shape = out_shape[:-2]
+    if a_shape[:-2] != batch_shape or b_shape[:-2] != batch_shape or (batched and len(buffers) != 3):
         return None
     if gemm_dma_reason(a_shape, b_shape) is not None:
         return None
-    m_size, k_size = a_shape
-    if out_shape[0] != m_size:
+    m_size, k_size = a_shape[-2:]
+    # The FX bmm converter emits a multiply for K=1 to preserve signed
+    # zero. Keep a generic rank-3 matmul from taking a Cube path here.
+    if out_shape[-2] != m_size or (batched and k_size == 1):
         return None
-    n_size = out_shape[1]
+    n_size = out_shape[-1]
     spatial = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.DataPar]
     reduction = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.CommReduce]
-    if len(spatial) != 2 or len(reduction) != 1:
+    if len(spatial) != rank or len(reduction) != 1 or len(block.iter_vars) != rank + 1:
         return None
-    m, n, k = spatial[0].var, spatial[1].var, reduction[0].var
+    output_indices = [axis.var for axis in spatial]
+    batch_indices = output_indices[:-2]
+    m, n = output_indices[-2:]
+    k = reduction[0].var
     if any(
-        not _equal(it.dom.min, 0) or not _equal(it.dom.extent, size) for it, size in zip([*spatial, reduction[0]], (m_size, n_size, k_size))
+        not _equal(it.dom.min, 0) or not _equal(it.dom.extent, size) for it, size in zip([*spatial, reduction[0]], (*out_shape, k_size))
     ):
         return None
     store, initial = block.body, block.init
@@ -489,9 +499,8 @@ def try_schedule_gemm(func, config=None):
         or len(initial.indices) != len(store.indices)
         or not all(_equal(a, b) for a, b in zip(initial.indices, store.indices))
         or _number(initial.value) != 0
-        or len(store.indices) != 2
-        or not _equal(store.indices[0], m)
-        or not _equal(store.indices[1], n)
+        or len(store.indices) != rank
+        or not all(_equal(index, axis) for index, axis in zip(store.indices, output_indices))
         or not isinstance(store.value, tirx.Add)
     ):
         return None
@@ -507,13 +516,14 @@ def try_schedule_gemm(func, config=None):
     if not isinstance(product, tirx.Mul) or str(product.dtype) != "float32" or str(store.buffer.dtype) != "float32":
         return None
     lhs, rhs = product.a, product.b
-    if not _input_load(lhs, a, [m, k]):
+    a_indices = [*batch_indices, m, k]
+    if not _input_load(lhs, a, a_indices):
         lhs, rhs = rhs, lhs
-    if not _input_load(lhs, a, [m, k]):
+    if not _input_load(lhs, a, a_indices):
         return None
-    if _input_load(rhs, b, [k, n]) and b_shape == (k_size, n_size):
+    if _input_load(rhs, b, [*batch_indices, k, n]) and b_shape[-2:] == (k_size, n_size):
         transpose_b = True
-    elif _input_load(rhs, b, [n, k]) and b_shape == (n_size, k_size):
+    elif _input_load(rhs, b, [*batch_indices, n, k]) and b_shape[-2:] == (n_size, k_size):
         transpose_b = False
     else:
         return None
@@ -526,18 +536,24 @@ def try_schedule_gemm(func, config=None):
         final = finals[0]
         if not _complete_output(final, out_shape):
             return None
-        em, en = final.body.indices
-        if not isinstance(em, tirx.Var) or not isinstance(en, tirx.Var):
-            return None
-        allowed = (tirx.BufferLoad, tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.Cast, tirx.Add, tirx.Max)
-        if any(not isinstance(value, allowed) for value in _nodes(final.body.value, tvm.ir.PrimExpr)):
-            return None
-        rewriter = _Epilogue(store.buffer, buffers[2:-1], em, en, out_shape)
-        try:
-            epilogue = rewriter.visit_expr(final.body.value)
-        except (ValueError, tvm.error.TVMError):
-            return None
-        epilogue_vars = (rewriter.value, em, en)
+        if batched:
+            # The public BMM epilogue only narrows the matching FP32 element.
+            cast = final.body.value
+            if not isinstance(cast, tirx.Cast) or not _accumulator_load(cast.value, store.buffer, final.body.indices):
+                return None
+        else:
+            em, en = final.body.indices
+            if not isinstance(em, tirx.Var) or not isinstance(en, tirx.Var):
+                return None
+            allowed = (tirx.BufferLoad, tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.Cast, tirx.Add, tirx.Max)
+            if any(not isinstance(value, allowed) for value in _nodes(final.body.value, tvm.ir.PrimExpr)):
+                return None
+            rewriter = _Epilogue(store.buffer, buffers[2:-1], em, en, out_shape)
+            try:
+                epilogue = rewriter.visit_expr(final.body.value)
+            except (ValueError, tvm.error.TVMError):
+                return None
+            epilogue_vars = (rewriter.value, em, en)
     elif len(buffers) != 3:
         return None
 
@@ -547,10 +563,16 @@ def try_schedule_gemm(func, config=None):
     tile_m, tile_n, tile_k = map(tile_extent, (m_size, n_size, k_size))
     tiles_n = (n_size + tile_n - 1) // tile_n
     tiles_k = (k_size + tile_k - 1) // tile_k
-    tiles = ((m_size + tile_m - 1) // tile_m) * tiles_n
+    tiles_per_batch = ((m_size + tile_m - 1) // tile_m) * tiles_n
+    tiles = math.prod(batch_shape) * tiles_per_batch
     cores, threads = _settings(config, tiles)
     dtype, out_dtype = str(a.dtype), str(output.dtype)
     mixed = epilogue is not None or out_dtype != "float32"
+
+    def matrix_tile(buffer, batch, row, col, height, width):
+        if batched:
+            return buffer[batch, row : row + height, col : col + width]
+        return buffer[row : row + height, col : col + width]
 
     def apply_epilogue(value, row, col):
         from .elementwise import legalize_scalar_arithmetic
@@ -572,23 +594,27 @@ def try_schedule_gemm(func, config=None):
             for tile in T.serial(T.ceildiv(tiles, cores)):
                 tile_id = tile * cores + bx
                 if tile_id < tiles:
-                    m_start = tile_id // tiles_n * tile_m
+                    batch = tile_id // tiles_per_batch
+                    m_start = (tile_id % tiles_per_batch if batched else tile_id) // tiles_n * tile_m
                     n_start = tile_id % tiles_n * tile_n
                     for kt in T.Pipelined(tiles_k, num_stages=2):
-                        T.copy(A[m_start : m_start + tile_m, kt * tile_k : (kt + 1) * tile_k], a_l1)
+                        T.copy(matrix_tile(A, batch, m_start, kt * tile_k, tile_m, tile_k), a_l1)
                         if transpose_b:
-                            T.copy(B[kt * tile_k : (kt + 1) * tile_k, n_start : n_start + tile_n], b_l1, transpose=True)
+                            T.copy(matrix_tile(B, batch, kt * tile_k, n_start, tile_k, tile_n), b_l1, transpose=True)
                         else:
-                            T.copy(B[n_start : n_start + tile_n, kt * tile_k : (kt + 1) * tile_k], b_l1)
+                            T.copy(matrix_tile(B, batch, n_start, kt * tile_k, tile_n, tile_k), b_l1)
                         T.gemm(a_l1, b_l1, accumulator, transpose_B=True, clear_accum=kt == 0)
                     if mixed:
                         T.copy(accumulator, accumulator_ub, sub_blockid=0)
                         with T.SimtVF(threads=threads):
                             for i, j in T.Parallel(tile_m, tile_n):
                                 if m_start + i < m_size and n_start + j < n_size:
-                                    C[m_start + i, n_start + j] = apply_epilogue(accumulator_ub[i, j], m_start + i, n_start + j)
+                                    if batched:
+                                        C[batch, m_start + i, n_start + j] = T.Cast(out_dtype, accumulator_ub[i, j])
+                                    else:
+                                        C[m_start + i, n_start + j] = apply_epilogue(accumulator_ub[i, j], m_start + i, n_start + j)
                     else:
-                        T.copy(accumulator, C[m_start : m_start + tile_m, n_start : n_start + tile_n])
+                        T.copy(accumulator, matrix_tile(C, batch, m_start, n_start, tile_m, tile_n))
 
     if len(buffers) > 3:
         # Epilogue bias loads refer to the original buffer handles captured in
@@ -597,4 +623,5 @@ def try_schedule_gemm(func, config=None):
         buffer_map = dict(graph_gemm.buffer_map)
         buffer_map.update({param: normalized.buffer_map[param] for param in normalized.params[2:-1]})
         graph_gemm = tirx.PrimFunc(params, graph_gemm.body, graph_gemm.ret_type, buffer_map, graph_gemm.attrs)
-    return _finish(graph_gemm, func, "gemm_epilogue" if epilogue is not None else "gemm")
+    rule = "batched_gemm" if batched else "gemm_epilogue" if epilogue is not None else "gemm"
+    return _finish(graph_gemm, func, rule)

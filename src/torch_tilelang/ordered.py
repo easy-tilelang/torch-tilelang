@@ -10,7 +10,7 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import function_name, matmul_args, native_function_reason
+from .fx_ops import GEMM_NAMES, function_name, gemm_shape_reason, matmul_args, native_function_reason
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -62,7 +62,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
     if (
-        (not node.args and name not in _REDUCTIONS | {"silu", "rms_norm", "matmul", "mm"})
+        (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"
@@ -71,7 +71,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not node.users:
         return "unused result retained in original order"
 
-    operands = matmul_args(node) if name in {"mm", "matmul"} else node.all_input_nodes
+    operands = matmul_args(node) if name in GEMM_NAMES else node.all_input_nodes
     inputs = [_metadata(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
     output = _metadata(node, placeholders)
     if not inputs or not all(isinstance(value, torch.Tensor) for value in (*inputs, output)):
@@ -87,15 +87,15 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return "same-dtype conversion may return the input"
     if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.promote_types(inputs[0].dtype, inputs[1].dtype):
         return "native scalar-tensor dtype promotion differs from TileLang tensor promotion"
-    if name in {"mm", "matmul"}:
+    if name in GEMM_NAMES:
         lhs, rhs = inputs
-        if lhs.ndim != 2 or rhs.ndim != 2 or lhs.shape[1] != rhs.shape[0]:
-            return "GEMM requires two matrices"
+        batched = name == "bmm"
+        reason = gemm_shape_reason(lhs.shape, rhs.shape, batched=batched)
+        if reason is not None:
+            return reason
         if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype:
             return "GEMM requires matching fp16/bf16 matrices"
-        if any(x.numel() > 2**31 - 1 for x in (lhs, rhs, output)):
-            return "GEMM matrix exceeds the signed 32-bit element limit"
-        if lhs.dtype != torch.float16 or lhs.shape[1] != 1:
+        if lhs.shape[-1] != 1 or (not batched and lhs.dtype != torch.float16):
             reason = gemm_dma_reason(lhs.shape, rhs.shape)
             if reason is not None:
                 return reason
