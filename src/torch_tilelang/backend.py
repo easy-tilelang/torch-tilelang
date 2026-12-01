@@ -161,6 +161,9 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
 
 
 class _SupportedOperators(OperatorSupportBase):
+    def __init__(self, placeholders=None):
+        self.placeholders = placeholders
+
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
         alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
@@ -193,7 +196,7 @@ class _SupportedOperators(OperatorSupportBase):
             return False
         if _is_dtype_query(node):
             return True
-        if node.kwargs.get("out") is not None or native_function_reason(node) is not None:
+        if node.kwargs.get("out") is not None or native_function_reason(node, self.placeholders) is not None:
             return False
         if name == "pow":
             return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
@@ -323,10 +326,11 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _expand_rms_norm_modules(partitioned)
-        support = _SupportedOperators()
+        placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
+        support = _SupportedOperators(placeholders)
         report = GraphReport()
         if ordered:
-            planned = partition_in_order(partitioned, example_inputs, support, validate_inputs, report)
+            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
             partitions = partitioner.propose_partitions()

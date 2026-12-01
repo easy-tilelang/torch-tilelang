@@ -39,7 +39,7 @@ def _metadata(node, placeholders):
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
     target = node.target
     if node.op == "call_function":
-        reason = native_function_reason(node)
+        reason = native_function_reason(node, placeholders)
         if reason is not None:
             return reason
         name = function_name(target)
@@ -116,8 +116,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     return None
 
 
-def partition_in_order(gm, example_inputs, support, validate_inputs, report):
-    placeholders = dict(zip((n for n in gm.graph.nodes if n.op == "placeholder"), example_inputs))
+def partition_in_order(gm, placeholders, support, validate_inputs, report):
     submodules = dict(gm.named_modules())
     regions = []
     region = []

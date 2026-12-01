@@ -5,9 +5,10 @@ from types import SimpleNamespace
 import pytest
 import tilelang
 import tilelang.testing
-from torch_tilelang import GraphConfig
+from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
+from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
 from tvm import te, tirx
 
 from tests._ir import calls, nodes
@@ -125,6 +126,28 @@ def test_large_reduction_codegen_at_int32_limit(shape, op, target):
     scheduled = try_schedule_reduction(reduction_program(op, shape=shape, dtype="float32"), config)
     assert scheduled is not None
     assert lower_for_source(scheduled, config).kernel_source
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("affine", [False, True])
+def test_rmsnorm_codegen_at_int32_limit(affine, target):
+    import torch
+
+    width = 2**31 - 1
+    x = torch.empty((1, width), dtype=torch.float16, device="meta")
+    model = torch.nn.RMSNorm(width, elementwise_affine=affine, device="meta").requires_grad_(False)
+    # Export lifts the optional module weight into the FX graph inputs.
+    gm = torch.export.export(model, (x,)).graph_module
+    mod = fx_to_relax(gm, (*model.parameters(), x))
+
+    config = GraphConfig(target=target)
+    rules = set()
+    for symbol, func in mod.functions.items():
+        if isinstance(func, tirx.PrimFunc):
+            scheduled = schedule_primfunc(func.with_attr("global_symbol", symbol.name_hint), config)
+            assert lower_for_source(scheduled, config).kernel_source
+            rules.add(scheduled.attrs.get("tl.graph_schedule"))
+    assert "last_axis_mean" in rules
 
 
 @pytest.mark.parametrize("kind", ["reduction", "gemm"])

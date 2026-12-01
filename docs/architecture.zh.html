@@ -1072,16 +1072,18 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 314,
+    "start": 327,
     "lines": [
       "        partitioned = fx.GraphModule(gm, deepcopy(gm.graph))",
-      "        partitioner = CapabilityBasedPartitioner(partitioned, _SupportedOperators(), allows_single_node_partition=True)",
-      "        partitions = partitioner.propose_partitions()",
-      "        if not partitions:",
-      "            if local_config.strict:",
-      "                raise UnsupportedGraphError(\"Graph has no supported Ascend partitions\")",
-      "            return _fallback(gm, \"Graph has no supported Ascend partitions\")",
-      "        partitioned = partitioner.fuse_partitions(partitions, prefix=\"tilelang_partition_\")"
+      "        _expand_rms_norm_modules(partitioned)",
+      "        placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == \"placeholder\"), example_inputs))",
+      "        support = _SupportedOperators(placeholders)",
+      "        report = GraphReport()",
+      "        if ordered:",
+      "            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)",
+      "        else:",
+      "            partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)",
+      "            partitions = partitioner.propose_partitions()"
     ]
   },
   "signature": {

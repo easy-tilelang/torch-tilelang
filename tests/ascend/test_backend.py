@@ -125,20 +125,32 @@ def test_torch_compile_silu(dtype, target, execution_backend, monkeypatch):
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width,eps,affine", [(65, None, True), (128, 1e-5, False), (16384, 0.0, True)])
-def test_torch_compile_native_rmsnorm(width, eps, affine, dtype, target, execution_backend, monkeypatch):
+@pytest.mark.parametrize(
+    "width,eps,affine,policy",
+    [
+        (65, None, True, "ordered"),
+        (128, 1e-5, False, "conservative"),
+        (16384, 0.0, True, "ordered"),
+        (16385, None, True, "conservative"),
+        (32768, 1e-5, False, "ordered"),
+        (32769, 0.0, False, "conservative"),
+    ],
+)
+def test_torch_compile_native_rmsnorm(width, eps, affine, policy, dtype, target, execution_backend, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    policy = "ordered" if affine else "conservative"
     backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
     weight_dtype = torch.float32 if eps is None else dtype
     model = torch.nn.RMSNorm(width, eps=eps, elementwise_affine=affine, device="npu", dtype=weight_dtype).eval()
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-    x = torch.linspace(-2, 2, width, dtype=torch.float32).to(dtype).repeat(4, 1)
+    x = torch.linspace(-2, 2, width, dtype=torch.float32).to(dtype).repeat(7, 1)
     x[0].zero_()
     x[1].fill_(2 ** -12)
     # For BF16/FP32 the sum of squares overflows before the division by width.
     x[3].fill_(1e4 if dtype == torch.float16 else 1e19)
+    x[4].zero_()
+    x[4, -1] = 1
+    x[5, -1], x[6, -1] = float("nan"), float("inf")
     x = x.to("npu")
 
     with torch.no_grad():
@@ -146,21 +158,22 @@ def test_torch_compile_native_rmsnorm(width, eps, affine, dtype, target, executi
         torch.testing.assert_close(compiled(warmup), model(warmup))
         if affine:
             model.weight.fill_(1.375)
+            model.weight[-1] = 0.5
         actual = compiled(x).cpu()
         expected = model(x).cpu()
     torch.testing.assert_close(actual, expected, equal_nan=True)
+    if eps == 0 and not affine:
+        # With one nonzero sample, its normalized value is sqrt(width).
+        torch.testing.assert_close(actual[4, -1], actual.new_tensor(width**0.5))
     if width == 65 and dtype != torch.float32:
         # At this magnitude 1.375 distinguishes FP32 weighting from rounding
         # the normalized activation before the multiplication in both dtypes.
         torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
 
-    (report,) = reports
-    (part,) = report.partitions
-    assert part.compiled and part.kernel_count > 0
-    assert part.compiled_calls == 2 and part.fallback_calls == 0
+    _assert_reduction_kernels(reports, kernels, execution_backend, {"last_axis_mean"})
+    (part,) = reports[0].partitions
     if policy == "ordered":
-        assert not report.native_nodes and len(part.targets) == 1 and "rms_norm" in part.targets[0]
-    _assert_kernel_backends(kernels, execution_backend)
+        assert len(part.targets) == 1 and "rms_norm" in part.targets[0]
 
 
 @tilelang.testing.requires_ascend

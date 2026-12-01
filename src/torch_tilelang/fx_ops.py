@@ -1,6 +1,7 @@
 """Function targets whose FX calls have known Ascend graph semantics."""
 
 import inspect
+import math
 import operator
 
 import torch
@@ -42,14 +43,18 @@ def rms_norm_args(node: torch.fx.Node):
     return tuple(bound.arguments.values())
 
 
-def rms_norm_argument_reason(normalized_shape, eps) -> str | None:
+def rms_norm_argument_reason(normalized_shape, eps, input_shape=None) -> str | None:
     if (
         not isinstance(normalized_shape, (list, tuple))
         or len(normalized_shape) != 1
         or type(normalized_shape[0]) is not int
-        or not 1 <= normalized_shape[0] <= 16384
+        or normalized_shape[0] <= 0
     ):
-        return "RMSNorm requires a single static final dimension of 1 to 16384 elements"
+        return "RMSNorm requires a single positive static final dimension"
+    if input_shape is not None and (not input_shape or input_shape[-1] != normalized_shape[0]):
+        return "RMSNorm normalized_shape must match the input's final dimension"
+    if math.prod(normalized_shape if input_shape is None else input_shape) > 2**31 - 1:
+        return "RMSNorm input exceeds the signed 32-bit element limit"
     if eps is not None and type(eps) not in (int, float):
         return "RMSNorm requires a constant numeric epsilon or None"
     return None
@@ -70,8 +75,8 @@ def function_name(target) -> str:
     return getattr(target, "__name__", "").split(".", 1)[0]
 
 
-def native_function_reason(node: torch.fx.Node) -> str | None:
-    """Check the call before using a name-based FX converter."""
+def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None:
+    """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
     if isinstance(target, torch._ops.OpOverload):
@@ -92,8 +97,13 @@ def native_function_reason(node: torch.fx.Node) -> str | None:
         return "native external or opaque callable"
     if name == "rms_norm":
         try:
-            _, shape, _, eps = rms_norm_args(node)
+            arg, shape, _, eps = rms_norm_args(node)
         except TypeError as error:
             return f"invalid RMSNorm arguments: {error}"
-        return rms_norm_argument_reason(shape, eps)
+        input_shape = None
+        if placeholders is not None and isinstance(arg, torch.fx.Node):
+            value = placeholders.get(arg, arg.meta.get("example_value", arg.meta.get("val")))
+            if isinstance(value, torch.Tensor) and all(type(dim) is int for dim in value.shape):
+                input_shape = value.shape
+        return rms_norm_argument_reason(shape, eps, input_shape)
     return None

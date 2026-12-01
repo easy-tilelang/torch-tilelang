@@ -117,13 +117,11 @@ class _AscendFXImporter(TorchFXImporter):
             shape, weight, eps = module.normalized_shape, None, module.eps
         else:
             arg, shape, weight, eps = rms_norm_args(node)
-        reason = rms_norm_argument_reason(shape, eps)
+        value = self.env[arg]
+        input_shape = tuple(int(dim) for dim in value.struct_info.shape.values)
+        reason = rms_norm_argument_reason(shape, eps, input_shape)
         if reason is not None:
             raise UnsupportedGraphError(reason)
-        value = self.env[arg]
-        input_shape = value.struct_info.shape.values
-        if len(input_shape) == 0 or int(input_shape[-1]) != shape[0]:
-            raise UnsupportedGraphError("RMSNorm normalized_shape must match the input's final dimension")
         output_dtype = value.struct_info.dtype
         x = self._cast_value(value, "float32")
         emit = self.block_builder.emit

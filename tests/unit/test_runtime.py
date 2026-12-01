@@ -481,21 +481,25 @@ def test_rmsnorm_arithmetic_keeps_fp32_statistics(dtype):
 
 
 @pytest.mark.parametrize("target", [torch.rms_norm, torch.nn.functional.rms_norm, torch.ops.aten.rms_norm.default])
-def test_rmsnorm_function_targets_accept_keyword_input(monkeypatch, target):
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_long_rmsnorm_function_targets_accept_keyword_input(monkeypatch, target, policy):
     from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
+    width = 16385
     graph = torch.fx.Graph()
     arg = graph.placeholder("x")
-    norm = graph.call_function(target, kwargs={"input": arg, "normalized_shape": (5,)})
+    norm = graph.call_function(target, kwargs={"input": arg, "normalized_shape": (width,)})
     graph.output(norm)
     gm = torch.fx.GraphModule({}, graph)
-    x = torch.linspace(-1e-4, 1e-4, 10).reshape(2, 5)
+    x = torch.linspace(-1e-4, 1e-4, width).reshape(1, width)
     FakeTensorProp(gm).propagate(x)
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))
     run = backend(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     (part,) = run.graph_report.partitions
-    assert part.compiled and part.node_names == (norm.name,) and part.fallback_calls == 0
+    assert part.compiled and part.compiled_calls == 1 and part.fallback_calls == 0
+    if policy == "ordered":
+        assert part.node_names == (norm.name,)
 
 
 @pytest.mark.parametrize("entry", ["dynamo", "fx_child"])
@@ -558,15 +562,14 @@ def test_ordered_long_reduction_checks_whole_tensor_size(monkeypatch, width, wit
 
 
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
-@pytest.mark.parametrize("normalized_shape", [(2, 5), (16385,)])
-def test_unsupported_rmsnorm_shape_stays_native(monkeypatch, normalized_shape, policy):
+def test_multiaxis_rmsnorm_stays_native(monkeypatch, policy):
     from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
     def model(x):
-        return torch.relu(torch.rms_norm(x, normalized_shape))
+        return torch.relu(torch.rms_norm(x, (2, 5)))
 
     gm = torch.fx.symbolic_trace(model)
-    x = torch.linspace(-1.0, 1.0, normalized_shape[-1]).expand(2, -1).contiguous()
+    x = torch.linspace(-1.0, 1.0, 10).reshape(2, 5)
     FakeTensorProp(gm).propagate(x)
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, (x,))
@@ -577,6 +580,36 @@ def test_unsupported_rmsnorm_shape_stays_native(monkeypatch, normalized_shape, p
     if policy == "ordered":
         (native,) = run.graph_report.native_nodes
         assert native.name == next(node.name for node in gm.graph.nodes if node.target is torch.rms_norm)
+
+
+@pytest.mark.parametrize("shape,within_limit", [((1, 2**31 - 1), True), ((2, 2**30), False)])
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_rmsnorm_checks_whole_activation_size(monkeypatch, shape, within_limit, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    width = shape[-1]
+    x = torch.empty(shape, device="meta")
+    weight = torch.empty(width, device="meta")
+    # The first tensor keyword is the weight, which still fits for both shapes.
+    gm = torch.fx.symbolic_trace(lambda x, w: torch.rms_norm(weight=w, normalized_shape=(width,), input=x))
+    if within_limit:
+        fx_to_relax(gm, (x, weight))
+    else:
+        with pytest.raises(UnsupportedGraphError, match="32-bit"):
+            fx_to_relax(gm, (x, weight))
+    if policy == "ordered":
+        FakeTensorProp(gm).propagate(x, weight)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, (x, weight))
+    assert bool(run.graph_report.partitions) == within_limit
+    if not within_limit and policy == "ordered":
+        (native,) = run.graph_report.native_nodes
+        assert "32-bit" in native.reason
+
+
+def test_rmsnorm_rejects_mismatched_normalization_width():
+    gm = torch.fx.symbolic_trace(torch.nn.Sequential(torch.nn.RMSNorm(16385, elementwise_affine=False)))
+    with pytest.raises(UnsupportedGraphError, match="match.*final dimension"):
+        fx_to_relax(gm, (torch.empty(1, 16384, device="meta"),))
 
 
 def test_non_square_pow_remains_a_torch_partition_boundary(monkeypatch):

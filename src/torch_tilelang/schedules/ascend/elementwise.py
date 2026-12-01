@@ -453,6 +453,9 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     size = math.prod(shape)
     num_tiles = (size + tile_size - 1) // tile_size
     grid = min(num_cores, num_tiles)
+    tiles_per_core = (num_tiles + grid - 1) // grid
+    lanes_per_step = threads * vector_width
+    lane_steps = (tile_size + lanes_per_step - 1) // lanes_per_step
     index_limit = (1 << 31) - 1
     if num_tiles + grid > index_limit or tile_size + threads * vector_width > index_limit:
         raise ElementwiseScheduleError("Graph tile and lane ownership exceeds the supported int32 indexing range")
@@ -462,7 +465,11 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     lane_loop = tirx.Var("lane_loop", "int32")
     vector_lane = tirx.Var("vector_lane", "int32")
     lane = (lane_loop * threads + thread) * vector_width
-    tile = tile_loop * grid + core
+    # FlattenBuffer also combines the inactive tiles and lanes before applying
+    # the bounds guard. Its padded domain can exceed int32 even if size fits.
+    padded_size = (tiles_per_core * grid - 1) * tile_size + lane_steps * lanes_per_step
+    tile_index = tirx.Cast("uint32", tile_loop) if padded_size > index_limit else tile_loop
+    tile = tile_index * grid + core
     linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
     remaining = linear
     decoded = []
@@ -480,7 +487,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     if vector_width > 1:
         store, allocations = _vector_memory_stages(value, output, decoded, vector_lane, vector_width)
     guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
-    body = tirx.For(lane_loop, 0, (tile_size + threads * vector_width - 1) // (threads * vector_width), tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, (num_tiles + grid - 1) // grid, tirx.ForKind.SERIAL, body)
+    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
+    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
     scheduled = make_simt_kernel(inlined, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
     return scheduled.with_attr("tl.graph_vector_width", vector_width)

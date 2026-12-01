@@ -238,7 +238,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd>完整末轴的 <code>sum</code>、<code>mean</code>、<code>amax</code> 支持长行，每块最多 16384 个元素。Softmax 的分解路径复用长行归约。标准 <code>nn.RMSNorm</code> 支持宽度 1 到 16384、有无权重、默认或显式 <code>eps</code>。</dd>
+            <dd>完整末轴的 <code>sum</code>、<code>mean</code>、<code>amax</code> 支持长行，每块最多 16384 个元素。Softmax 和单末轴的标准 <code>nn.RMSNorm</code> 复用长行归约。RMSNorm 支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -312,7 +312,7 @@
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">融合图测试</a></dd>
         </div>
       </dl>
-      <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
+      <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。<code>width</code> 必须等于输入的末轴长度，整个输入最多包含 2<sup>31</sup>−1 个元素。宽度为 32769 时，均方值的归约分三块计算，分母为 32769。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。两条后端的真机数值测试覆盖到宽度 32769，单行 2<sup>31</sup>−1 的带权模型已验证二进制编译。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
       <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code>、<code>F.gelu</code> 在图中可交给 Torch 执行。有序分区也将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
     </section>
 

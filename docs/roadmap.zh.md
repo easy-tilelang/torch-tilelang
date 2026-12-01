@@ -18,8 +18,8 @@
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
 | P0　已完成：修正算子准入差异 | 两种分区策略和公开的 FX 转换入口共用[算子身份与重载检查](../src/torch_tilelang/fx_ops.py)。编译显式登记的 ATen 重载，同名外部算子调用原实现。 | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
-| P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核；标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法，支持宽度 1 到 16384。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖长度 65、128、16384，有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
-| P1b　扩展归约 | 长末轴 `sum/mean/amax` 已使用 FP32 分块归约，Softmax 分解路径复用该调度。下一步把单末轴 RMSNorm 扩展到长行，再支持一个指定的非末轴归约。 | 从 `torch.compile` 验证两种分区策略。检查 16384 两侧、多个整块和单元素尾块，覆盖 `keepdim`、输出 dtype、NaN 及 Softmax 全负无穷行。[真机回归](../tests/ascend/test_backend.py) |
+| P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
+| P1b　扩展归约 | 长末轴 `sum/mean/amax` 使用 FP32 分块归约，Softmax 和单末轴 RMSNorm 分解路径复用该调度。下一步支持一个指定的非末轴归约。 | 从 `torch.compile` 验证两种分区策略。归约覆盖 `keepdim`、输出 dtype、NaN 及 Softmax 全负无穷行。RMSNorm 覆盖宽度 16384、16385、32768、32769，检查单元素尾块对整行均方值的贡献。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　扩展 GEMM | 先给静态二维 GEMM 增加尾块读取、K 维补零与边界写回，再实现同批次、无广播的三维 `bmm`。两个交付均同步更新 FX 准入和 Ascend 调度。可与 P1b 并行。 | 固定另外两维，分别把 M、N、K 设为 15、16、17，再测三维同时有尾块及 batch 为 1、3 的输入。两条后端均对照 eager，原有对齐尺寸和 bias + ReLU 用例继续通过。 |
 
 P1 之后，用代表模型的有序分区报告统计仍由 Torch 执行的节点，并记录设备耗时和端到端耗时，再决定优先做 GELU、专用 Softmax、`max(dim)` 或 FP32 GEMM。带索引的归约需要整数输出和并列最大值的索引语义；FP32 GEMM 应先确认每条目标路径支持的输入精度。性能比较可扩展[现有基准脚本](../scripts/benchmark_graph.py)，复用[融合测量与选择规则](../src/torch_tilelang/fusion.py)。
