@@ -243,7 +243,7 @@
           </div>
           <div>
             <dt>矩阵乘与后处理</dt>
-            <dd>二维 GEMM 要求两个输入同为 FP16 或同为 BF16，且 M、N、K 均为 16 的倍数。已有 bias + ReLU 后处理示例。批量矩阵乘、FP32 输入及非对齐尺寸缺少对应调度。</dd>
+            <dd>二维 GEMM 支持同为 FP16 或同为 BF16 的静态输入。M、N、K 均可有尾块，例如 <code>(17, 33) @ (33, 19)</code>。匹配的 bias + ReLU 可以融合。批量矩阵乘和 FP32 输入仍待支持。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 规则</a><a href="../examples/ascend/test_torch_compile_gemm_bias_relu.py">组合示例</a><a href="../tests/ascend/test_operators.py">边界测试</a></dd>
           </div>
         </dl>
@@ -308,7 +308,7 @@
         </div>
         <div>
           <dt>二维矩阵乘</dt>
-          <dd><code>mm</code>、<code>matmul</code>、<code>@</code>。两个矩阵须同为 FP16 或同为 BF16，M、N、K 都须为 16 的倍数，乘加用 FP32 累加。匹配的 GEMM + bias + ReLU 模式有融合后处理用例。</dd>
+          <dd><code>mm</code>、<code>matmul</code>、<code>@</code>。两个连续矩阵须同为 FP16 或同为 BF16。Cube 用 FP32 累加，输出回到输入类型。每个矩阵最多有 2³¹−1 个元素，Cube 输入的行步长最多为 2³¹−1 字节。尾块读取以实际形状为界，K 方向补零，只写回有效行列。FP16 的 K 为 1 时使用广播乘法，保留乘积的零符号。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">融合图测试</a></dd>
         </div>
       </dl>

@@ -7,7 +7,7 @@
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
 | 算子入口与融合 | 非原位 SiLU 可生成单个 TileLang 内核；Softmax 和单末轴的标准 RMSNorm 可以分解执行，融合候选可与基线实测择优 | GELU 的 TileLang 路径、针对热点的单内核 Softmax。见 [FX 算子识别](../src/torch_tilelang/backend.py)、[前端转换](../src/torch_tilelang/frontend.py) |
-| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 支持同类型 FP16/BF16 输入、FP32 累加，M/N/K 均须是 16 的倍数 | 其他非末轴、多轴归约、带索引的 `max(dim)`，以及非对齐 GEMM、批量矩阵乘、FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
+| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 支持同类型 FP16/BF16 输入、FP32 累加和 M/N/K 尾块 | 其他非末轴、多轴归约、带索引的 `max(dim)`，以及批量矩阵乘、FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
 | 输入与动态形状 | 同一 NPU 上、连续、零存储偏移、各维为正静态整数的 FP16/BF16/FP32 输入；分区可按具体签名重新准备 | 带偏移和跨步的输入、含长度为 0 的维度的空张量、整数或量化数据；一个编译内核接受符号维度。见 [输入校验](../src/torch_tilelang/frontend.py)、[分区签名](../src/torch_tilelang/backend.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
 | 原位写入与别名 | 有序分区可将视图和写入保留给 Torch，使前后 TileLang 分区看到正确的缓存值 | TileLang 分区原生写回输入，以及返回共享存储的视图。见 [有序分区](../src/torch_tilelang/ordered.py)、[共享缓存用例](../tests/ascend/test_backend.py) |
@@ -20,7 +20,7 @@
 | P0　已完成：修正算子准入差异 | 两种分区策略和公开的 FX 转换入口共用[算子身份与重载检查](../src/torch_tilelang/fx_ops.py)。编译显式登记的 ATen 重载，同名外部算子调用原实现。 | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
 | P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
 | P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、零的符号和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
-| P1c　扩展 GEMM | 先给静态二维 GEMM 增加尾块读取、K 维补零与边界写回，再实现同批次、无广播的三维 `bmm`。两个交付均同步更新 FX 准入和 Ascend 调度。可与 P1b 并行。 | 固定另外两维，分别把 M、N、K 设为 15、16、17，再测三维同时有尾块及 batch 为 1、3 的输入。两条后端均对照 eager，原有对齐尺寸和 bias + ReLU 用例继续通过。 |
+| P1c　二维 GEMM 尾块已完成 | 静态二维矩阵乘支持 M/N 边界读写和 K 尾块补零。下一步实现同批次、无广播的三维 `torch.bmm`。 | AscendC 和 PTO 真机已覆盖各轴长度 15、16、17，以及 `(17,33) @ (33,19)` 的跨块累加和 bias + ReLU。三维阶段先验证 batch 为 1、3，每个 batch 使用不同数据。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 
 P1 之后，用代表模型的有序分区报告统计仍由 Torch 执行的节点，并记录设备耗时和端到端耗时，再决定优先做 GELU、专用 Softmax、`max(dim)` 或 FP32 GEMM。带索引的归约需要整数输出和并列最大值的索引语义；FP32 GEMM 应先确认每条目标路径支持的输入精度。性能比较可扩展[现有基准脚本](../scripts/benchmark_graph.py)，复用[融合测量与选择规则](../src/torch_tilelang/fusion.py)。
 

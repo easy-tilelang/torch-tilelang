@@ -36,6 +36,17 @@ FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
 
 
+def matmul_args(node: torch.fx.Node):
+    """Resolve operands in logical order, even for reversed keywords or x @ x."""
+    lhs = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+    rhs = node.args[1] if len(node.args) > 1 else node.kwargs.get("mat2", node.kwargs.get("other"))
+    return lhs, rhs
+
+
+def has_default_matmul_output(node: torch.fx.Node) -> bool:
+    return len(node.args) <= 2 and node.kwargs.get("out_dtype") is None and node.kwargs.get("out") is None
+
+
 def rms_norm_args(node: torch.fx.Node):
     """Bind the shared torch, functional and ATen RMSNorm argument names."""
     bound = _RMS_NORM_SIGNATURE.bind(*node.args, **node.kwargs)

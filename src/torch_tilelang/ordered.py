@@ -8,8 +8,9 @@ import torch
 from torch import fx
 from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, insert_subgm
 
+from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import function_name, native_function_reason
+from .fx_ops import function_name, matmul_args, native_function_reason
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -61,8 +62,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
     if (
-        (not node.args and name not in _REDUCTIONS | {"silu", "rms_norm"})
-        or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2)
+        (not node.args and name not in _REDUCTIONS | {"silu", "rms_norm", "matmul", "mm"})
+        or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"
     if node.kwargs.get("rounding_mode") is not None:
@@ -70,7 +71,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not node.users:
         return "unused result retained in original order"
 
-    inputs = [_metadata(arg, placeholders) for arg in node.all_input_nodes]
+    operands = matmul_args(node) if name in {"mm", "matmul"} else node.all_input_nodes
+    inputs = [_metadata(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
     output = _metadata(node, placeholders)
     if not inputs or not all(isinstance(value, torch.Tensor) for value in (*inputs, output)):
         return "missing static tensor signature or non-tensor operand"
@@ -86,13 +88,17 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.promote_types(inputs[0].dtype, inputs[1].dtype):
         return "native scalar-tensor dtype promotion differs from TileLang tensor promotion"
     if name in {"mm", "matmul"}:
-        if len(inputs) != 2 or any(x.ndim != 2 for x in inputs):
-            return "GEMM requires two matrices"
         lhs, rhs = inputs
-        if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype or any(
-            size % 16 for size in (*lhs.shape, *rhs.shape)
-        ):
-            return "GEMM requires matching fp16/bf16 matrices and M/N/K divisible by 16"
+        if lhs.ndim != 2 or rhs.ndim != 2 or lhs.shape[1] != rhs.shape[0]:
+            return "GEMM requires two matrices"
+        if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype:
+            return "GEMM requires matching fp16/bf16 matrices"
+        if any(x.numel() > 2**31 - 1 for x in (lhs, rhs, output)):
+            return "GEMM matrix exceeds the signed 32-bit element limit"
+        if lhs.dtype != torch.float16 or lhs.shape[1] != 1:
+            reason = gemm_dma_reason(lhs.shape, rhs.shape)
+            if reason is not None:
+                return reason
     if name in _REDUCTIONS:
         x = inputs[0]
         if name == "softmax" and len(node.args) > 2:

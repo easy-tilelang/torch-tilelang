@@ -10,7 +10,10 @@ from tilelang import tvm
 from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
-from .fx_ops import FUNCTION_NAMES, function_name, is_plain_rms_norm, native_function_reason, rms_norm_args, rms_norm_argument_reason
+from .fx_ops import (
+    FUNCTION_NAMES, function_name, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
+    rms_norm_args, rms_norm_argument_reason,
+)
 
 
 class UnsupportedGraphError(ValueError):
@@ -149,10 +152,22 @@ class _AscendFXImporter(TorchFXImporter):
         return self.block_builder.emit(relax.op.nn.silu(self.env[arg]))
 
     def _matmul(self, node):
-        lhs, rhs = self.retrieve_args(node)[:2]
+        if not has_default_matmul_output(node):
+            raise UnsupportedGraphError("GEMM requires the default output dtype and a fresh output")
+        lhs_arg, rhs_arg = matmul_args(node)
+        lhs, rhs = self.env[lhs_arg], self.env[rhs_arg]
         if lhs.struct_info.dtype != rhs.struct_info.dtype:
             raise UnsupportedGraphError("GEMM operands must have the same dtype")
         output_dtype = lhs.struct_info.dtype
+        if (
+            output_dtype == "float16" and lhs.struct_info.ndim == rhs.struct_info.ndim == 2
+            and int(lhs.struct_info.shape[1]) == int(rhs.struct_info.shape[0]) == 1
+        ):
+            # Ascend Torch evaluates a one-term FP16 dot product as an outer
+            # product. Adding it to a zero accumulator would lose -0.
+            if int(lhs.struct_info.shape[0]) * int(rhs.struct_info.shape[1]) > 2**31 - 1:
+                raise UnsupportedGraphError("GEMM matrix exceeds the signed 32-bit element limit")
+            return self.block_builder.emit(relax.op.multiply(lhs, rhs))
         value = self.block_builder.emit(relax.op.matmul(lhs, rhs, out_dtype="float32"))
         if output_dtype != "float32":
             value = self.block_builder.emit(relax.op.astype(value, output_dtype))

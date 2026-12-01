@@ -17,7 +17,7 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
-from .fx_ops import FUNCTION_NAMES, function_name, is_plain_rms_norm, native_function_reason, rms_norm_argument_reason
+from .fx_ops import FUNCTION_NAMES, function_name, has_default_matmul_output, is_plain_rms_norm, native_function_reason, rms_norm_argument_reason
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -166,6 +166,8 @@ class _SupportedOperators(OperatorSupportBase):
 
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
+        if name in {"mm", "matmul"} and not has_default_matmul_output(node):
+            return False
         alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
         if name in ("add", "sub", "subtract") and alpha != 1:
             return False

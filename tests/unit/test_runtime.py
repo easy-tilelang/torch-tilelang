@@ -313,6 +313,45 @@ def test_frontend_keeps_matmul_and_reduction_output_dtype(dtype):
     assert runner.has_reduction
 
 
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_gemm_binds_keyword_and_repeated_operands(monkeypatch, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def model(x, y):
+        return torch.mm(mat2=y, input=x), x.mm(mat2=y), torch.ops.aten.matmul.default(other=y, self=x), x @ x
+
+    # Rectangular y makes a reversal of its axes or operand order observable.
+    x = (torch.arange(17 * 17).reshape(17, 17) % 5).half()
+    y = (torch.arange(17 * 19).reshape(17, 19) % 7).half()
+    gm = torch.fx.symbolic_trace(model)
+    FakeTensorProp(gm).propagate(x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x, y))
+    torch.testing.assert_close(run(x, y), model(x, y))
+    assert not run.graph_report.native_nodes
+    (part,) = run.graph_report.partitions
+    assert part.compiled_calls == 1 and part.fallback_calls == 0
+
+
+def test_gemm_explicit_output_dtype_stays_native(monkeypatch):
+    x = torch.empty(17, 17, dtype=torch.float16)
+    gm = torch.fx.symbolic_trace(lambda a, b: torch.mm(a, b, out_dtype=torch.float32))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(gm, (x, x))
+    assert not run.graph_report.partitions and len(run.graph_report.native_nodes) == 1
+    with pytest.raises(UnsupportedGraphError, match="default output dtype"):
+        fx_to_relax(gm, (x, x))
+
+
+def test_ordered_gemm_rejects_oversized_result(monkeypatch):
+    x = torch.empty((46341, 1), device="meta", dtype=torch.float16)
+    y = torch.empty((1, 46341), device="meta", dtype=torch.float16)
+    gm = _trace_ordered(torch.mm, x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(gm, (x, y))
+    (native,) = run.graph_report.native_nodes
+    assert not run.graph_report.partitions and "32-bit" in native.reason
+    with pytest.raises(UnsupportedGraphError, match="32-bit element limit"):
+        fx_to_relax(gm, (x, y))
+
+
 def test_frontend_honors_explicit_reduction_dtype():
     x = torch.randn(2, 4, dtype=torch.float16)
     gm = torch.fx.symbolic_trace(lambda a: a.sum(-1, dtype=torch.float32))

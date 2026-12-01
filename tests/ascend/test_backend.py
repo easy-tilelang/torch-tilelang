@@ -48,7 +48,7 @@ def _assert_kernel_backends(kernels, execution_backend):
         assert isinstance(kernel.adapter, expected_adapter)
 
 
-def _assert_reduction_kernels(reports, kernels, execution_backend, expected_rules):
+def _assert_graph_kernels(reports, kernels, execution_backend, expected_rules):
     (report,) = reports
     assert report.partitions and not report.native_nodes
     assert all(part.compiled and part.compiled_calls == 2 and part.fallback_calls == 0 for part in report.partitions)
@@ -170,7 +170,7 @@ def test_torch_compile_native_rmsnorm(width, eps, affine, policy, dtype, target,
         # the normalized activation before the multiplication in both dtypes.
         torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
 
-    _assert_reduction_kernels(reports, kernels, execution_backend, {"last_axis_mean"})
+    _assert_graph_kernels(reports, kernels, execution_backend, {"last_axis_mean"})
     (part,) = reports[0].partitions
     if policy == "ordered":
         assert len(part.targets) == 1 and "rms_norm" in part.targets[0]
@@ -232,7 +232,7 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, policy, targe
                 zero[4] = False
             assert torch.equal(got[zero].signbit(), want[zero].signbit())
 
-    _assert_reduction_kernels(reports, kernels, execution_backend, {"last_axis_sum", "last_axis_mean", "last_axis_max"})
+    _assert_graph_kernels(reports, kernels, execution_backend, {"last_axis_sum", "last_axis_mean", "last_axis_max"})
 
 
 @tilelang.testing.requires_ascend
@@ -303,7 +303,7 @@ def test_torch_compile_middle_axis_reductions(rows, columns, dim, keepdim, dtype
     rules = {"middle_axis_max", "middle_axis_sum"}
     if rows > 1:  # A singleton mean divides by one and lowers to a sum.
         rules.add("middle_axis_mean")
-    _assert_reduction_kernels(reports, kernels, execution_backend, rules)
+    _assert_graph_kernels(reports, kernels, execution_backend, rules)
 
 
 @tilelang.testing.requires_ascend
@@ -334,7 +334,7 @@ def test_torch_compile_long_softmax(dim, policy, target, execution_backend, monk
         expected = model(values).cpu()
         torch.testing.assert_close(actual, expected, equal_nan=True, rtol=2e-6, atol=0)
     assert actual[all_inf].isnan().all()
-    _assert_reduction_kernels(reports, kernels, execution_backend, {f"{prefix}_max", f"{prefix}_sum"})
+    _assert_graph_kernels(reports, kernels, execution_backend, {f"{prefix}_max", f"{prefix}_sum"})
 
 
 @tilelang.testing.requires_ascend
@@ -442,6 +442,75 @@ def test_torch_compile_operator_graphs(case, dtype, target, execution_backend, m
     assert reports[-1].partitions
     assert all(partition.compiled and not partition.fallback_calls for partition in reports[-1].partitions)
     _assert_kernel_backends(kernels, execution_backend)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize(
+    "m,n,k,dtype,policy,epilogue",
+    [
+        pytest.param(15, 16, 16, torch.float16, "ordered", False, id="m15"),
+        pytest.param(16, 16, 16, torch.bfloat16, "conservative", False, id="aligned16"),
+        pytest.param(17, 16, 16, torch.bfloat16, "conservative", True, id="m17"),
+        pytest.param(16, 15, 16, torch.bfloat16, "ordered", True, id="n15"),
+        pytest.param(16, 17, 16, torch.float16, "conservative", False, id="n17"),
+        pytest.param(16, 16, 15, torch.float16, "conservative", True, id="k15"),
+        pytest.param(16, 16, 17, torch.bfloat16, "ordered", False, id="k17"),
+        pytest.param(17, 19, 33, torch.float16, "ordered", False, id="three_tails"),
+        pytest.param(17, 19, 33, torch.bfloat16, "conservative", True, id="three_tails_bias_relu"),
+    ],
+)
+def test_torch_compile_gemm_tails(m, n, k, dtype, policy, epilogue, target, execution_backend, monkeypatch):
+    def model(a, b, bias):
+        return torch.relu(torch.matmul(other=b, input=a) + bias)
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(model if epilogue else torch.mm, backend=backend, fullgraph=True, dynamic=False)
+
+    a = torch.zeros(m, k, dtype=dtype)
+    b = torch.zeros(k, n, dtype=dtype)
+    a[-1, 0], a[-1, -1] = 1, 2
+    b[0, -1], b[-1, -1] = 4, 3
+    expected = torch.zeros(m, n, dtype=dtype)
+    expected[-1, -1] = 10  # 1 * 4 + 2 * 3, crossing the last K tile for K=33.
+    args = [a, b, torch.zeros(n, dtype=dtype)] if epilogue else [a, b]
+    actual = compiled(*(arg.to("npu") for arg in args))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    generator = torch.Generator().manual_seed(23)
+    a = torch.randint(-2, 3, (m, k), generator=generator).to(dtype)
+    b = torch.randint(-2, 3, (k, n), generator=generator).to(dtype)
+    expected = (a.float() @ b.float()).to(dtype)
+    args = [a, b]
+    if epilogue:
+        bias = torch.randint(-2, 3, (n,), generator=generator).to(dtype)
+        args.append(bias)
+        expected = torch.relu(expected + bias)
+    actual = compiled(*(arg.to("npu") for arg in args))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    _assert_graph_kernels(reports, kernels, execution_backend, {"gemm"})
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_torch_compile_gemm_singleton_k(dtype, target, execution_backend, monkeypatch):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    compiled = torch.compile(torch.mm, backend=backend, fullgraph=True, dynamic=False)
+
+    special = torch.tensor([-0.0, 0.0, -2.0, 1.5, float("-inf"), float("inf"), float("nan")], dtype=dtype)
+    a = special.repeat(3)[:17].view(17, 1).to("npu")
+    b = special.repeat(3)[:19].view(1, 19).to("npu")
+    for lhs, rhs in ((torch.ones_like(a), torch.full_like(b, -2)), (a, b)):
+        _assert_exact_values(compiled(lhs, rhs).cpu(), torch.mm(lhs, rhs).cpu())
+    _assert_graph_kernels(reports, kernels, execution_backend, {"gemm"} if dtype == torch.bfloat16 else set())
+    if dtype == torch.float16:
+        (kernel,) = kernels
+        assert kernel.prim_func.attrs.get("tl.graph_vector_width") is not None
 
 
 @tilelang.testing.requires_ascend

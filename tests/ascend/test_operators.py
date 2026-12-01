@@ -18,8 +18,8 @@ _BACKENDS = [pytest.param("ascend", "tvm_ffi", id="ascendc"), pytest.param("pto"
 _TARGETS = ["ascend", pytest.param("pto", marks=pytest.mark.pto)]
 
 
-def _compile(program, target, execution_backend):
-    kernel = tilelang.compile(program, target=target, execution_backend=execution_backend, out_idx=-1)
+def _compile(program, target, execution_backend, out_idx=-1):
+    kernel = tilelang.compile(program, target=target, execution_backend=execution_backend, out_idx=out_idx)
     assert kernel.execution_backend == execution_backend
     if execution_backend == "pto":
         from tilelang.jit.adapter.pto import PTOKernelAdapter
@@ -49,7 +49,7 @@ def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False,
     return te.create_prim_func([source, output])
 
 
-def gemm_program(m=64, n=64, k=64, dtype="float16", out_dtype="float32", transpose_b=False, bias=False, relu=False):
+def gemm_program(m=64, n=64, k=64, dtype="float16", out_dtype="float32", transpose_b=False, bias=False, relu=False, bias_width=None):
     source = te.placeholder((m, k), dtype=dtype, name="input")
     weight = te.placeholder((n, k) if transpose_b else (k, n), dtype=dtype, name="weight")
     axis = te.reduce_axis((0, k), name="k")
@@ -65,7 +65,7 @@ def gemm_program(m=64, n=64, k=64, dtype="float16", out_dtype="float32", transpo
     if out_dtype != "float32":
         output = te.compute((m, n), lambda i, j: output[i, j].astype(out_dtype), name="cast")
     if bias:
-        weight_bias = te.placeholder((n,), dtype=out_dtype, name="bias")
+        weight_bias = te.placeholder((n if bias_width is None else bias_width,), dtype=out_dtype, name="bias")
         inputs.append(weight_bias)
         before_bias = output
         output = te.compute((m, n), lambda i, j: before_bias[i, j] + weight_bias[j], name="add")
@@ -243,11 +243,15 @@ def test_gemm_transposes_only_logical_nn_rhs(transpose_b):
 
 
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["logical-nn", "logical-nt"])
+@pytest.mark.parametrize("m,n,k,expect_fill", [(32, 64, 16, False), (17, 19, 33, True)], ids=["aligned", "three-tails"])
 @pytest.mark.parametrize("target", _TARGETS)
-def test_gemm_codegen(transpose_b, target):
-    scheduled = try_schedule_gemm(gemm_program(m=32, n=64, k=16, transpose_b=transpose_b))
+def test_gemm_codegen(transpose_b, m, n, k, expect_fill, target):
+    scheduled = try_schedule_gemm(gemm_program(m=m, n=n, k=k, transpose_b=transpose_b))
     artifact = lower_for_source(scheduled, GraphConfig(target=target))
-    assert any(calls(func, "tl.ascend_gemm_l1") for func in artifact.device_mod.functions.values())
+    functions = artifact.device_mod.functions.values()
+    assert any(calls(func, "tl.ascend_gemm_l1") for func in functions)
+    assert any(calls(func, "tl.ascend_copy_matrix_cc_to_gm") for func in functions)
+    assert any(calls(func, "tl.ascend_fill_l1") for func in functions) == expect_fill
     if target == "pto":
         assert "tl.PTOGemmL1Template(" in artifact.kernel_source
         assert "run_l1_tile(" in artifact.kernel_source
@@ -255,8 +259,9 @@ def test_gemm_codegen(transpose_b, target):
         assert "ascend_gemm_l1<" in artifact.kernel_source
 
 
-def test_gemm_epilogue_keeps_accumulator_in_ub():
-    scheduled = try_schedule_gemm(gemm_program(dtype="bfloat16", out_dtype="bfloat16", bias=True, relu=True))
+@pytest.mark.parametrize("m,n,k", [(64, 64, 64), (17, 19, 33), (17, 1, 33)], ids=["aligned", "three-tails", "singleton-bias"])
+def test_gemm_epilogue_keeps_accumulator_in_ub(m, n, k):
+    scheduled = try_schedule_gemm(gemm_program(m=m, n=n, k=k, dtype="bfloat16", out_dtype="bfloat16", bias=True, relu=True))
     assert scheduled is not None
     assert len(scheduled.params) == 4
     assert str(scheduled.attrs["tl.graph_schedule"]) == "gemm_epilogue"
@@ -264,6 +269,7 @@ def test_gemm_epilogue_keeps_accumulator_in_ub():
     # Only the original input, weight, bias and final output are global ABI
     # buffers; the accumulator handoff is an on-chip UB allocation.
     assert len(scheduled.buffer_map) == 4
+    assert [tuple(map(int, scheduled.buffer_map[param].shape)) for param in scheduled.params] == [(m, k), (k, n), (n,), (m, n)]
     assert any(str(buffer.scope()) == "shared.dyn" for block in nodes(scheduled, tirx.SBlock) for buffer in block.alloc_buffers)
 
 
@@ -293,9 +299,38 @@ def test_pto_rectangular_gemm_epilogue_uses_nz_source_stride(m, n):
     assert f', {m}, {n}, {m}, {n}, 0, layout="nz2nd")' in mte
 
 
-@pytest.mark.parametrize("kwargs", [{"m": 17}, {"k": 15}, {"dtype": "float32"}])
-def test_gemm_rejects_unsupported_geometry_and_dtype(kwargs):
-    assert try_schedule_gemm(gemm_program(**kwargs)) is None
+@pytest.mark.parametrize("m,n,k", [(17, 64, 64), (64, 19, 64), (64, 64, 15), (1, 1, 1)])
+def test_gemm_tail_preserves_logical_buffer_shapes(m, n, k):
+    scheduled = try_schedule_gemm(gemm_program(m=m, n=n, k=k))
+    assert scheduled is not None
+    assert [tuple(map(int, scheduled.buffer_map[param].shape)) for param in scheduled.params] == [(m, k), (k, n), (m, n)]
+    assert calls(scheduled, "tl.tileop.gemm")
+
+
+def test_gemm_rejects_unsupported_input_dtype():
+    assert try_schedule_gemm(gemm_program(dtype="float32")) is None
+
+
+def test_gemm_rejects_bias_shorter_than_result_row():
+    assert try_schedule_gemm(gemm_program(m=17, n=19, k=33, bias=True, bias_width=18)) is None
+
+
+@pytest.mark.parametrize("n,k", [(1, 2**30), (2**30, 1)], ids=["lhs-stride", "rhs-stride"])
+def test_gemm_rejects_input_dma_stride_overflow(n, k):
+    assert try_schedule_gemm(gemm_program(m=1, n=n, k=k)) is None
+
+
+def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
+    get_global_func = tilelang.tvm.get_global_func
+
+    def without_padding(name, *args, **kwargs):
+        if name == "tl.transform.AscendInsertOOBPadding":
+            return None
+        return get_global_func(name, *args, **kwargs)
+
+    monkeypatch.setattr(tilelang.tvm, "get_global_func", without_padding)
+    assert try_schedule_gemm(gemm_program(m=17)) is None
+    assert try_schedule_gemm(gemm_program()) is not None
 
 
 def test_gemm_rejects_narrowed_products():
@@ -367,6 +402,53 @@ def test_graph_gemm_numerics(transpose_b, bias, target, execution_backend):
         arguments.append(offset)
     actual = compiled(*arguments)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("transpose_b,fused", [(False, False), (True, True)], ids=["nn-fp32", "nt-bf16-bias-relu"])
+def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, target, execution_backend):
+    import torch
+
+    m, n, k = 17, 19, 33
+    dtype = torch.bfloat16 if fused else torch.float16
+    out_dtype = dtype if fused else torch.float32
+    program = gemm_program(
+        m=m,
+        n=n,
+        k=k,
+        dtype="bfloat16" if fused else "float16",
+        out_dtype="bfloat16" if fused else "float32",
+        transpose_b=transpose_b,
+        bias=fused,
+        relu=fused,
+    )
+    scheduled = try_schedule_gemm(program, SimpleNamespace(num_cores=2))
+    compiled = _compile(scheduled, target, execution_backend, out_idx=[])
+
+    # Use exactly representable inputs so a lost or duplicated K tail is visible.
+    a = ((torch.arange(m * k).reshape(m, k) % 17 - 8) / 8).to(dtype)
+    b = ((torch.arange(k * n).reshape(k, n) % 23 - 11) / 8).to(dtype)
+    expected = a.float() @ b.float()
+    inputs = [a, b.T.contiguous() if transpose_b else b]
+    if fused:
+        bias = torch.linspace(-1, 1, n).to(dtype)
+        expected = (expected.to(dtype) + bias).relu()
+        inputs.append(bias)
+
+    # Poison storage past each logical input and pass the original unpadded ABI.
+    guard = 1024
+    arguments = []
+    for value in inputs:
+        storage = torch.full((value.numel() + guard,), float("nan"), device="npu", dtype=dtype)
+        view = storage[: value.numel()].view(value.shape)
+        view.copy_(value)
+        arguments.append(view)
+    output = torch.full((guard + m * n + guard,), -123.0, dtype=out_dtype, device="npu")
+    compiled(*arguments, output[guard:-guard].view(m, n))
+    expected_storage = torch.full(output.shape, -123.0, dtype=out_dtype)
+    expected_storage[guard:-guard].view(m, n).copy_(expected)
+    torch.testing.assert_close(output.cpu(), expected_storage, rtol=0, atol=0)
 
 
 @tilelang.testing.requires_ascend

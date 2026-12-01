@@ -12,6 +12,7 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
+from ...compat.tilelang import gemm_dma_reason
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 
@@ -418,16 +419,19 @@ def try_schedule_reduction(func, config=None):
 
 @tirx.functor.mutator
 class _Epilogue(tirx.PyStmtExprMutator):
-    def __init__(self, accumulator, extra_buffers, m, n):
+    def __init__(self, accumulator, extra_buffers, m, n, out_shape):
         super().__init__()
         self.accumulator = accumulator
         self.extra_buffers = extra_buffers
         self.m, self.n = m, n
+        self.analyzer = tvm.arith.Analyzer()
+        for axis, extent in zip((m, n), out_shape):
+            self.analyzer.bind(axis, tvm.ir.Range(0, extent))
         self.value = tirx.Var("graph_accumulator", "float32")
 
     def visit_buffer_load_(self, node):
         if _same(node.buffer, self.accumulator):
-            if len(node.indices) != 2 or not _equal(node.indices[0], self.m) or not _equal(node.indices[1], self.n):
+            if len(node.indices) != 2 or not all(self.analyzer.can_prove_equal(a, b) for a, b in zip(node.indices, (self.m, self.n))):
                 raise ValueError("GEMM epilogue reads another output tile")
             return self.value
         if not any(_same(node.buffer, buffer) for buffer in self.extra_buffers):
@@ -437,8 +441,10 @@ class _Epilogue(tirx.PyStmtExprMutator):
             raise ValueError("GEMM epilogue supports only static row-major bias tensors")
         expected = [self.n] if len(shape) == 1 else [self.m, self.n]
         expected = [0 if extent == 1 else index for extent, index in zip(shape, expected)]
-        if len(node.indices) != len(expected) or not all(_equal(a, b) for a, b in zip(node.indices, expected)):
+        if len(node.indices) != len(expected) or not all(self.analyzer.can_prove_equal(a, b) for a, b in zip(node.indices, expected)):
             raise ValueError("GEMM epilogue bias uses a non-broadcast index map")
+        if not all(self.analyzer.can_prove(index < extent) for index, extent in zip(node.indices, shape)):
+            raise ValueError("GEMM epilogue bias is too short for the output")
         return node
 
 
@@ -447,8 +453,8 @@ def try_schedule_gemm(func, config=None):
 
     Both logical NN and NT right operands are supported. NN is explicitly
     transposed by GM-to-L1 dn2nz, then the existing L1 NT GEMM lowering is used.
-    Tiles are full, aligned rectangles; nonaligned shapes are not padded by
-    this rule and must use the graph fallback.
+    Cube tiles stay aligned. Ascend's bounded DMA copies clip GM accesses
+    and zero-pad partial GM-to-L1 loads, including transposed loads.
     """
     prepared = _prepare(func)
     if prepared is None:
@@ -461,12 +467,12 @@ def try_schedule_gemm(func, config=None):
     a_shape, b_shape, out_shape = _shape(a), _shape(b), _shape(output)
     if len(a_shape) != 2 or len(b_shape) != 2 or len(out_shape) != 2 or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16"):
         return None
+    if gemm_dma_reason(a_shape, b_shape) is not None:
+        return None
     m_size, k_size = a_shape
     if out_shape[0] != m_size:
         return None
     n_size = out_shape[1]
-    if any(size % 16 for size in (m_size, n_size, k_size)):
-        return None
     spatial = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.DataPar]
     reduction = [it for it in block.iter_vars if it.iter_type == tirx.IterVar.CommReduce]
     if len(spatial) != 2 or len(reduction) != 1:
@@ -526,7 +532,7 @@ def try_schedule_gemm(func, config=None):
         allowed = (tirx.BufferLoad, tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.Cast, tirx.Add, tirx.Max)
         if any(not isinstance(value, allowed) for value in _nodes(final.body.value, tvm.ir.PrimExpr)):
             return None
-        rewriter = _Epilogue(store.buffer, buffers[2:-1], em, en)
+        rewriter = _Epilogue(store.buffer, buffers[2:-1], em, en, out_shape)
         try:
             epilogue = rewriter.visit_expr(final.body.value)
         except (ValueError, tvm.error.TVMError):
@@ -534,11 +540,14 @@ def try_schedule_gemm(func, config=None):
         epilogue_vars = (rewriter.value, em, en)
     elif len(buffers) != 3:
         return None
-    tile_m = next(tile for tile in (64, 32, 16) if m_size % tile == 0)
-    tile_n = next(tile for tile in (64, 32, 16) if n_size % tile == 0)
-    tile_k = next(tile for tile in (64, 32, 16) if k_size % tile == 0)
-    tiles_n = n_size // tile_n
-    tiles = (m_size // tile_m) * tiles_n
+
+    def tile_extent(size):
+        return next((tile for tile in (64, 32) if size % tile == 0), 16)
+
+    tile_m, tile_n, tile_k = map(tile_extent, (m_size, n_size, k_size))
+    tiles_n = (n_size + tile_n - 1) // tile_n
+    tiles_k = (k_size + tile_k - 1) // tile_k
+    tiles = ((m_size + tile_m - 1) // tile_m) * tiles_n
     cores, threads = _settings(config, tiles)
     dtype, out_dtype = str(a.dtype), str(output.dtype)
     mixed = epilogue is not None or out_dtype != "float32"
@@ -565,7 +574,7 @@ def try_schedule_gemm(func, config=None):
                 if tile_id < tiles:
                     m_start = tile_id // tiles_n * tile_m
                     n_start = tile_id % tiles_n * tile_n
-                    for kt in T.Pipelined(k_size // tile_k, num_stages=2):
+                    for kt in T.Pipelined(tiles_k, num_stages=2):
                         T.copy(A[m_start : m_start + tile_m, kt * tile_k : (kt + 1) * tile_k], a_l1)
                         if transpose_b:
                             T.copy(B[kt * tile_k : (kt + 1) * tile_k, n_start : n_start + tile_n], b_l1, transpose=True)
@@ -576,7 +585,8 @@ def try_schedule_gemm(func, config=None):
                         T.copy(accumulator, accumulator_ub, sub_blockid=0)
                         with T.SimtVF(threads=threads):
                             for i, j in T.Parallel(tile_m, tile_n):
-                                C[m_start + i, n_start + j] = apply_epilogue(accumulator_ub[i, j], m_start + i, n_start + j)
+                                if m_start + i < m_size and n_start + j < n_size:
+                                    C[m_start + i, n_start + j] = apply_epilogue(accumulator_ub[i, j], m_start + i, n_start + j)
                     else:
                         T.copy(accumulator, C[m_start : m_start + tile_m, n_start : n_start + tile_n])
 
