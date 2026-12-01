@@ -101,8 +101,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             dim = dim[0]
         if dim is None and x.ndim == 1 and name != "softmax":
             dim = 0
-        if x.ndim == 0 or type(dim) is not int or dim not in (-1, x.ndim - 1) or x.shape[-1] > 16384:
-            return "only final-axis reductions of up to 16384 elements are scheduled"
+        if x.ndim == 0 or type(dim) is not int or dim not in (-1, x.ndim - 1):
+            return "only complete final-axis reductions are scheduled"
+        if x.numel() > 2**31 - 1:
+            return "reduction input exceeds the signed 32-bit element limit"
 
     # The runner allocates fresh dense outputs. Even contiguous singleton axes
     # may have observable noncanonical strides (e.g. from an input view).

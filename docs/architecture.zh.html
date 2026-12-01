@@ -1289,8 +1289,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    if not source_shape or output_shape is None:",
       "        return None",
       "    extent = source_shape[-1]",
-      "    if extent > 16384:",
-      "        return None",
+      "    chunk_size = min(extent, 16384)",
+      "    num_chunks = (extent + chunk_size - 1) // chunk_size",
+      "    # Flattening the padded loop domain can produce an extent of 2**31.",
+      "    column_dtype = \"uint32\" if num_chunks * chunk_size >= 2**31 else \"int32\"",
       "    rows = math.prod(source_shape[:-1])",
       "    if output_shape not in (source_shape[:-1], (*source_shape[:-1], 1)):",
       "        return None"

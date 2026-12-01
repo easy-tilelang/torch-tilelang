@@ -209,8 +209,10 @@ def try_schedule_reduction(func, config=None):
     if not source_shape or output_shape is None:
         return None
     extent = source_shape[-1]
-    if extent > 16384:
-        return None
+    chunk_size = min(extent, 16384)
+    num_chunks = (extent + chunk_size - 1) // chunk_size
+    # Flattening the padded loop domain can produce an extent of 2**31.
+    column_dtype = "uint32" if num_chunks * chunk_size >= 2**31 else "int32"
     rows = math.prod(source_shape[:-1])
     if output_shape not in (source_shape[:-1], (*source_shape[:-1], 1)):
         return None
@@ -292,6 +294,8 @@ def try_schedule_reduction(func, config=None):
             tirx.Evaluate(final.value), None, lambda node: scalar if isinstance(node, tirx.BufferLoad) else None
         ).value
     cores, threads = _settings(config, rows)
+    row_tiles = (rows + cores - 1) // cores
+    row_dtype = "uint32" if row_tiles * cores >= 2**31 else "int32"
     threads = min(threads, 1 << (extent - 1).bit_length())
     in_dtype, out_dtype = str(source.dtype), str(output.dtype)
     from .elementwise import legalize_scalar_arithmetic
@@ -304,15 +308,19 @@ def try_schedule_reduction(func, config=None):
     @T.prim_func
     def graph_reduce(X: T.Tensor(source_shape, in_dtype), Y: T.Tensor(output_shape, out_dtype)):
         with T.Kernel(cores) as bx:
-            x = T.reshape(X, (rows, extent))
-            y = T.reshape(Y, (rows,))
-            for tile in T.serial(T.ceildiv(rows, cores)):
-                row = tile * cores + bx
+            # _shape proved both buffers compact. Express their row views in
+            # elements: T.reshape's intermediate bit count can overflow int32.
+            x = T.Tensor((rows, extent), in_dtype, X.data)
+            y = T.Tensor((rows,), out_dtype, Y.data)
+            for tile in T.serial(row_tiles):
+                row = T.Cast(row_dtype, tile) * cores + bx
                 if row < rows:
                     with T.SimtVF(threads=threads):
                         partial = T.alloc_reducer((1,), "float32", op=op)
                         result = T.alloc_fragment((1,), "float32")
-                        T.reducer_init(partial)
+                        if num_chunks > 1:
+                            for i in T.Parallel(1):
+                                result[i] = T.float32(0) if op == "sum" else T.float32(-math.inf)
                         if op == "max":
                             nan_count = T.alloc_reducer((1,), "float32", op="sum")
                             valid_count = T.alloc_reducer((1,), "float32", op="sum")
@@ -320,13 +328,22 @@ def try_schedule_reduction(func, config=None):
                             valid_result = T.alloc_fragment((1,), "float32")
                             T.reducer_init(nan_count)
                             T.reducer_init(valid_count)
-                        for k in T.Parallel(extent):
-                            value = T.Cast("float32", x[row, k])
-                            T.reducer_update(partial[0], value)
-                            if op == "max":
-                                T.reducer_update(nan_count[0], T.if_then_else(T.isnan(value), T.float32(1), T.float32(0)))
-                                T.reducer_update(valid_count[0], T.if_then_else(value > T.float32(-math.inf), T.float32(1), T.float32(0)))
-                        T.finalize_reducer(partial, result)
+                        for chunk in T.serial(num_chunks):
+                            if num_chunks > 1:
+                                # TileLang combines the seed once at finalize, after
+                                # this chunk's lanes have reduced their contributions.
+                                T.reducer_init(partial, result[0])
+                            else:
+                                T.reducer_init(partial)
+                            for k in T.Parallel(chunk_size):
+                                column = T.Cast(column_dtype, chunk) * chunk_size + k
+                                if column < extent:
+                                    value = T.Cast("float32", x[row, column])
+                                    T.reducer_update(partial[0], value)
+                                    if op == "max":
+                                        T.reducer_update(nan_count[0], T.if_then_else(T.isnan(value), T.float32(1), T.float32(0)))
+                                        T.reducer_update(valid_count[0], T.if_then_else(value > T.float32(-math.inf), T.float32(1), T.float32(0)))
+                            T.finalize_reducer(partial, result)
                         if op == "max":
                             T.finalize_reducer(nan_count, nan_result)
                             T.finalize_reducer(valid_count, valid_result)

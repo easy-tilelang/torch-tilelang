@@ -107,8 +107,24 @@ def test_non_last_axis_reduction_is_not_misidentified():
     assert try_schedule_reduction(te.create_prim_func([source, output])) is None
 
 
-def test_large_reduction_uses_fallback():
-    assert try_schedule_reduction(reduction_program(shape=(1, 32768))) is None
+@pytest.mark.parametrize("op", ["sum", "mean", "max"])
+def test_large_reduction_schedules_bounded_parallel_loops(op):
+    width = 32769
+    scheduled = try_schedule_reduction(reduction_program(op, shape=(2, width), dtype="float32"))
+    assert scheduled is not None
+    extents = [int(loop.extent) for loop in nodes(scheduled, tirx.For) if loop.kind == tirx.ForKind.PARALLEL]
+    assert extents and max(extents) <= 16384
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("shape,op", [((1, 2**31 - 1), "sum"), ((1, 2**31 - 1), "max"), ((2**31 - 1, 1), "sum")])
+def test_large_reduction_codegen_at_int32_limit(shape, op, target):
+    # Rounding a row to whole chunks or the row count to whole core groups
+    # can produce a loop domain larger than signed int32.
+    config = GraphConfig(target=target, num_cores=31)
+    scheduled = try_schedule_reduction(reduction_program(op, shape=shape, dtype="float32"), config)
+    assert scheduled is not None
+    assert lower_for_source(scheduled, config).kernel_source
 
 
 @pytest.mark.parametrize("kind", ["reduction", "gemm"])

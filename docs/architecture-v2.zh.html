@@ -238,7 +238,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd>在完整末轴上调度归约。Softmax 和标准 <code>nn.RMSNorm</code> 由前端展开。RMSNorm 支持有无权重、默认或显式 <code>eps</code>，归一化宽度为 1 到 16384。</dd>
+            <dd>完整末轴的 <code>sum</code>、<code>mean</code>、<code>amax</code> 支持长行，每块最多 16384 个元素。Softmax 的分解路径复用长行归约。标准 <code>nn.RMSNorm</code> 支持宽度 1 到 16384、有无权重、默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -302,7 +302,8 @@
         </div>
         <div>
           <dt>末轴归约与 Softmax</dt>
-          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。<code>softmax</code> 及 <code>nn.Softmax(dim=-1)</code> 展开成求最大值、减法、指数、求和与除法。均要求完整末轴，长度最多 16384。<code>amax</code> 只返回值，带索引的 <code>max(dim)</code> 尚无对应入口。</dd>
+          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除完整末轴。长行在一个归约内核中按块合并，尾块只读有效元素。<code>mean</code> 按整行长度缩放，<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。<code>softmax</code> 及 <code>nn.Softmax(dim=-1)</code> 展开为最大值、减法、指数、求和与除法。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd>对于全为 <code>-0.0</code> 的行，<code>sum</code> 和 <code>mean</code> 的 FP32 累加可返回 <code>+0.0</code>，PyTorch NPU eager 在部分形状和类型下返回 <code>-0.0</code>。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>
         <div>

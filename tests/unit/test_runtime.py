@@ -542,6 +542,21 @@ def test_raw_fx_rmsnorm_requires_live_weight_as_input():
         fx_to_relax(gm, (torch.ones(2, 5, dtype=torch.bfloat16),))
 
 
+@pytest.mark.parametrize("width,within_limit", [(2**30 - 1, True), (2**30, False)])
+def test_ordered_long_reduction_checks_whole_tensor_size(monkeypatch, width, within_limit):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    x = torch.empty((2, width), device="meta")
+    gm = torch.fx.symbolic_trace(lambda x: x.sum(-1))
+    FakeTensorProp(gm).propagate(x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(gm, (x,))
+    report = run.graph_report
+    assert bool(report.partitions) == within_limit
+    if not within_limit:
+        (native,) = report.native_nodes
+        assert "32-bit" in native.reason
+
+
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
 @pytest.mark.parametrize("normalized_shape", [(2, 5), (16385,)])
 def test_unsupported_rmsnorm_shape_stays_native(monkeypatch, normalized_shape, policy):
