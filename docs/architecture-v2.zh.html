@@ -317,11 +317,11 @@
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">
       <h2 id="add-operator-title">新增一个算子要改哪些代码？</h2>
       <h3 id="operator-registry">算子列表怎么维护？</h3>
-      <p>开发者在 <code>backend.py</code> 维护 FX 准入列表，决定哪些调用可以尝试编译。本页的<a href="#operators">算子支持表</a>记录通过验证的用法和限制。例如 <code>pow</code> 已登记，当前可编译的是常量指数 2。沿用已有 Python 列表即可，另建 JSON 或 YAML 会多出一份需要同步的名称清单。<a href="../src/torch_tilelang/backend.py">查看 FX 准入列表</a></p>
+      <p>两种分区策略和 FX 转换入口共用 <code>fx_ops.py</code> 中的函数识别规则。只有登记的 ATen 重载可按基础名称绑定转换器。例如 <code>aten.add.Tensor</code> 可进入加法转换，外部命名空间的同名算子由 Torch 调用原实现。当前支持的参数、形状和类型见<a href="#operators">算子支持表</a>。<a href="../src/torch_tilelang/fx_ops.py">查看重载表</a></p>
       <table class="registry-table" aria-labelledby="operator-registry">
         <thead><tr><th scope="col">变更类型</th><th scope="col">维护位置</th></tr></thead>
         <tbody>
-          <tr><th scope="row">新增函数</th><td>将函数名加入 <code>_FUNCTION_NAMES</code>。<code>_METHOD_NAMES</code> 已包含这个集合，有同名张量方法时，一起核对两种调用的参数。</td></tr>
+          <tr><th scope="row">新增函数</th><td>核对 FX 图中的实际调用。将可转换的 ATen 重载加入 <code>_ATEN_OVERLOADS</code>；仅用于 Python 的名称在 <code>FUNCTION_NAMES</code> 中补充。有同名张量方法时，一起核对两种调用的参数。</td></tr>
           <tr><th scope="row">新增仅限 Tensor 的方法</th><td>将方法名加入 <code>_METHOD_NAMES</code> 的额外集合，例如已有的 <code>half</code> 和 <code>type_as</code>。</td></tr>
           <tr><th scope="row">新增直接调用的模块</th><td>将具体的 <code>nn.Module</code> 类型加入 <code>_MODULE_TYPES</code>，并检查前端转换和有序分区对该模块的处理。</td></tr>
           <tr><th scope="row">扩展已有算子的范围</th><td>沿用原有名称，按需调整参数、分区或调度规则。例如扩展 <code>sum</code> 的归约轴时，修改轴判断和访存规则。</td></tr>

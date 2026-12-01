@@ -10,6 +10,8 @@ from tilelang import tvm
 from tvm import relax, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
+from .fx_ops import FUNCTION_NAMES, function_name, native_function_reason
+
 
 class UnsupportedGraphError(ValueError):
     """A graph is outside the supported graph compiler capability contract."""
@@ -273,16 +275,23 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter()
-    # Dynamo commonly emits aten overloads; the FX importer dispatches using
-    # __name__, so map each overload to the corresponding supported converter.
+    # TVM indexes its FX converters by __name__, which omits the dispatcher
+    # namespace. Check identities here too: fx_to_relax is a public entry point.
     custom_map = {}
     for node in gm.graph.nodes:
-        if node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload):
-            name = node.target.__name__
-            base = name.split(".", 1)[0]
-            if base in importer.convert_map:
-                converter = importer.convert_map[base]
-                custom_map[name] = lambda current, _importer, convert=converter: convert(current)
+        if node.op != "call_function":
+            continue
+        target = node.target
+        base = function_name(target)
+        if node.kwargs.get("out") is not None:
+            raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
+        if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)) or base in FUNCTION_NAMES:
+            reason = native_function_reason(target)
+            if reason is not None:
+                raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
+        if isinstance(target, torch._ops.OpOverload):
+            converter = importer.convert_map[base]
+            custom_map[target.__name__] = lambda current, _importer, convert=converter: convert(current)
     mod = importer.from_fx(
         gm,
         input_info,

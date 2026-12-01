@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import operator
 
 import torch
 from torch import fx
 from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, insert_subgm
 
 from .frontend import UnsupportedGraphError
+from .fx_ops import function_name, native_function_reason
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -39,19 +39,10 @@ def _metadata(node, placeholders):
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
     target = node.target
     if node.op == "call_function":
-        # Operator names alone cannot establish the semantics of a custom
-        # overload: even a supposedly functional vendor schema may write a cache.
-        name = getattr(target, "__name__", "").split(".", 1)[0]
-        if isinstance(target, torch._ops.OpOverload):
-            schema = target._schema
-            if schema.is_mutable or any(ret.alias_info is not None for ret in schema.returns):
-                return "native operator with mutation or aliasing"
-            if target.namespace != "aten":
-                return "native external operator"
-            if target._overloadname not in {"default", "Tensor", "Scalar", "Tensor_Scalar", "dim", "dim_IntList", "int"}:
-                return "native ATen overload outside the TileLang capability set"
-        elif not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
-            return "native external or opaque callable"
+        reason = native_function_reason(target)
+        if reason is not None:
+            return reason
+        name = function_name(target)
     elif node.op == "call_module":
         module = submodules[target]
         name = "softmax" if type(module) is torch.nn.Softmax else "relu"

@@ -500,6 +500,70 @@ def test_frontend_supports_aten_overloads():
     torch.testing.assert_close(runner(x, y), x + y)
 
 
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_torch_compile_keeps_external_add_native(monkeypatch, policy):
+    lib = torch.library.Library(f"tilelang_partition_{policy}", "FRAGMENT")
+    lib.define("add(Tensor x, Tensor y) -> Tensor")
+    calls = []
+
+    def subtract(x, y):
+        calls.append("vendor")
+        return x - y
+
+    lib.impl("add", subtract, "CPU")
+    lib.impl("add", lambda x, y: torch.empty_like(x), "Meta")
+    vendor_add = getattr(torch.ops, lib.ns).add.default
+
+    def model(x, y):
+        return torch.ops.aten.add.Tensor(vendor_add(x, y), y)
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))
+    reports = []
+
+    def capture(gm, inputs):
+        run = backend(gm, inputs)
+        reports.append(run.graph_report)
+        return run
+
+    compiled = torch.compile(model, backend=capture, fullgraph=True)
+    x = torch.tensor([3.0])
+    # Addition and subtraction agree on the first input used for validation.
+    for count, y in enumerate((torch.zeros_like(x), torch.full_like(x, 2)), start=1):
+        torch.testing.assert_close(compiled(x, y), x)
+        assert calls == ["vendor"] * count
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled and part.kernel_count == 1
+    assert part.compiled_calls == 2 and part.fallback_calls == 0
+    if policy == "ordered":
+        assert part.targets == (str(torch.ops.aten.add.Tensor),)
+        assert [node.target for node in report.native_nodes] == [str(vendor_add)]
+
+
+@pytest.mark.parametrize("case", ["external", "external_packet", "rounding", "scalar_int", "out", "python_out"])
+def test_partition_and_frontend_reject_unhandled_targets(case):
+    from torch_tilelang.backend import _SupportedOperators
+
+    graph = torch.fx.Graph()
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    if case in ("external", "external_packet"):
+        lib = torch.library.Library(f"tilelang_{case}_test", "FRAGMENT")
+        lib.define("add(Tensor x, Tensor y) -> Tensor")
+        packet = getattr(torch.ops, lib.ns).add
+        value = graph.call_function(packet if case == "external_packet" else packet.default, (x, y))
+    elif case == "rounding":
+        value = graph.call_function(torch.ops.aten.div.Tensor_mode, (x, y), {"rounding_mode": "trunc"})
+    elif case == "scalar_int":
+        value = graph.call_function(torch.ops.aten.add.int, (2, 3))
+    else:
+        target = torch.add if case == "python_out" else torch.ops.aten.add.out
+        value = graph.call_function(target, (x, y), {"out": x})
+    graph.output(value)
+    assert not _SupportedOperators().is_node_supported({}, value)
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(torch.fx.GraphModule({}, graph), (torch.ones(4), torch.ones(4)))
+
+
 def test_partitioned_backend_keeps_unsupported_torch_operator(monkeypatch):
     backend = _cpu_backend(monkeypatch)
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(torch.sin(x + y)))
@@ -983,6 +1047,28 @@ def test_ordered_policy_is_explicit():
     assert GraphConfig().partition_policy == "conservative"
     with pytest.raises(ValueError, match="partition_policy"):
         GraphConfig(partition_policy="unordered")
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_aten_out_overload_keeps_write_and_alias(monkeypatch, policy):
+    def model(x, y):
+        written = torch.ops.aten.add.out(x, y, out=x)
+        return written, torch.ops.aten.add.Tensor(written, y)
+
+    x, y = torch.tensor([3.0]), torch.tensor([2.0])
+    gm = _trace_ordered(model, x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, [x, y])
+    written, result = run(x, y)
+    assert written is x
+    torch.testing.assert_close(x, torch.tensor([5.0]))
+    torch.testing.assert_close(result, torch.tensor([7.0]))
+    if policy == "conservative":
+        assert run.graph_report.fallback_reason and not run.graph_report.partitions
+    else:
+        (part,) = run.graph_report.partitions
+        assert part.targets == (str(torch.ops.aten.add.Tensor),)
+        assert part.compiled_calls == 1 and part.fallback_calls == 0
+        assert [n.target for n in run.graph_report.native_nodes] == [str(torch.ops.aten.add.out)]
 
 
 def test_ordered_preserves_mutation_through_overlapping_inputs(monkeypatch):

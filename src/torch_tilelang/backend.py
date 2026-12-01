@@ -17,6 +17,7 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
+from .fx_ops import FUNCTION_NAMES, function_name, native_function_reason
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -47,32 +48,7 @@ class GraphReport:
     native_nodes: list[NativeNodeReport] = field(default_factory=list)
 
 
-_FUNCTION_NAMES = frozenset(
-    {
-        "add",
-        "sub",
-        "subtract",
-        "mul",
-        "multiply",
-        "div",
-        "divide",
-        "true_divide",
-        "truediv",
-        "relu",
-        "sum",
-        "mean",
-        "amax",
-        "softmax",
-        "matmul",
-        "mm",
-        "rsqrt",
-        "sqrt",
-        "exp",
-        "square",
-        "pow",
-    }
-)
-_METHOD_NAMES = _FUNCTION_NAMES | {"to", "float", "half", "bfloat16", "type_as"}
+_METHOD_NAMES = FUNCTION_NAMES | {"to", "float", "half", "bfloat16", "type_as"}
 _MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
 _ALIAS_METHODS = frozenset(
     {"view", "reshape", "flatten", "transpose", "permute", "expand", "as_strided", "detach", "contiguous", "narrow", "select"}
@@ -99,10 +75,6 @@ _PURE_TORCH_BOUNDARIES = frozenset({torch.sin, torch.cos, torch.tanh, torch.sigm
 _PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh", "sigmoid"})
 
 
-def _function_name(target) -> str:
-    return getattr(target, "__name__", "").split(".", 1)[0]
-
-
 def _is_dtype_query(node: fx.Node) -> bool:
     return node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "dtype"
 
@@ -127,6 +99,9 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             if _is_dtype_query(node):
                 continue
             target = node.target
+            if isinstance(target, torch._ops.OpOverloadPacket):
+                # Without a selected schema the packet may dispatch a write.
+                return True
             schema = getattr(target, "_schema", None)
             if schema is not None:
                 if schema.is_mutable:
@@ -136,7 +111,7 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
                 random_tag = getattr(torch.Tag, "nondeterministic_seeded", None)
                 if random_tag is not None and random_tag in getattr(target, "tags", ()):
                     return True
-            name = _function_name(target)
+            name = function_name(target)
             if (name.endswith("_") and not name.startswith("__")) or node.kwargs.get("out") is not None:
                 return True
             if target in _INPLACE_OPERATORS:
@@ -153,7 +128,9 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             module = getattr(target, "__module__", "")
             if schema is None and not module.startswith(("torch", "_operator", "operator", "math")):
                 return True
-            if schema is None and module.startswith("torch") and name not in _FUNCTION_NAMES and target not in _PURE_TORCH_BOUNDARIES:
+            if schema is None and module.startswith("torch") and target not in _PURE_TORCH_BOUNDARIES and (
+                name not in FUNCTION_NAMES or native_function_reason(target) is not None
+            ):
                 # A Torch Python function is not necessarily functional (for
                 # example training batch_norm updates running statistics).
                 return True
@@ -162,7 +139,7 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
 
 class _SupportedOperators(OperatorSupportBase):
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
-        name = str(node.target) if node.op == "call_method" else _function_name(node.target)
+        name = str(node.target) if node.op == "call_method" else function_name(node.target)
         alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
         if name in ("add", "sub", "subtract") and alpha != 1:
             return False
@@ -193,14 +170,11 @@ class _SupportedOperators(OperatorSupportBase):
             return False
         if _is_dtype_query(node):
             return True
-        if node.kwargs.get("out") is not None:
+        if node.kwargs.get("out") is not None or native_function_reason(node.target) is not None:
             return False
-        if _function_name(node.target) == "pow":
+        if name == "pow":
             return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
-        if isinstance(node.target, torch._ops.OpOverload):
-            return _function_name(node.target) in _FUNCTION_NAMES
-        module = getattr(node.target, "__module__", "")
-        return module.startswith(("torch", "_operator", "operator")) and _function_name(node.target) in _FUNCTION_NAMES
+        return name in FUNCTION_NAMES
 
 
 def _signature(args):
