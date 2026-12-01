@@ -16,6 +16,7 @@ _ATEN_OVERLOADS = {
     "divide": _BINARY,
     "true_divide": _BINARY,
     "relu": ("default",),
+    "silu": ("default",),
     "sum": ("default", "dim_IntList"),
     "mean": ("default", "dim"),
     "amax": ("default",),
@@ -35,8 +36,9 @@ def function_name(target) -> str:
     return getattr(target, "__name__", "").split(".", 1)[0]
 
 
-def native_function_reason(target) -> str | None:
-    """Check the target's identity before using a name-based FX converter."""
+def native_function_reason(node: torch.fx.Node) -> str | None:
+    """Check the call before using a name-based FX converter."""
+    target = node.target
     name = function_name(target)
     if isinstance(target, torch._ops.OpOverload):
         schema = target._schema
@@ -48,6 +50,10 @@ def native_function_reason(target) -> str | None:
             return "native ATen overload outside the TileLang capability set"
     elif isinstance(target, torch._ops.OpOverloadPacket):
         return "native operator without an explicit overload"
+    elif target is torch.nn.functional.silu:
+        inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
+        if inplace is not False:
+            return "native in-place SiLU"
     elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
         return "native external or opaque callable"
     return None

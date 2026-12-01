@@ -87,6 +87,34 @@ def test_torch_compile_uses_ascend_kernels(dtype, target, execution_backend, mon
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_torch_compile_silu(dtype, target, execution_backend, monkeypatch):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend))
+    compiled = torch.compile(torch.nn.functional.silu, backend=backend, fullgraph=True)
+
+    x = torch.linspace(-8, 8, 65).to(dtype)
+    x[:10] = torch.tensor([float("-inf"), -100, -88, -20, -0.0, 0.0, 20, 100, float("inf"), float("nan")], dtype=dtype)
+    x = x.to("npu")
+    rtol = {torch.float16: 1e-3, torch.bfloat16: 1.6e-2, torch.float32: 1.3e-6}[dtype]
+    for value in (torch.zeros_like(x), x):
+        actual = compiled(value).cpu()
+        expected = torch.nn.functional.silu(value).cpu()
+        # Negative-tail results can be many orders smaller than the default atol.
+        torch.testing.assert_close(actual, expected, equal_nan=True, rtol=rtol, atol=0)
+        zeros = expected == 0
+        assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+    (report,) = reports
+    (partition,) = report.partitions
+    assert partition.compiled and partition.kernel_count == 1
+    assert partition.compiled_calls == 2 and partition.fallback_calls == 0
+    _assert_kernel_backends(kernels, execution_backend)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 def test_graph_preserves_current_stream_and_previous_outputs(target, execution_backend, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)

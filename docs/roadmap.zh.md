@@ -6,7 +6,7 @@
 
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
-| 算子入口与融合 | Softmax 可以分解执行，带权 RMSNorm 有组合示例，融合候选可与基线实测择优 | 直接调用 RMSNorm 的专属入口；SiLU、GELU 等激活的 TileLang 路径；针对热点的单内核 Softmax。见 [FX 算子识别](../src/torch_tilelang/backend.py)、[前端分解](../src/torch_tilelang/frontend.py) |
+| 算子入口与融合 | 非原位 SiLU 可生成单个 TileLang 内核，Softmax 可以分解执行，带权 RMSNorm 有组合示例，融合候选可与基线实测择优 | 直接调用 RMSNorm 的专属入口、GELU 的 TileLang 路径、针对热点的单内核 Softmax。见 [FX 算子识别](../src/torch_tilelang/backend.py)、[前端转换](../src/torch_tilelang/frontend.py) |
 | 归约与矩阵乘 | 支持完整末轴、长度最多 16384 的归约。二维 GEMM 支持同类型 FP16/BF16 输入、FP32 累加，M/N/K 均须是 16 的倍数 | 长行、非末轴归约、带索引的 `max(dim)`；非对齐 GEMM、批量矩阵乘、FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
 | 输入与动态形状 | 同一 NPU 上、连续、零存储偏移、各维为正静态整数的 FP16/BF16/FP32 输入；分区可按具体签名重新准备 | 带偏移和跨步的输入、含长度为 0 的维度的空张量、整数或量化数据；一个编译内核接受符号维度。见 [输入校验](../src/torch_tilelang/frontend.py)、[分区签名](../src/torch_tilelang/backend.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
@@ -18,7 +18,7 @@
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
 | P0　已完成：修正算子准入差异 | 两种分区策略和公开的 FX 转换入口共用[算子身份与重载检查](../src/torch_tilelang/fx_ops.py)。编译显式登记的 ATen 重载，同名外部算子调用原实现。 | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
-| P1a　补常见推理入口 | 第一个算子做 `F.silu` 的非原位形式。用真实 Dynamo 图确认调用目标，再实现转换和必要的逐元素调度。第二个做 `nn.RMSNorm`，复用现有平方、归约和类型转换，明确支持的归一化轴、权重和 `eps`。 | 对照 eager，覆盖 FP16/BF16/FP32、SiLU 的大幅值正负输入、RMSNorm 的有无权重和默认/显式 `eps`。验证目标运算所在的分区实际执行。参考 [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py)。 |
+| P1a　常见推理入口 | 已完成非原位 `F.silu` 和 `aten.silu.default`。下一项是 `nn.RMSNorm`，复用现有平方、归约和类型转换，明确支持的归一化轴、权重和 `eps`。 | SiLU 在 AscendC 和 PTO 上覆盖三种浮点类型、长度 65、大幅值和特殊值，单内核执行。RMSNorm 需对照 eager 验证有无权重和默认/显式 `eps`。[SiLU 真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
 | P1b　扩展归约 | 先用分块归约和合并支持超长末轴，再支持一个指定的非末轴；同步修改有序分区的轴与长度判断。先交付 `sum/mean/amax`，随后让 Softmax 的分解路径复用。 | 覆盖长度 16383、16384、16385 和需要多个完整分块的长行，检查 `keepdim`、输出 dtype、NaN 及 Softmax 全负无穷行。两条后端分别记录正确性和内核调用数。 |
 | P1c　扩展 GEMM | 先给静态二维 GEMM 增加尾块读取、K 维补零与边界写回，再实现同批次、无广播的三维 `bmm`。两个交付均同步更新 FX 准入和 Ascend 调度。可与 P1b 并行。 | 固定另外两维，分别把 M、N、K 设为 15、16、17，再测三维同时有尾块及 batch 为 1、3 的输入。两条后端均对照 eager，原有对齐尺寸和 bias + ReLU 用例继续通过。 |
 

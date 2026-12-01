@@ -500,6 +500,53 @@ def test_frontend_supports_aten_overloads():
     torch.testing.assert_close(runner(x, y), x + y)
 
 
+@pytest.mark.parametrize(
+    ("target", "keyword"),
+    [
+        (torch.nn.functional.silu, None),
+        (torch.nn.functional.silu, "input"),
+        (torch.ops.aten.silu.default, None),
+        (torch.ops.aten.silu.default, "self"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_silu_uses_elementwise_schedule(monkeypatch, target, keyword, dtype):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from tests._ir import calls
+    from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
+
+    graph = torch.fx.Graph()
+    arg = graph.placeholder("x")
+    if keyword is None:
+        value = graph.call_function(target, (arg,))
+    else:
+        value = graph.call_function(target, kwargs={keyword: arg})
+    graph.output(value)
+    gm = torch.fx.GraphModule({}, graph)
+    x = torch.empty(65, dtype=dtype)
+    FakeTensorProp(gm).propagate(x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, [x])
+    (part,) = run.graph_report.partitions
+    assert part.node_names == (value.name,)
+    mod = fx_to_relax(gm, (x,))
+    assert mod["main"].ret_struct_info.dtype == str(dtype).removeprefix("torch.")
+    (func,) = [fn for fn in mod.functions.values() if isinstance(fn, tirx.PrimFunc)]
+    exps = calls(schedule_primfunc(func), "tirx.exp")
+    assert exps and all(call.dtype == "float32" for call in exps)
+
+
+def test_silu_result_feeds_add_and_graph_output():
+    from torch_tilelang.fusion import kernel_count
+
+    def model(x):
+        activated = torch.nn.functional.silu(x)
+        return activated + activated, activated
+
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (torch.zeros(4),))
+    assert kernel_count(mod) == 2
+
+
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
 def test_torch_compile_keeps_external_add_native(monkeypatch, policy):
     lib = torch.library.Library(f"tilelang_partition_{policy}", "FRAGMENT")
@@ -1069,6 +1116,52 @@ def test_aten_out_overload_keeps_write_and_alias(monkeypatch, policy):
         assert part.targets == (str(torch.ops.aten.add.Tensor),)
         assert part.compiled_calls == 1 and part.fallback_calls == 0
         assert [n.target for n in run.graph_report.native_nodes] == [str(torch.ops.aten.add.out)]
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("form", ["positional", "keyword", "module", "aten_inplace", "aten_out"])
+def test_mutating_silu_writes_once_and_preserves_alias(monkeypatch, policy, form):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from torch_tilelang.backend import _SupportedOperators
+
+    graph = torch.fx.Graph()
+    modules = {}
+    arg = graph.placeholder("x")
+    if form == "positional":
+        written = graph.call_function(torch.nn.functional.silu, (arg, True))
+    elif form == "keyword":
+        written = graph.call_function(torch.nn.functional.silu, (arg,), {"inplace": True})
+    elif form == "module":
+        modules["activation"] = torch.nn.SiLU(inplace=True)
+        written = graph.call_module("activation", (arg,))
+    elif form == "aten_inplace":
+        written = graph.call_function(torch.ops.aten.silu_.default, (arg,))
+    else:
+        written = graph.call_function(torch.ops.aten.silu.out, (arg,), {"out": arg})
+    squared = graph.call_function(torch.ops.aten.square.default, (arg,))
+    graph.output((written, squared))
+    gm = torch.fx.GraphModule(modules, graph)
+    x = torch.tensor([-2.0, 0.0, 3.0])
+    FakeTensorProp(gm).propagate(x)
+    assert not _SupportedOperators().is_node_supported(modules, written)
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x,))
+
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, [x])
+    expected = x.clone()
+    for _ in range(2):
+        expected = torch.nn.functional.silu(expected)
+        alias, result = run(x)
+        assert alias is x
+        torch.testing.assert_close(x, expected)
+        torch.testing.assert_close(result, expected.square())
+    if policy == "ordered":
+        (part,) = run.graph_report.partitions
+        assert part.targets == (str(torch.ops.aten.square.default),)
+        assert part.compiled_calls == 2 and part.fallback_calls == 0
+        assert [node.name for node in run.graph_report.native_nodes] == [written.name]
+    else:
+        assert run.graph_report.fallback_reason and not run.graph_report.partitions
 
 
 def test_ordered_preserves_mutation_through_overlapping_inputs(monkeypatch):

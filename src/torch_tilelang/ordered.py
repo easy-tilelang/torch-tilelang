@@ -39,7 +39,7 @@ def _metadata(node, placeholders):
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
     target = node.target
     if node.op == "call_function":
-        reason = native_function_reason(target)
+        reason = native_function_reason(node)
         if reason is not None:
             return reason
         name = function_name(target)
@@ -59,7 +59,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
-    if not node.args or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2):
+    if (not node.args and name != "silu") or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2):
         return "TileLang requires tensor operands passed positionally"
     if node.kwargs.get("rounding_mode") is not None:
         return "native division rounding mode"

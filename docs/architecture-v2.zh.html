@@ -292,7 +292,7 @@
         </div>
         <div>
           <dt>一元逐元素</dt>
-          <dd><code>relu</code>（含非原位 <code>nn.ReLU</code>）、<code>exp</code>、<code>sqrt</code>、<code>rsqrt</code>、<code>square</code>。<code>pow(x, 2)</code> 或 <code>x ** 2</code> 展开为 <code>x * x</code>，只接受常量指数 2。</dd>
+          <dd><code>relu</code>（含非原位 <code>nn.ReLU</code>）、<code>exp</code>、<code>sqrt</code>、<code>rsqrt</code>、<code>square</code>。非原位 <code>F.silu(x)</code> 和 <code>aten.silu.default</code> 生成一个逐元素内核，使用 FP32 计算并返回输入 dtype。<code>pow(x, 2)</code> 或 <code>x ** 2</code> 展开为 <code>x * x</code>，只接受常量指数 2。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a></dd>
         </div>
         <div>
@@ -311,7 +311,7 @@
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">融合图测试</a></dd>
         </div>
       </dl>
-      <p class="section-intro"><strong>组合算子与原生边界。</strong> 带权 RMSNorm 示例由平方、均值、rsqrt、乘法和类型转换组成，直接调用 <code>nn.RMSNorm</code> 的专属入口尚未注册。<code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code>、<code>F.gelu</code>、<code>F.silu</code> 在图中可交给 Torch 执行。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm 示例</a> · <a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
+      <p class="section-intro"><strong>组合算子与原生边界。</strong> 带权 RMSNorm 示例由平方、均值、rsqrt、乘法和类型转换组成，直接调用 <code>nn.RMSNorm</code> 的专属入口尚未注册。<code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code>、<code>F.gelu</code> 在图中可交给 Torch 执行。有序分区也将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm 示例</a> · <a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
     </section>
 
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">

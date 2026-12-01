@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from tilelang import tvm
-from tvm import relax, topi
+from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import FUNCTION_NAMES, function_name, native_function_reason
@@ -22,6 +22,19 @@ _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 def _has_forward_hooks(gm: torch.fx.GraphModule) -> bool:
     return any(module._forward_hooks or module._forward_pre_hooks for module in gm.modules())
+
+
+def _legalize_silu(bb, call):
+    def silu(x):
+        def compute(*indices):
+            # Taking the reciprocal first can flush sigmoid(-88) to zero on
+            # Ascend even though the SiLU result is a normal FP32 number.
+            value = x[indices].astype("float32")
+            return (value / (1.0 + tirx.exp(-value))).astype(x.dtype)
+
+        return te.compute(x.shape, compute, name="silu")
+
+    return bb.call_te(silu, call.args[0], primfunc_name_hint="silu")
 
 
 def _legalize_binary(bb, call):
@@ -76,6 +89,8 @@ class _AscendFXImporter(TorchFXImporter):
                 "mean": self._mean,
                 "amax": self._amax,
                 "softmax": self._softmax,
+                "silu": self._silu,
+                torch.nn.SiLU: self._silu,
                 "bfloat16": self._bfloat16,
                 "add": self._add,
                 "sub": self._sub,
@@ -92,6 +107,12 @@ class _AscendFXImporter(TorchFXImporter):
             }
         )
         return mapping
+
+    def _silu(self, node):
+        if node.op == "call_module" and self.named_modules[node.target].inplace:
+            raise UnsupportedGraphError("Graph conversion requires out-of-place SiLU")
+        arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+        return self.block_builder.emit(relax.op.nn.silu(self.env[arg]))
 
     def _matmul(self, node):
         lhs, rhs = self.retrieve_args(node)[:2]
@@ -286,7 +307,7 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         if node.kwargs.get("out") is not None:
             raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
         if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)) or base in FUNCTION_NAMES:
-            reason = native_function_reason(target)
+            reason = native_function_reason(node)
             if reason is not None:
                 raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
         if isinstance(target, torch._ops.OpOverload):
@@ -300,9 +321,11 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         no_bind_return_tuple=False,
         custom_convert_map=custom_map,
     )
+    legalizers = {f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}
+    legalizers["relax.nn.silu"] = _legalize_silu
     return tvm.transform.Sequential(
         [
-            relax.transform.LegalizeOps({f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}),
+            relax.transform.LegalizeOps(legalizers),
             relax.transform.AnnotateTIROpPattern(),
             relax.transform.DeadCodeElimination(),
         ]

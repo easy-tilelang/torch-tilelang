@@ -48,7 +48,7 @@ class GraphReport:
     native_nodes: list[NativeNodeReport] = field(default_factory=list)
 
 
-_METHOD_NAMES = FUNCTION_NAMES | {"to", "float", "half", "bfloat16", "type_as"}
+_METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
 _MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
 _ALIAS_METHODS = frozenset(
     {"view", "reshape", "flatten", "transpose", "permute", "expand", "as_strided", "detach", "contiguous", "narrow", "select"}
@@ -71,7 +71,7 @@ _INPLACE_OPERATORS = frozenset(
         operator.setitem,
     }
 )
-_PURE_TORCH_BOUNDARIES = frozenset({torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu, torch.nn.functional.silu})
+_PURE_TORCH_BOUNDARIES = frozenset({torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu})
 _PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh", "sigmoid"})
 
 
@@ -129,7 +129,7 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             if schema is None and not module.startswith(("torch", "_operator", "operator", "math")):
                 return True
             if schema is None and module.startswith("torch") and target not in _PURE_TORCH_BOUNDARIES and (
-                name not in FUNCTION_NAMES or native_function_reason(target) is not None
+                name not in FUNCTION_NAMES or native_function_reason(node) is not None
             ):
                 # A Torch Python function is not necessarily functional (for
                 # example training batch_norm updates running statistics).
@@ -170,7 +170,7 @@ class _SupportedOperators(OperatorSupportBase):
             return False
         if _is_dtype_query(node):
             return True
-        if node.kwargs.get("out") is not None or native_function_reason(node.target) is not None:
+        if node.kwargs.get("out") is not None or native_function_reason(node) is not None:
             return False
         if name == "pow":
             return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
