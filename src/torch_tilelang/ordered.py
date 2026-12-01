@@ -59,7 +59,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
-    if (not node.args and name != "silu") or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2):
+    if (not node.args and name not in {"silu", "rms_norm"}) or (name in _BINARY_ARITHMETIC | {"matmul", "mm"} and len(node.args) < 2):
         return "TileLang requires tensor operands passed positionally"
     if node.kwargs.get("rounding_mode") is not None:
         return "native division rounding mode"
@@ -120,6 +120,10 @@ def partition_in_order(gm, example_inputs, support, validate_inputs, report):
     regions = []
     region = []
     for node in gm.graph.nodes:
+        if node.op == "get_attr":
+            parent, _, attr = str(node.target).rpartition(".")
+            if attr == "weight" and type(submodules.get(parent)) is torch.nn.RMSNorm:
+                placeholders[node] = submodules[parent].weight
         reason = None
         if node.op in ("call_function", "call_method", "call_module"):
             reason = _native_reason(node, submodules, placeholders, support, validate_inputs)

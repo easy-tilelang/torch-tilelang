@@ -10,7 +10,7 @@ from tilelang import tvm
 from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
-from .fx_ops import FUNCTION_NAMES, function_name, native_function_reason
+from .fx_ops import FUNCTION_NAMES, function_name, is_plain_rms_norm, native_function_reason, rms_norm_args, rms_norm_argument_reason
 
 
 class UnsupportedGraphError(ValueError):
@@ -89,6 +89,8 @@ class _AscendFXImporter(TorchFXImporter):
                 "mean": self._mean,
                 "amax": self._amax,
                 "softmax": self._softmax,
+                "rms_norm": self._rms_norm,
+                torch.nn.RMSNorm: self._rms_norm,
                 "silu": self._silu,
                 torch.nn.SiLU: self._silu,
                 "bfloat16": self._bfloat16,
@@ -107,6 +109,40 @@ class _AscendFXImporter(TorchFXImporter):
             }
         )
         return mapping
+
+    def _rms_norm(self, node):
+        if node.op == "call_module":
+            module = self.named_modules[node.target]
+            arg = node.args[0] if node.args else node.kwargs["x"]
+            shape, weight, eps = module.normalized_shape, None, module.eps
+        else:
+            arg, shape, weight, eps = rms_norm_args(node)
+        reason = rms_norm_argument_reason(shape, eps)
+        if reason is not None:
+            raise UnsupportedGraphError(reason)
+        value = self.env[arg]
+        input_shape = value.struct_info.shape.values
+        if len(input_shape) == 0 or int(input_shape[-1]) != shape[0]:
+            raise UnsupportedGraphError("RMSNorm normalized_shape must match the input's final dimension")
+        output_dtype = value.struct_info.dtype
+        x = self._cast_value(value, "float32")
+        emit = self.block_builder.emit
+        squares = emit(relax.op.square(x))
+        mean_square = emit(relax.op.mean(squares, axis=-1, keepdims=True))
+        # Torch's default epsilon uses the accumulation dtype for all three
+        # input dtypes. The affine multiply precedes the final narrowing cast.
+        epsilon = torch.finfo(torch.float32).eps if eps is None else eps
+        stabilized = emit(relax.op.add(mean_square, relax.const(epsilon, "float32")))
+        scale = emit(relax.op.rsqrt(stabilized))
+        normalized = emit(relax.op.multiply(x, scale))
+        if weight is not None:
+            w = self.env[weight]
+            if tuple(int(dim) for dim in w.struct_info.shape.values) != tuple(shape):
+                raise UnsupportedGraphError("RMSNorm weight shape must match normalized_shape")
+            if w.struct_info.dtype not in ("float16", "bfloat16", "float32"):
+                raise UnsupportedGraphError("RMSNorm weight must have a supported floating point dtype")
+            normalized = emit(relax.op.multiply(normalized, self._cast_value(w, "float32")))
+        return self._cast_value(normalized, output_dtype)
 
     def _silu(self, node):
         if node.op == "call_module" and self.named_modules[node.target].inplace:
@@ -300,6 +336,14 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     # namespace. Check identities here too: fx_to_relax is a public entry point.
     custom_map = {}
     for node in gm.graph.nodes:
+        if node.op == "call_module":
+            module = gm.get_submodule(node.target)
+            if type(module) is torch.nn.RMSNorm:
+                if not is_plain_rms_norm(module):
+                    raise UnsupportedGraphError("Graph conversion requires the standard RMSNorm forward")
+                if module.weight is not None:
+                    # The Dynamo/backend path lifts this weight before conversion.
+                    raise UnsupportedGraphError("RMSNorm module weights must be passed as graph inputs before conversion")
         if node.op != "call_function":
             continue
         target = node.target

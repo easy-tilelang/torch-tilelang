@@ -17,7 +17,7 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
-from .fx_ops import FUNCTION_NAMES, function_name, native_function_reason
+from .fx_ops import FUNCTION_NAMES, function_name, is_plain_rms_norm, native_function_reason, rms_norm_argument_reason
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -71,12 +71,35 @@ _INPLACE_OPERATORS = frozenset(
         operator.setitem,
     }
 )
-_PURE_TORCH_BOUNDARIES = frozenset({torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu})
+_PURE_TORCH_BOUNDARIES = frozenset({
+    torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu,
+    torch.rms_norm, torch.nn.functional.rms_norm,
+})
 _PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh", "sigmoid"})
 
 
 def _is_dtype_query(node: fx.Node) -> bool:
     return node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "dtype"
+
+
+def _expand_rms_norm_modules(gm):
+    # A weight read in the outer graph remains live when the user replaces a
+    # Parameter. Importing it as a Relax constant would freeze the first value.
+    for node in gm.graph.nodes:
+        if node.op != "call_module":
+            continue
+        module = gm.get_submodule(node.target)
+        if not is_plain_rms_norm(module) or rms_norm_argument_reason(module.normalized_shape, module.eps) is not None:
+            continue
+        value = node.args[0] if node.args else node.kwargs["x"]
+        weight = None
+        if module.weight is not None:
+            with gm.graph.inserting_before(node):
+                weight = gm.graph.get_attr(f"{node.target}.weight")
+        node.op = "call_function"
+        node.target = torch.rms_norm
+        node.args = (value, module.normalized_shape, weight, module.eps)
+        node.kwargs = {}
 
 
 def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
@@ -93,7 +116,7 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             module = gm.get_submodule(str(node.target))
             # An opaque module may mutate its inputs or internal state. Keep
             # it in its original graph instead of moving partitions across it.
-            if type(module) not in _MODULE_TYPES or getattr(module, "inplace", False):
+            if (type(module) not in _MODULE_TYPES and not is_plain_rms_norm(module)) or getattr(module, "inplace", False):
                 return True
         elif node.op == "call_function":
             if _is_dtype_query(node):
@@ -299,6 +322,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
+        _expand_rms_norm_modules(partitioned)
         support = _SupportedOperators()
         report = GraphReport()
         if ordered:

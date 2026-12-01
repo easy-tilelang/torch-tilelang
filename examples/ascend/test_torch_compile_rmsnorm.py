@@ -1,4 +1,4 @@
-"""Check a weighted RMSNorm module with float32 statistics through torch.compile.
+"""Check both standard and explicitly decomposed RMSNorm through torch.compile.
 
 Run directly or with pytest; --device, --dtype and --seed are optional:
     python examples/ascend/test_torch_compile_rmsnorm.py
@@ -26,9 +26,10 @@ class RMSNorm(torch.nn.Module):
         return normalized.to(x.dtype) * self.weight
 
 
-def test_torch_compile_rmsnorm(device, dtype, seed):
+@pytest.mark.parametrize("module_cls", [torch.nn.RMSNorm, RMSNorm], ids=["standard", "composed"])
+def test_torch_compile_rmsnorm(device, dtype, seed, module_cls):
     torch.manual_seed(seed)
-    model = RMSNorm(128).eval().to(device=device, dtype=dtype)
+    model = module_cls(128).eval().to(device=device, dtype=dtype)
     compiled = torch.compile(
         model,
         backend="tilelang",

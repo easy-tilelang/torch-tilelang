@@ -480,6 +480,90 @@ def test_rmsnorm_arithmetic_keeps_fp32_statistics(dtype):
     torch.testing.assert_close(runner(x, weight), gm(x, weight))
 
 
+@pytest.mark.parametrize("target", [torch.rms_norm, torch.nn.functional.rms_norm, torch.ops.aten.rms_norm.default])
+def test_rmsnorm_function_targets_accept_keyword_input(monkeypatch, target):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    graph = torch.fx.Graph()
+    arg = graph.placeholder("x")
+    norm = graph.call_function(target, kwargs={"input": arg, "normalized_shape": (5,)})
+    graph.output(norm)
+    gm = torch.fx.GraphModule({}, graph)
+    x = torch.linspace(-1e-4, 1e-4, 10).reshape(2, 5)
+    FakeTensorProp(gm).propagate(x)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))
+    run = backend(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert part.compiled and part.node_names == (norm.name,) and part.fallback_calls == 0
+
+
+@pytest.mark.parametrize("entry", ["dynamo", "fx_child"])
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_rmsnorm_reads_current_module_weight(monkeypatch, entry, policy):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    norm = torch.nn.RMSNorm(5, eps=1e-4)
+    model = torch.nn.Sequential(norm).eval()
+    x = torch.arange(1, 11, dtype=torch.float32).reshape(2, 5)
+    reports = []
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))
+
+    def capture(gm, inputs):
+        run = backend(gm, inputs)
+        reports.append(run.graph_report)
+        return run
+
+    with torch.no_grad():
+        if entry == "dynamo":
+            compiled = torch.compile(model, backend=capture, fullgraph=True)
+        else:
+            gm = torch.fx.symbolic_trace(model)
+            assert any(node.op == "call_module" for node in gm.graph.nodes)
+            FakeTensorProp(gm, mode=FakeTensorMode(allow_non_fake_inputs=True)).propagate(x)
+            with pytest.raises(UnsupportedGraphError, match="weight"):
+                fx_to_relax(gm, (x,))
+            compiled = capture(gm, (x,))
+        torch.testing.assert_close(compiled(x), model(x))
+        norm.weight.copy_(torch.arange(2, 7))
+        torch.testing.assert_close(compiled(x), model(x))
+        norm.weight = torch.nn.Parameter(torch.full_like(norm.weight, -1.0))
+        torch.testing.assert_close(compiled(x), model(x))
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled and part.compiled_calls == 3 and part.fallback_calls == 0
+
+
+def test_raw_fx_rmsnorm_requires_live_weight_as_input():
+    model = torch.nn.Sequential(torch.nn.RMSNorm(5, dtype=torch.bfloat16))
+    gm = torch.fx.symbolic_trace(model)
+    with pytest.raises(UnsupportedGraphError, match="weights must be passed as graph inputs"):
+        fx_to_relax(gm, (torch.ones(2, 5, dtype=torch.bfloat16),))
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("normalized_shape", [(2, 5), (16385,)])
+def test_unsupported_rmsnorm_shape_stays_native(monkeypatch, normalized_shape, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def model(x):
+        return torch.relu(torch.rms_norm(x, normalized_shape))
+
+    gm = torch.fx.symbolic_trace(model)
+    x = torch.linspace(-1.0, 1.0, normalized_shape[-1]).expand(2, -1).contiguous()
+    FakeTensorProp(gm).propagate(x)
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x,))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert part.compiled and part.kernel_count == 1 and part.fallback_calls == 0
+    if policy == "ordered":
+        (native,) = run.graph_report.native_nodes
+        assert native.name == next(node.name for node in gm.graph.nodes if node.target is torch.rms_norm)
+
+
 def test_non_square_pow_remains_a_torch_partition_boundary(monkeypatch):
     backend = _cpu_backend(monkeypatch)
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(torch.pow(x + y, 3)))
