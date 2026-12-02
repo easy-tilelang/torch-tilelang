@@ -1,0 +1,229 @@
+{
+  "workload": "ffn",
+  "input_shapes": [
+    [
+      128,
+      256
+    ],
+    [
+      256,
+      1024
+    ],
+    [
+      1024
+    ],
+    [
+      1024,
+      256
+    ],
+    [
+      256
+    ]
+  ],
+  "dtype": "bfloat16",
+  "seed": 0,
+  "device": "npu:0",
+  "device_name": "Ascend950PR_957b",
+  "versions": {
+    "torch": "2.12.0+cpu",
+    "torch-npu": "2.12.0.post2",
+    "tilelang": "0.1.15+gitabaa21cb"
+  },
+  "target": "ascendc",
+  "execution_backend": "tvm_ffi",
+  "partition_policy": "ordered",
+  "fusion": "off",
+  "graph": {
+    "graphs": [
+      {
+        "partitions": [
+          {
+            "name": "tilelang_partition_0",
+            "compiled": true,
+            "kernel_count": 3,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "fallback_reason": null,
+            "fusion_decision": null,
+            "target_backend": "ascend",
+            "execution_backend": "tvm_ffi",
+            "node_names": [
+              "matmul",
+              "add"
+            ],
+            "targets": [
+              "_operator.matmul",
+              "_operator.add"
+            ]
+          },
+          {
+            "name": "tilelang_partition_1",
+            "compiled": true,
+            "kernel_count": 4,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "fallback_reason": null,
+            "fusion_decision": null,
+            "target_backend": "ascend",
+            "execution_backend": "tvm_ffi",
+            "node_names": [
+              "matmul_1",
+              "add_1",
+              "add_2"
+            ],
+            "targets": [
+              "_operator.matmul",
+              "_operator.add",
+              "_operator.add"
+            ]
+          }
+        ],
+        "fallback_reason": null,
+        "native_nodes": [
+          {
+            "name": "gelu",
+            "target": "torch._C._nn.gelu",
+            "reason": "native operator outside the TileLang capability set"
+          }
+        ]
+      }
+    ],
+    "partition_count": 2,
+    "kernel_count": 7,
+    "compiled_calls": 4,
+    "fallback_calls": 0,
+    "native_node_count": 1,
+    "native_targets": {
+      "torch._C._nn.gelu": 1
+    }
+  },
+  "local_operator": {
+    "name": "gelu",
+    "input_shape": [
+      128,
+      1024
+    ],
+    "graph": null
+  },
+  "timing": {
+    "protocol": {
+      "rounds": 5,
+      "variant_order": "reversed on alternating rounds",
+      "cache_flush": false,
+      "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+      "event_warmup_calls": 10,
+      "event_samples_per_round": 101,
+      "wall_boundary": "host elapsed time for one call through device synchronization",
+      "wall_warmup_ms": 10,
+      "wall_repeat_budget_ms": 30,
+      "round_statistic": "median",
+      "max_relative_range": 0.02,
+      "speedup_statistic": "median of paired eager/compiled ratios with stable timings and consistent direction"
+    },
+    "scopes": {
+      "whole_graph": {
+        "variants": {
+          "compiled": {
+            "event_ms": [
+              0.09666399657726288,
+              0.09441599994897842,
+              0.0922200009226799,
+              0.09443899989128113,
+              0.09337799996137619
+            ],
+            "wall_ms": [
+              0.09998999303206801,
+              0.09892898378893733,
+              0.10107201524078846,
+              0.09977997979149222,
+              0.09903899626806378
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.04706824751085063,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": false,
+                "relative_range": 0.021477569511733414,
+                "reason": "missing, non-finite, or more than 2% variability"
+              }
+            },
+            "median_event_ms": 0.09441599994897842,
+            "median_wall_ms": 0.09977997979149222
+          },
+          "eager": {
+            "event_ms": [
+              0.019898999482393265,
+              0.02600100077688694,
+              0.0331449992954731,
+              0.03309600055217743,
+              0.03305700048804283
+            ],
+            "wall_ms": [
+              0.03469199873507023,
+              0.03454199759289622,
+              0.03999000182375312,
+              0.039087957702577114,
+              0.0402699806727469
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.40070180650150317,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": false,
+                "relative_range": 0.14654086364489238,
+                "reason": "missing, non-finite, or more than 2% variability"
+              }
+            },
+            "median_event_ms": 0.03305700048804283,
+            "median_wall_ms": 0.039087957702577114
+          }
+        },
+        "eager_over_compiled": {
+          "event": null,
+          "wall": null
+        }
+      },
+      "gelu": {
+        "variants": {
+          "eager": {
+            "event_ms": [
+              0.005824999883770943,
+              0.0068430001847445965,
+              0.006761999800801277,
+              0.006833000108599663,
+              0.0068660001270473
+            ],
+            "wall_ms": [
+              0.013330020010471344,
+              0.014741963241249323,
+              0.014471006579697132,
+              0.014871999155730009,
+              0.014933000784367323
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.15234892824986324,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": false,
+                "relative_range": 0.1087359090280931,
+                "reason": "missing, non-finite, or more than 2% variability"
+              }
+            },
+            "median_event_ms": 0.006833000108599663,
+            "median_wall_ms": 0.014741963241249323
+          }
+        },
+        "eager_over_compiled": {}
+      }
+    }
+  }
+}

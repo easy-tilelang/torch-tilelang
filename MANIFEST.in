@@ -1,5 +1,6 @@
 include LICENSE README.md
 recursive-include docs *.md
+recursive-include docs/benchmarks *.json
 recursive-include constraints *.md *.txt
 recursive-include examples *.py
 recursive-include tests *.py

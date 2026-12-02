@@ -1,17 +1,18 @@
-"""Run Torch compilation and separate retiling from graph fusion performance.
+"""Benchmark Ascend graph schedules and representative Transformer subgraphs.
 
-Example:
+Examples:
     python scripts/benchmark_graph.py --bench --output /tmp/ascend-graph.json
+    python scripts/benchmark_graph.py --workload attention --target pto --bench --output /tmp/attention.json
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from functools import partial
+from importlib.metadata import version
 import json
-import math
 from pathlib import Path
-import statistics
 
 import torch
 
@@ -20,6 +21,12 @@ from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from torch_tilelang.runtime import build_runner
 from tilelang.profiler import do_bench
+
+if __package__:
+    from . import transformer_timing, transformer_workloads
+else:
+    import transformer_timing
+    import transformer_workloads
 
 
 def model(x, bias):
@@ -44,19 +51,7 @@ def kernel_metadata(kernel):
 def summarize_measurements(result):
     """Keep noisy or missing evidence separate from a valid comparison."""
     for variant in result["variants"].values():
-        variant["timing_validity"] = {}
-        for method in ("event", "wall"):
-            samples = variant[method + "_ms"]
-            valid = len(samples) >= 3 and all(math.isfinite(value) and value > 0 for value in samples)
-            median = statistics.median(samples) if valid else None
-            spread = (max(samples) - min(samples)) / median if valid else None
-            valid = valid and spread <= 0.02
-            variant["median_" + method + "_ms"] = median
-            variant["timing_validity"][method] = {
-                "valid": valid,
-                "relative_range": spread,
-                "reason": "valid" if valid else "missing, non-finite, or more than 2% variability",
-            }
+        transformer_timing.summarize_variant(variant)
     rows = result["variants"]
     isolated = result["performance_attribution"]["fusion_isolated"]
     comparison = "fusion_speedup_B_over_C" if isolated else "combined_epilogue_speedup_B_over_C"
@@ -70,13 +65,61 @@ def summarize_measurements(result):
         result["fusion_speedup_B_over_C"] = None
 
 
+def benchmark_transformer(args, device):
+    options = {"target": args.target} if args.target else {}
+    config = GraphConfig(partition_policy="ordered", strict=True, fusion="off", execution_backend=args.execution_backend, **options)
+    with torch.no_grad():
+        workload = transformer_workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
+        compiled, graph = transformer_workloads.compile_and_validate(workload, config)
+        cases = {"whole_graph": {"compiled": partial(compiled, *workload.inputs), "eager": partial(workload.model, *workload.inputs)}}
+        result = {
+            "workload": args.workload,
+            "input_shapes": [list(value.shape) for value in workload.inputs],
+            "dtype": args.dtype,
+            "seed": args.seed,
+            "device": str(device),
+            "device_name": torch.npu.get_device_name(device),
+            "versions": {name: version(name) for name in ("torch", "torch-npu", "tilelang")},
+            "target": config.target,
+            "execution_backend": config.execution_backend,
+            "partition_policy": config.partition_policy,
+            "fusion": config.fusion,
+            "graph": graph,
+        }
+        if args.native_softmax_control:
+            control, result["native_softmax_control"] = transformer_workloads.compile_attention_control(workload, config)
+            cases["whole_graph"]["native_softmax"] = partial(control, *workload.inputs)
+        else:
+            probe_graph = None
+            cases[workload.probe_name] = {"eager": partial(workload.probe_model, *workload.probe_inputs)}
+            native_ops = {target.removesuffix(".default").rsplit(".", 1)[-1] for target in graph["native_targets"]}
+            if workload.probe_name not in native_ops:
+                probe, probe_graph = transformer_workloads.compile_and_validate(workload, config, probe=True)
+                cases[workload.probe_name]["compiled"] = partial(probe, *workload.probe_inputs)
+            result["local_operator"] = {"name": workload.probe_name, "input_shape": list(workload.probe_inputs[0].shape), "graph": probe_graph}
+        result["timing"] = transformer_timing.benchmark_callables(cases, device, args.repeats) if args.bench else None
+        return result
+
+
+def write_result(result, output):
+    serialized = json.dumps(result, indent=2)
+    print(serialized)
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(serialized + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rows", type=int, default=1024)
-    parser.add_argument("--cols", type=int, default=1024)
-    parser.add_argument("--k", type=int, default=256)
-    parser.add_argument("--workload", choices=("elementwise", "gemm_epilogue"), default="elementwise")
-    parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), default="float32")
+    parser.add_argument("--rows", type=int)
+    parser.add_argument("--cols", type=int)
+    parser.add_argument("--k", type=int)
+    parser.add_argument("--workload", choices=("elementwise", "gemm_epilogue", "ffn", "attention"), default="elementwise")
+    parser.add_argument(
+        "--native-softmax-control", action="store_true",
+        help="With attention, compare whole graphs with compiled and Torch-native softmax on the same inputs",
+    )
+    parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), help="Defaults to bfloat16 for ffn/attention, otherwise float32")
     parser.add_argument("--device", default="npu:0")
     parser.add_argument(
         "--target",
@@ -88,22 +131,35 @@ def main():
         choices=("auto", "tvm_ffi", "pto"),
         help="Execution adapter; auto resolves to tvm_ffi for AscendC and pto for PTO",
     )
-    parser.add_argument("--default-tile", type=int, default=1024)
-    parser.add_argument("--candidate-tile", type=int, default=2048)
+    parser.add_argument("--default-tile", type=int)
+    parser.add_argument("--candidate-tile", type=int)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-dir", type=Path)
     args = parser.parse_args()
+    transformer = args.workload in ("ffn", "attention")
+    if args.native_softmax_control and args.workload != "attention":
+        parser.error("--native-softmax-control requires --workload attention")
+    args.dtype = args.dtype or ("bfloat16" if transformer else "float32")
+    schedule_options = (args.rows, args.cols, args.k, args.default_tile, args.candidate_tile, args.source_dir)
+    if transformer and any(value is not None for value in schedule_options):
+        parser.error("shape, tile, and source-dir options apply only to the elementwise and gemm_epilogue workloads")
+    for field, default in (("rows", 1024), ("cols", 1024), ("k", 256), ("default_tile", 1024), ("candidate_tile", 2048)):
+        if getattr(args, field) is None:
+            setattr(args, field, default)
     if min(args.rows, args.cols, args.k, args.repeats) <= 0:
         parser.error("rows, cols, k, and repeats must be positive")
     if args.bench and args.repeats < 3:
         parser.error("benchmarking requires at least three complete rounds")
-    if args.workload == "gemm_epilogue" and args.dtype == "float32":
-        parser.error("the initial GEMM schedule requires float16 or bfloat16 inputs")
+    if args.workload != "elementwise" and args.dtype == "float32":
+        parser.error("GEMM workloads require float16 or bfloat16 inputs")
     device = torch.device(args.device)
     torch.npu.set_device(device)
+    if transformer:
+        write_result(benchmark_transformer(args, device), args.output)
+        return
     torch.manual_seed(args.seed)
     dtype = getattr(torch, args.dtype)
     selected_model = model if args.workload == "elementwise" else gemm_epilogue
@@ -209,11 +265,7 @@ def main():
                         )
                         result["variants"][name][method + "_ms"].append(latency)
         summarize_measurements(result)
-    serialized = json.dumps(result, indent=2)
-    print(serialized)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(serialized + "\n")
+    write_result(result, args.output)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,252 @@
+{
+  "workload": "attention",
+  "input_shapes": [
+    [
+      4,
+      128,
+      64
+    ],
+    [
+      4,
+      64,
+      128
+    ],
+    [
+      4,
+      128,
+      64
+    ]
+  ],
+  "dtype": "bfloat16",
+  "seed": 0,
+  "device": "npu:0",
+  "device_name": "Ascend950PR_957b",
+  "versions": {
+    "torch": "2.12.0+cpu",
+    "torch-npu": "2.12.0.post2",
+    "tilelang": "0.1.15+gitabaa21cb"
+  },
+  "target": "pto",
+  "execution_backend": "pto",
+  "partition_policy": "ordered",
+  "fusion": "off",
+  "graph": {
+    "graphs": [
+      {
+        "partitions": [
+          {
+            "name": "tilelang_partition_0",
+            "compiled": true,
+            "kernel_count": 14,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "fallback_reason": null,
+            "fusion_decision": null,
+            "target_backend": "pto",
+            "execution_backend": "pto",
+            "node_names": [
+              "bmm",
+              "mul",
+              "softmax",
+              "bmm_1"
+            ],
+            "targets": [
+              "torch._VariableFunctionsClass.bmm",
+              "_operator.mul",
+              "torch._VariableFunctionsClass.softmax",
+              "torch._VariableFunctionsClass.bmm"
+            ]
+          }
+        ],
+        "fallback_reason": null,
+        "native_nodes": []
+      }
+    ],
+    "partition_count": 1,
+    "kernel_count": 14,
+    "compiled_calls": 2,
+    "fallback_calls": 0,
+    "native_node_count": 0,
+    "native_targets": {}
+  },
+  "native_softmax_control": {
+    "graphs": [
+      {
+        "partitions": [
+          {
+            "name": "tilelang_partition_0",
+            "compiled": true,
+            "kernel_count": 5,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "fallback_reason": null,
+            "fusion_decision": null,
+            "target_backend": "pto",
+            "execution_backend": "pto",
+            "node_names": [
+              "bmm",
+              "mul"
+            ],
+            "targets": [
+              "torch._VariableFunctionsClass.bmm",
+              "_operator.mul"
+            ]
+          },
+          {
+            "name": "tilelang_partition_1",
+            "compiled": true,
+            "kernel_count": 2,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "fallback_reason": null,
+            "fusion_decision": null,
+            "target_backend": "pto",
+            "execution_backend": "pto",
+            "node_names": [
+              "bmm_1"
+            ],
+            "targets": [
+              "torch._VariableFunctionsClass.bmm"
+            ]
+          }
+        ],
+        "fallback_reason": null,
+        "native_nodes": [
+          {
+            "name": "_softmax_default",
+            "target": "aten._softmax.default",
+            "reason": "native ATen overload outside the TileLang capability set"
+          }
+        ]
+      }
+    ],
+    "partition_count": 2,
+    "kernel_count": 7,
+    "compiled_calls": 4,
+    "fallback_calls": 0,
+    "native_node_count": 1,
+    "native_targets": {
+      "aten._softmax.default": 1
+    }
+  },
+  "timing": {
+    "protocol": {
+      "rounds": 5,
+      "variant_order": "reversed on alternating rounds",
+      "cache_flush": false,
+      "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+      "event_warmup_calls": 10,
+      "event_samples_per_round": 101,
+      "wall_boundary": "host elapsed time for one call through device synchronization",
+      "wall_warmup_ms": 10,
+      "wall_repeat_budget_ms": 30,
+      "round_statistic": "median",
+      "max_relative_range": 0.02,
+      "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+    },
+    "scopes": {
+      "whole_graph": {
+        "variants": {
+          "compiled": {
+            "event_ms": [
+              0.16423399746418,
+              0.1587810069322586,
+              0.16014499962329865,
+              0.15915000438690186,
+              0.16068799793720245
+            ],
+            "wall_ms": [
+              0.16630004392936826,
+              0.16551802400499582,
+              0.16520702047273517,
+              0.16681000124663115,
+              0.16552803572267294
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.03405033279058474,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": true,
+                "relative_range": 0.009684043956043956,
+                "reason": "valid"
+              }
+            },
+            "median_event_ms": 0.16014499962329865,
+            "median_wall_ms": 0.16552803572267294
+          },
+          "eager": {
+            "event_ms": [
+              0.01818300038576126,
+              0.021462999284267426,
+              0.01291900034993887,
+              0.02145799994468689,
+              0.02153399959206581
+            ],
+            "wall_ms": [
+              0.029173970688134432,
+              0.023155007511377335,
+              0.02976402174681425,
+              0.029333983547985554,
+              0.029894988983869553
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.4014819304843954,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": false,
+                "relative_range": 0.22976700254388296,
+                "reason": "missing, non-finite, or more than 2% variability"
+              }
+            },
+            "median_event_ms": 0.02145799994468689,
+            "median_wall_ms": 0.029333983547985554
+          },
+          "native_softmax": {
+            "event_ms": [
+              0.11883900314569473,
+              0.11379999667406082,
+              0.11413100361824036,
+              0.11409000307321548,
+              0.11496700346469879
+            ],
+            "wall_ms": [
+              0.12124102795496583,
+              0.12602901551872492,
+              0.12343499111011624,
+              0.12351496843621135,
+              0.12357498053461313
+            ],
+            "timing_validity": {
+              "event": {
+                "valid": false,
+                "relative_range": 0.044151074746429195,
+                "reason": "missing, non-finite, or more than 2% variability"
+              },
+              "wall": {
+                "valid": false,
+                "relative_range": 0.038764431747653476,
+                "reason": "missing, non-finite, or more than 2% variability"
+              }
+            },
+            "median_event_ms": 0.11413100361824036,
+            "median_wall_ms": 0.12351496843621135
+          }
+        },
+        "eager_over_compiled": {
+          "event": null,
+          "wall": null
+        },
+        "compiled_over_native_softmax": {
+          "event": null,
+          "wall": null
+        }
+      }
+    }
+  }
+}

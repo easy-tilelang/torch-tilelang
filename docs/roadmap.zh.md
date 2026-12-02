@@ -22,7 +22,7 @@
 | P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、零的符号和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时使用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 
-P1 之后，用代表模型的有序分区报告统计仍由 Torch 执行的节点，并记录设备耗时和端到端耗时，再决定优先做 GELU、专用 Softmax、`max(dim)` 或 FP32 GEMM。带索引的归约需要整数输出和并列最大值的索引语义；FP32 GEMM 应先确认每条目标路径支持的输入精度。性能比较可扩展[现有基准脚本](../scripts/benchmark_graph.py)，复用[融合测量与选择规则](../src/torch_tilelang/fusion.py)。
+P1 完成后，已在 AscendC 和 PTO 上测量 BF16 前馈层和注意力子图。下一项优先做末轴单内核 Softmax，从 `[4,128,128]` 开始。现有 Softmax 需要 7 次内核调用，在同一注意力图内单独将 Softmax 交给 Torch 后，两条后端的端到端耗时均在五轮对照中下降。验收时用相同输入复测独立算子和完整注意力图，检查数值、内核数、回退次数及多轮耗时。GELU 是前馈层剩下的原生节点。带索引的 `max(dim)` 还需要整数输出和并列最大值的索引语义，FP32 GEMM 需要确认各目标的输入精度。[分区、计时与复现命令](benchmarks/transformer/README.zh.md) · [基准脚本](../scripts/benchmark_graph.py)
 
 ## 运行时与长期里程碑
 
