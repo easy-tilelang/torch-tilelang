@@ -238,7 +238,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 支持完整末轴及三维输入的中间轴，归约每块最多 16384 个元素。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 支持完整末轴及三维输入的中间轴，通用归约每块最多 16384 个元素。对于 BF16 输入和输出，<code>[B,M,128]</code> 末轴 Softmax 使用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -302,7 +302,8 @@
         </div>
         <div>
           <dt>末轴、三维中间轴归约与 Softmax</dt>
-          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。Softmax 在相同的轴上展开为最大值、减法、指数、求和与除法。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd>BF16 <code>[B,M,128]</code> 输入以 BF16 输出并沿末轴计算 Softmax 时，前端生成一个带有完整计算语义的 <code>call_tir</code>。调度器核对函数体后，使用一个内核完成逐行最大值、指数、求和及归一化，中间值使用 FP32。其他已支持的类型、宽度和轴继续使用分解计算。<a href="../src/torch_tilelang/softmax.py">前端计算定义</a> · <a href="../src/torch_tilelang/schedules/ascend/softmax.py">专用调度</a></dd>
           <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。含多个元素的切片全为 <code>-0.0</code> 时，FP32 累加可返回 <code>+0.0</code>，PyTorch NPU eager 在部分形状和类型下返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>

@@ -14,6 +14,7 @@ from .fx_ops import (
     FUNCTION_NAMES, function_name, gemm_shape_reason, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
     rms_norm_args, rms_norm_argument_reason, softmax_args,
 )
+from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
 class UnsupportedGraphError(ValueError):
@@ -226,11 +227,16 @@ class _AscendFXImporter(TorchFXImporter):
         return self._softmax_value(value, dim, self._convert_data_type(dtype or value.struct_info.dtype))
 
     def _softmax_value(self, value, dim, output_dtype):
-        # Keep reductions in separate call_tir functions for the unfused
-        # baseline. The target scheduler may reject a fused multi-reduction
-        # candidate without losing an executable softmax graph.
         if output_dtype not in ("float16", "bfloat16", "float32"):
             raise UnsupportedGraphError("Ascend graph softmax supports floating point dtypes only")
+        info = value.struct_info
+        if isinstance(info.shape, relax.ShapeExpr) and all(isinstance(n, tirx.IntImm) for n in info.shape.values):
+            shape = tuple(int(n) for n in info.shape.values)
+            if supports_softmax_last_axis(shape, info.dtype, output_dtype, dim):
+                return self.block_builder.emit_te(
+                    softmax_last_axis, value, primfunc_name_hint="softmax_last_axis", primfunc_attrs={SOFTMAX_ATTR: 1}
+                )
+        # Keep an executable decomposed path for the other supported shapes and dtypes.
         value = self._cast_value(value, output_dtype)
         if value.struct_info.dtype != "float32":
             value = self.block_builder.emit(relax.op.astype(value, "float32"))
