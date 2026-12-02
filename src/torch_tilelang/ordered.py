@@ -94,8 +94,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return "TileLang kernels require fresh zero-offset outputs"
     if name in _CAST_METHODS and inputs[0].dtype == output.dtype:
         return "same-dtype conversion may return the input"
-    if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.promote_types(inputs[0].dtype, inputs[1].dtype):
-        return "native scalar-tensor dtype promotion differs from TileLang tensor promotion"
+    if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.result_type(*inputs):
+        return "output dtype differs from Torch tensor promotion"
     if name in GEMM_NAMES:
         lhs, rhs = inputs
         batched = name == "bmm"

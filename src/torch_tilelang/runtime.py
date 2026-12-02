@@ -15,11 +15,12 @@ from tilelang import tvm
 from tvm import relax, tirx
 
 from .config import GraphConfig
-from .frontend import UnsupportedGraphError
+from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, UnsupportedGraphError
 from .fx_ops import is_plain_tensor
 from .layout import (
-    KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, has_linear_npu_storage, input_layout_reason, input_offset_alignment,
+    CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
+    TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
+    TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, input_layout_reason, input_offset_alignment,
     is_dense_transpose, is_transpose_view_call,
 )
 from .compat.tilelang import (
@@ -77,9 +78,17 @@ def _layout_indices(attrs, name, count):
     return set(indices)
 
 
-def _transposed_return_buffers(main):
+def _transposed_return_buffers(main, *, native):
     """Resolve flattened result indices to their producing call_tir buffers."""
-    if main.attrs is None or not (TRANSPOSE_OUTPUTS_ATTR in main.attrs or main.attrs.get(TRANSPOSE_VIEWS_ATTR)):
+    attrs = main.attrs
+    if attrs is None:
+        return set()
+    device = "npu" if native else "cpu"
+    error = attrs.get(TRANSPOSE_LAYOUT_ERROR_ATTR, {}).get(device)
+    if error is not None:
+        raise UnsupportedGraphError(str(error))
+    layout_attr = CPU_TRANSPOSE_OUTPUTS_ATTR if not native and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs else TRANSPOSE_OUTPUTS_ATTR
+    if layout_attr not in attrs and not attrs.get(TRANSPOSE_VIEWS_ATTR):
         return set()
     bindings = relax.analysis.get_var2val(main)
 
@@ -104,7 +113,7 @@ def _transposed_return_buffers(main):
         return (expr, path[0] if path else 0), flipped
 
     leaves = list(paths(main.ret_struct_info))
-    selected = _layout_indices(main.attrs, TRANSPOSE_OUTPUTS_ATTR, len(leaves))
+    selected = _layout_indices(attrs, layout_attr, len(leaves))
     layouts = {}
     for i, path in enumerate(leaves):
         key, flipped = producer(main.body, path)
@@ -162,8 +171,9 @@ class TorchGraphRunner:
         self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
         self.has_transposed_inputs = bool(transposed)
         self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
-        self._requires_linear_storage = self.has_transposed_inputs or self.has_transpose_views
-        self._requires_compact_inputs = any(self.input_alignments) or self._requires_linear_storage
+        self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
+        self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
+        self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs or self.has_transpose_views
         self.kernels = {}
         self.output_specs = {}
         self.constants = {}
@@ -224,7 +234,7 @@ class TorchGraphRunner:
 
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
-        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main))
+        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu))
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
         for (name, transpose_indices), alignment in variants.items():
@@ -378,7 +388,18 @@ class TorchGraphRunner:
         self._num_slots = len(self.input_specs) + len(steps)
         return variants
 
+    def _check_device(self, device):
+        if self._requires_npu and device.type != "npu":
+            raise UnsupportedGraphError("Native Ascend graph execution requires NPU tensors")
+        if self._uses_cpu_output_layout and device.type == "npu":
+            raise UnsupportedGraphError("This injected runner uses CPU-specific output layouts")
+        if self._requires_ascend_scalar_rounding and device.type != "npu":
+            raise UnsupportedGraphError("Mixed-dtype arithmetic with a zero-dimensional tensor uses Ascend-specific rounding")
+
     def __call__(self, *args):
+        return self._run_with_storage_formats(args, {})
+
+    def _run_with_storage_formats(self, args, linear_storage_by_id: dict[int, bool]):
         if len(args) != len(self.input_specs):
             raise ValueError(f"Graph expects {len(self.input_specs)} inputs, got {len(args)}")
         if not args:
@@ -388,8 +409,7 @@ class TorchGraphRunner:
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
         device = args[0].device
-        if self._requires_npu and device.type != "npu":
-            raise UnsupportedGraphError("Native Ascend graph execution requires NPU tensors")
+        self._check_device(device)
         for value, spec, layout in zip(args, self.input_specs, self._input_layouts):
             if (
                 not isinstance(value, torch.Tensor)
@@ -397,10 +417,9 @@ class TorchGraphRunner:
                 or tuple(value.shape) != spec.shape
                 or value.dtype != spec.dtype
                 or (layout.transposed and not is_dense_transpose(value))
-                or (self._requires_linear_storage and not has_linear_npu_storage(value))
                 or input_layout_reason(
                     value, allow_storage_offset=bool(layout.alignment), require_compact_strides=self._requires_compact_inputs,
-                    allow_transpose=layout.transposed,
+                    allow_transpose=layout.transposed, linear_storage_by_id=linear_storage_by_id,
                 ) is not None
                 # A scalar specialization can read either pointer alignment.
                 or (layout.alignment != 1 and input_offset_alignment(value) != layout.alignment)
@@ -436,5 +455,11 @@ def build_runner(
     *,
     kernel_compiler: Callable[[tirx.PrimFunc, GraphConfig], Callable] | None = None,
 ) -> TorchGraphRunner:
-    """Compile a legalized Relax graph for Torch-owned tensor execution."""
+    """Compile a legalized Relax graph for Torch-owned tensor execution.
+
+    For graphs imported from CPU examples, the native compiler selects Ascend
+    output layouts. An injected compiler selects the CPU reference layouts and
+    can execute on NPU when the layout contracts agree. Graphs with
+    Ascend-specific mixed scalar rounding require NPU inputs at execution.
+    """
     return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler)

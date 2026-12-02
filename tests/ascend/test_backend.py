@@ -260,6 +260,75 @@ def test_partition_returns_shared_transpose_and_fresh_relu(policy, target, execu
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_cpu_import_uses_npu_result_strides_and_preserves_views(target, execution_backend):
+    def model(x):
+        owner = torch.relu(x)
+        view = owner.t()
+        return owner, (view, view.t(), x)
+
+    base = torch.arange(-17, 18, dtype=torch.float32).view(5, 7)
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), (base.t(),))
+    x = base.npu().t()
+    for candidate in (mod, make_fusion_candidate(mod)):
+        runner = build_runner(candidate, _config(target, execution_backend))
+        owner, (view, back, original) = actual = runner(x)
+        torch.testing.assert_close(actual, model(x), check_stride=True)
+        assert original is x and owner.is_contiguous()
+        assert owner.data_ptr() == view.data_ptr() == back.data_ptr() != x.data_ptr()
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_cpu_import_checks_transpose_consumers_for_the_target_device(target, execution_backend):
+    from torch_tilelang.frontend import UnsupportedGraphError
+
+    base = torch.arange(35.0).view(5, 7)
+    x = base.npu().t()
+    # Only NPU eager gives ReLU a dense result suitable for this reduction.
+    reduction = torch.fx.symbolic_trace(lambda a: torch.relu(a).sum(-1))
+    mod = fx_to_relax(reduction, (base.t(),))
+    with pytest.raises(UnsupportedGraphError, match="transpose inputs require"):
+        build_runner(mod, kernel_compiler=lambda *_: pytest.fail("unexpected compilation"))
+    runner = build_runner(mod, _config(target, execution_backend))
+    torch.testing.assert_close(runner(x), reduction(x))
+
+    # Transposing ReLU's result reverses which executor admits the reduction.
+    reduction = torch.fx.symbolic_trace(lambda a: torch.relu(a).t().sum(-1))
+    mod = fx_to_relax(reduction, (base.t(),))
+    with pytest.raises(UnsupportedGraphError, match="transpose inputs require"):
+        build_runner(mod, _config(target, execution_backend))
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_injected_runner_checks_only_device_specific_output_layouts(target, execution_backend):
+    from torch_tilelang.frontend import UnsupportedGraphError
+    from torch_tilelang.layout import TRANSPOSE_OUTPUTS_ATTR
+    from torch_tilelang.runtime import _compile_kernel
+
+    config = _config(target, execution_backend)
+    base = torch.arange(-17, 18, dtype=torch.float32).view(5, 7)
+    gm = torch.fx.symbolic_trace(lambda a: torch.relu(a))
+    mod = fx_to_relax(gm, (base.t(),))
+    x = base.npu()
+    with pytest.raises(UnsupportedGraphError, match="CPU-specific output layouts"):
+        build_runner(mod, config, kernel_compiler=_compile_kernel)(x.t())
+
+    portable = torch.fx.symbolic_trace(lambda a: torch.relu(a).t())
+    mod = fx_to_relax(portable, (base,))
+    actual = build_runner(mod, config, kernel_compiler=_compile_kernel)(x)
+    torch.testing.assert_close(actual, portable(x), check_stride=True)
+
+    # A manually supplied raw Relax layout remains authoritative on Ascend.
+    mod = fx_to_relax(gm, (base,))
+    mod["main"] = mod["main"].with_attr(TRANSPOSE_OUTPUTS_ATTR, [0])
+    actual = build_runner(mod, config)(x)
+    assert actual.stride() == (1, x.shape[0])
+    torch.testing.assert_close(actual, gm(x))
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 def test_fusion_preserves_transpose_alias_at_graph_output(target, execution_backend):
     def model(x, bias):
         view = x.t()

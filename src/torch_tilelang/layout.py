@@ -10,6 +10,8 @@ OFFSET_ALIGNMENT_ATTR = "torch_tilelang.input_offset_alignments"
 KERNEL_ALIGNMENT_ATTR = "torch_tilelang.read_alignment"
 TRANSPOSE_INPUTS_ATTR = "torch_tilelang.transposed_inputs"
 TRANSPOSE_OUTPUTS_ATTR = "torch_tilelang.transposed_outputs"
+CPU_TRANSPOSE_OUTPUTS_ATTR = "torch_tilelang.cpu_transposed_outputs"
+TRANSPOSE_LAYOUT_ERROR_ATTR = "torch_tilelang.transpose_layout_error"
 TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
 TRANSPOSE_VIEWS_ATTR = "torch_tilelang.has_transpose_views"
 TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
@@ -41,11 +43,25 @@ def has_linear_npu_storage(value: torch.Tensor) -> bool:
         return False
     if value.device.type != "npu" or isinstance(value, FakeTensor):
         return True
+    # The format query itself goes through Torch dispatch. A subclass can
+    # override it even when ordinary arithmetic on the tensor works.
+    if type(value) not in (torch.Tensor, torch.nn.Parameter):
+        return False
     from torch_npu import get_npu_format
 
     # ACL NCHW, ND, NCDHW, NC and NCL all store logical axes in order.
     # FRACTAL_NZ, for example, reports the very same Torch shape and stride.
     return int(get_npu_format(value)) in (0, 2, 30, 35, 47)
+
+
+def _linear_storage_for_call(value: torch.Tensor, linear_storage_by_id: dict[int, bool] | None) -> bool:
+    if linear_storage_by_id is None:
+        return has_linear_npu_storage(value)
+    # The caller holds all inputs alive for the lifetime of this dictionary.
+    key = id(value)
+    if key not in linear_storage_by_id:
+        linear_storage_by_id[key] = has_linear_npu_storage(value)
+    return linear_storage_by_id[key]
 
 
 def has_compact_strides(value: torch.Tensor) -> bool:
@@ -59,11 +75,14 @@ def has_compact_strides(value: torch.Tensor) -> bool:
 
 
 def input_layout_reason(
-    value: torch.Tensor, *, allow_storage_offset: bool, require_compact_strides: bool = False, allow_transpose: bool = False
+    value: torch.Tensor, *, allow_storage_offset: bool, require_compact_strides: bool = False, allow_transpose: bool = False,
+    linear_storage_by_id: dict[int, bool] | None = None,
 ) -> str | None:
     """Check the input layout shared by FX admission and the runner."""
     if value.layout != torch.strided:
         return "Ascend graph inputs must be contiguous"
+    if not _linear_storage_for_call(value, linear_storage_by_id):
+        return "Ascend graph inputs require linear NPU storage"
     if value.is_neg():
         return "Ascend graph inputs cannot have a lazy negative bit"
     if allow_transpose and is_dense_transpose(value):

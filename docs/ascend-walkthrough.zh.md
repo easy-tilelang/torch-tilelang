@@ -230,7 +230,7 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 `backend.py:304-334`：
 
 1. **副作用判定** `_has_unsafe_effects`（`backend.py:106`）：
-   - 前向 hook；
+   - 模块的前向 hook，以及全局的前向 pre-hook 和 post-hook。直接将导出的 FX 模块传给 `make_backend()` 返回的后端时，回退会调用原模块，根模块的 hook 仍然生效。通过 Dynamo 编译模型时，请在首次捕获前注册需要观察用户模块的 hook。已内联的模块需要重新捕获才能观察后来新增的 hook。
    - `call_method` 中的变异方法、别名方法（`view/reshape/...`）、未知方法；
    - `call_module` 中非 `ReLU/Softmax` 或 inplace 模块；
    - `call_function` 的 mutable schema、返回别名、随机性 tag、`out=`、inplace、未知 Python 函数等。
@@ -252,8 +252,8 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 
 `compiled(x, bias)` 进入 `_CompiledPartition.forward`（`backend.py:261`）：
 
-1. `_signature` 记录梯度状态以及各输入的形状、类型、设备、步幅、存储偏移、地址对齐类别、负视图标记与 `requires_grad`。
-2. 加锁比较签名；首次 → `_prepare`；后续相同签名直接复用 runner（避免重复编译）。
+1. `_signature` 记录梯度状态以及各输入的形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、负视图标记与 `requires_grad`。只改变非零切片起点且对齐类别相同时，可以复用运行器。
+2. 加锁比较签名，首次调用进入 `_prepare`。命中缓存时，运行器复用本次签名检查得到的物理存储格式。下次调用会重新查询，即便输入是同一个张量对象。
 
 `_prepare`（`backend.py:224`）分四步。
 
@@ -265,6 +265,7 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 - device 为 `npu`（图转换阶段允许 CPU，用 `require_npu=False`）；
 - 同一 device；
 - dtype ∈ {float16, bfloat16, float32}；
+- 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch；
 - 不需要梯度（`requires_grad and grad_enabled` 拒绝）；
 - 无延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
 - 每一维为正的静态整数。
@@ -318,7 +319,7 @@ assert activated[2, 1].item() == 5
 2. 构造 `_AscendFXImporter`，重写 `create_convert_map`（`frontend.py:58`）：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
    - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
-   - `add/sub/mul/div`：含标量 opmath 与 dtype 提升；
+   - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，使用 CPU 张量的非严格分区回退到 eager，独立运行器会在执行内核前报错。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；
    - `to/float/half/bfloat16/type_as`：仅 dtype 转换，不做布局/设备变更。
 3. 对 Dynamo 产生的 `OpOverload` 建立 `custom_map`，按基础名映射转换器；
@@ -326,7 +327,7 @@ assert activated[2, 1].item() == 5
 5. `LegalizeOps` 对 add/sub/mul/div 使用 `_legalize_binary`（`frontend.py:25`）：**操作数含 0 标量常量时改用 `bb.call_te(topi.xxx)`**，防止 `x*0→0`、`x+0→x` 丢失 NaN/±0；
 6. `AnnotateTIROpPattern` + `DeadCodeElimination`。
 
-**本例结果**：生成 **3 个 `call_tir`**（add、relu/max、multiply），对应 `kernel_count = 3`。
+**本例结果**：生成 **3 个 `call_tir`**（add、relu、multiply），对应 `kernel_count = 3`。
 
 #### 4.5.3 调度
 
@@ -341,7 +342,7 @@ elementwise → reduction → gemm
   - 内联 injective producer。对标准二维转置参数，`transform_layout` 同时交换物理参数形状和访问坐标。
   - 证明输出坐标所有权、输入读越界安全、标量表达式白名单；
   - 低精度算术提升为 fp32 运算再 cast（`_LegalizeScalarArithmetic`）；
-  - `relu` 用带 NaN 语义的 `max` 实现；
+  - `relu` 将小于等于零的输入写为正零，并保留 NaN；
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **reduction**（`operators.py:192`）：last-axis sum/max/mean，fp32 累加，max 显式处理 NaN 与全 `-inf`。

@@ -12,6 +12,8 @@ import threading
 
 import torch
 from torch import fx
+from torch._guards import CompileContext
+from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
@@ -19,9 +21,10 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
-    has_default_matmul_output, is_plain_module, is_plain_tensor, native_function_reason, rms_norm_argument_reason, transpose_view_input,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
+    rms_norm_argument_reason, transpose_view_input,
 )
-from .layout import has_compact_strides, has_linear_npu_storage, input_offset_alignment, is_dense_transpose
+from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -250,24 +253,24 @@ class _SupportedOperators(OperatorSupportBase):
         return name in FUNCTION_NAMES
 
 
-def _signature(args, *, transpose_views=False):
+def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
     if transpose_views and not all(is_plain_tensor(value) for value in args):
         # Unsupported tensor subclasses can override even shape/stride queries.
         return ("unsupported matrix transpose operand", tuple(type(value) for value in args))
     result = [torch.is_grad_enabled()]
-    npu_matrix_view = False
     for value in args:
         if isinstance(value, torch.Tensor):
             layout = value.layout
             if layout == torch.strided:
-                layout = (tuple(value.stride()), value.storage_offset(), input_offset_alignment(value))
-                if value.device.type == "npu" and value.ndim == 2 and not value.is_contiguous():
-                    npu_matrix_view = True
+                # Kernels receive the logical data_ptr. Moving a slice within
+                # the same alignment class leaves its address arithmetic valid.
+                layout = (
+                    tuple(value.stride()), value.storage_offset() != 0, input_offset_alignment(value),
+                    _linear_storage_for_call(value, linear_storage_by_id),
+                )
             result.append((tuple(value.shape), value.dtype, value.device, layout, value.is_neg(), value.requires_grad))
         else:
             result.append((type(value), repr(value)))
-    if npu_matrix_view or transpose_views:
-        result.append(tuple(has_linear_npu_storage(value) for value in args if isinstance(value, torch.Tensor)))
     return tuple(result)
 
 
@@ -287,6 +290,7 @@ class _CompiledPartition(torch.nn.Module):
             validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config)
+            baseline._check_device(args[0].device)
             if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
                 raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
@@ -322,7 +326,9 @@ class _CompiledPartition(torch.nn.Module):
         return selected, None
 
     def forward(self, *args):
-        signature = _signature(args, transpose_views=self._has_transpose_views)
+        linear_storage_by_id = {}
+        signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
+        run_with_storage_formats = None
         with self._compile_lock:
             if signature != self._signature:
                 runner, fallback_reason = self._prepare(args)
@@ -336,19 +342,22 @@ class _CompiledPartition(torch.nn.Module):
                 self._signature = signature
             else:
                 runner = self._runner
+                run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
             if self.report.compiled:
                 self.report.compiled_calls += 1
             else:
                 self.report.fallback_calls += 1
+        if run_with_storage_formats is not None:
+            return run_with_storage_formats(args, linear_storage_by_id)
         return runner(*args)
 
 
-def _fallback(gm: fx.GraphModule, reason: str, report: GraphReport | None = None):
+def _fallback(original: Callable, reason: str, report: GraphReport | None = None):
     report = report if report is not None else GraphReport()
     report.fallback_reason = reason
 
     def run(*args):
-        return gm(*args)
+        return original(*args)
 
     run.graph_report = report
     return run
@@ -366,19 +375,23 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
         ordered = local_config.partition_policy == "ordered"
-        if ordered:
-            module_hooks = torch.nn.modules.module
-            unsafe = _has_forward_hooks(gm) or module_hooks._global_forward_hooks or module_hooks._global_forward_pre_hooks
-        else:
-            unsafe = _has_unsafe_effects(gm, example_inputs)
+        # Exported graphs retain their original compile ID. Only a graph from
+        # the active Dynamo callback has a synthetic root whose hooks we skip.
+        original = gm
+        active_compile_id = CompileContext.current_compile_id()
+        if active_compile_id is not None and gm.meta.get("dynamo_compile_id") is active_compile_id:
+            # The lazy forward calls gm(...) on its first execution.
+            _LazyGraphModule.force_recompile(gm)
+            original = gm.forward
+        unsafe = _has_forward_hooks(gm) if ordered else _has_unsafe_effects(gm, example_inputs)
         if unsafe:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph contains mutation, aliases, or opaque effects")
-            return _fallback(gm, "Graph contains mutation, aliases, or opaque effects")
+            return _fallback(original, "Graph contains mutation, aliases, or opaque effects")
         if not ordered and any(not isinstance(value, torch.Tensor) for value in example_inputs):
             if local_config.strict:
                 raise UnsupportedGraphError("Graph requires tensor-only static inputs")
-            return _fallback(gm, "Graph requires tensor-only static inputs")
+            return _fallback(original, "Graph requires tensor-only static inputs")
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
@@ -415,7 +428,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if not planned:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")
-            return _fallback(gm, "Graph has no supported Ascend partitions", report)
+            return _fallback(original, "Graph has no supported Ascend partitions", report)
         for name, (node_names, targets) in planned.items():
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
                                      node_names=node_names, targets=targets)
@@ -423,6 +436,13 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status))
 
         def run(*args):
+            # A global hook can also be registered after this graph was cached.
+            if has_global_forward_hooks():
+                if local_config.strict:
+                    raise UnsupportedGraphError("Graph execution with global forward hooks requires Torch")
+                report.fallback_reason = "Graph contains global forward hooks"
+                return original(*args)
+            report.fallback_reason = None
             return partitioned(*args)
 
         run.graph_report = report

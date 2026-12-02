@@ -252,6 +252,10 @@ def test_slice_specialization_uses_logical_pointer_and_survives_fusion():
     aligned, unaligned = (storage[4:68].view(2, 32) for storage in (base, rebased))
     assert aligned.storage_offset() == unaligned.storage_offset() == 4
     assert _signature((aligned,)) != _signature((unaligned,))
+    # DLPack can expose the same unaligned pointer as the start of a storage
+    # or as a slice. Only the latter is restricted to read-only elementwise use.
+    assert rebased[:64].data_ptr() == base[1:65].data_ptr()
+    assert _signature((rebased[:64],)) != _signature((base[1:65],))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + x))
     for value, lanes in ((aligned, 4), (unaligned, 1)):
         mod = fx_to_relax(gm, (value,))
@@ -341,13 +345,33 @@ def test_matrix_transpose_runner_keeps_per_call_layouts_and_old_outputs():
         runner(view.contiguous(), dense)
 
 
-def test_transpose_importer_rejects_incompatible_scalar_tensor_promotion():
-    base = torch.ones(5, 7, dtype=torch.float16)
-    peer = torch.tensor(1.0, dtype=torch.float32)
+def test_transpose_importer_preserves_scalar_tensor_promotion_without_narrowing():
+    base = torch.full((5, 7), -65504.0, dtype=torch.float32)
+    peer = torch.tensor(65504.0, dtype=torch.float16)
     gm = torch.fx.symbolic_trace(lambda x, y: x + y)
-    assert gm(base.t(), peer).dtype == base.dtype
-    with pytest.raises(UnsupportedGraphError, match="dtype promotion"):
-        fx_to_relax(gm, (base.t(), peer))
+    runner = build_runner(fx_to_relax(gm, (base.t(), peer)), kernel_compiler=_cpu_layout_kernel_compiler)
+    torch.testing.assert_close(runner(base.t(), peer), gm(base.t(), peer), check_stride=True)
+
+
+@pytest.mark.parametrize("op", [operator.add, operator.sub, operator.mul, operator.truediv])
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_cpu_runner_rejects_ascend_scalar_rounding_before_launch(op, scalar_first):
+    from torch_tilelang.fusion import make_fusion_candidate
+
+    x = torch.full((5, 7), -65504.0, dtype=torch.float16)
+    if op is operator.add:
+        x = x.t()
+    scalar = torch.tensor(65536.0)
+    gm = torch.fx.symbolic_trace(lambda a, b: op(b, a) if scalar_first else op(a, b))
+    mod = fx_to_relax(gm, (x, scalar))
+
+    def compiler(func, config):
+        return lambda *args: pytest.fail("A CPU kernel launched before the rounding capability check")
+
+    for candidate in (mod, make_fusion_candidate(mod)):
+        runner = build_runner(candidate, kernel_compiler=compiler)
+        with pytest.raises(UnsupportedGraphError, match="Ascend-specific rounding"):
+            runner(x, scalar)
 
 
 def test_transpose_importer_rejects_peer_with_unknown_intermediate_layout():
@@ -1962,7 +1986,8 @@ def test_ordered_runtime_failure_does_not_repeat_earlier_write(monkeypatch):
     assert all(part.fallback_calls == 0 for part in run.graph_report.partitions)
 
 
-def test_ordered_global_module_hook_observes_original_calls(monkeypatch):
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_global_module_hook_observes_original_calls(monkeypatch, policy):
     gm = _trace_ordered(lambda x: x.square(), torch.ones(4))
     calls = []
 
@@ -1970,12 +1995,101 @@ def test_ordered_global_module_hook_observes_original_calls(monkeypatch):
         calls.append(module)
         return output + 3
 
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
     with torch.nn.modules.module.register_module_forward_hook(replace_result):
         run = backend(gm, [torch.ones(4)])
         assert run.graph_report.fallback_reason
         torch.testing.assert_close(run(torch.ones(4)), torch.full((4,), 4.0))
     assert calls == [gm]
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("kind", ["pre", "post"])
+def test_exported_graph_fallback_preserves_root_hook(monkeypatch, policy, kind):
+    x = torch.tensor([2.0])
+    gm = torch._dynamo.export(lambda x: x.square())(x).graph_module
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
+    calls = []
+
+    def pre_hook(module, args):
+        calls.append(module)
+        return (args[0] + 1,)
+
+    def post_hook(module, args, output):
+        calls.append(module)
+        return output + 1
+
+    handle = gm.register_forward_pre_hook(pre_hook) if kind == "pre" else gm.register_forward_hook(post_hook)
+    with handle:
+        run = backend(gm, [x])
+        assert run.graph_report.fallback_reason
+        torch.testing.assert_close(run(x), torch.tensor([9.0 if kind == "pre" else 5.0]))
+    assert calls == [gm]
+
+
+def test_exported_graph_preserves_hook_with_reused_compile_id(monkeypatch):
+    from dataclasses import replace
+    from torch._guards import CompileContext, compile_context
+
+    x = torch.tensor([2.0])
+    gm = torch._dynamo.export(lambda x: x.square())(x).graph_module
+    backend = _cpu_backend(monkeypatch)
+    # Dynamo may reuse the same frame and compile numbers after a reset.
+    reused_id = replace(gm.meta["dynamo_compile_id"])
+    with gm.register_forward_hook(lambda module, args, output: output + 1):
+        with compile_context(CompileContext(reused_id)):
+            run = backend(gm, [x])
+        torch.testing.assert_close(run(x), x.square() + 1)
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_exported_graph_late_global_hook_observes_root(monkeypatch, policy):
+    x = torch.tensor([2.0])
+    gm = torch._dynamo.export(lambda x: x.square())(x).graph_module
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, [x])
+    torch.testing.assert_close(run(x), x.square())
+    assert any(part.compiled_calls for part in run.graph_report.partitions)
+    calls = []
+
+    def hook(module, args, output):
+        calls.append(module)
+        return output + 1
+
+    with torch.nn.modules.module.register_module_forward_hook(hook):
+        torch.testing.assert_close(run(x), x.square() + 1)
+        assert run.graph_report.fallback_reason
+    assert calls == [gm]
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("warmup", [False, True])
+@pytest.mark.parametrize("kind", ["pre", "post"])
+def test_dynamo_function_hides_internal_modules_from_global_hooks(monkeypatch, policy, warmup, kind):
+    calls = []
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
+
+    def model(x):
+        return x.square()
+
+    def pre_hook(module, args):
+        calls.append(module)
+        return (args[0] + 3,)
+
+    def post_hook(module, args, output):
+        calls.append(module)
+        if isinstance(output, torch.Tensor):
+            return output + 3
+
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.tensor([1.0, -2.0])
+    if warmup:
+        torch.testing.assert_close(compiled(x), model(x))
+    hooks = torch.nn.modules.module
+    handle = hooks.register_module_forward_pre_hook(pre_hook) if kind == "pre" else hooks.register_module_forward_hook(post_hook)
+    with handle:
+        torch.testing.assert_close(compiled(x), model(x))
+        assert calls == []
+    torch.testing.assert_close(compiled(x), model(x))
 
 
 def test_repeated_binary_operand_has_unique_kernel_abi_names(monkeypatch):
@@ -1995,17 +2109,28 @@ def test_repeated_binary_operand_has_unique_kernel_abi_names(monkeypatch):
     assert len(names) == len(set(names)) == 2
 
 
-def test_ordered_keeps_torch_scalar_tensor_promotion(monkeypatch):
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("dtype,value,scalar", [(torch.float16, -65504, 65536), (torch.bfloat16, -256, 257)])
+def test_cpu_partition_checks_scalar_rounding_before_validation(monkeypatch, policy, strict, dtype, value, scalar):
     def model(x, scale):
-        return torch.relu((x + x) * scale)
+        return x + scale
 
-    x = torch.tensor([-2, 1, 3], dtype=torch.float16)
-    scale = torch.tensor(1.0004, dtype=torch.float32)
+    x = torch.ones(4, dtype=dtype)
+    scale = torch.ones((), dtype=torch.float32)
     gm = _trace_ordered(model, x, scale)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, [x, scale])
-    torch.testing.assert_close(run(x, scale), model(x, scale), rtol=0, atol=0)
-    _assert_ordered_calls(run.graph_report, 1)
-    assert [n.name for n in run.graph_report.native_nodes] == [n.name for n in gm.graph.nodes if n.target == torch.ops.aten.mul.Tensor]
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=strict))(gm, [x, scale])
+    monkeypatch.setattr("torch_tilelang.fusion.validate_runner", lambda *a, **kw: pytest.fail("CPU ran numerical validation"))
+    if strict:
+        with pytest.raises(UnsupportedGraphError, match="Ascend-specific rounding"):
+            run(x, scale)
+        return
+
+    for inputs in ((x, scale), (x * value, scale * scalar)):
+        torch.testing.assert_close(run(*inputs), model(*inputs), rtol=0, atol=0)
+    part, = run.graph_report.partitions
+    assert part.compiled_calls == 0 and part.fallback_calls == 2
+    assert "Ascend-specific rounding" in part.fallback_reason
 
 
 def test_ordered_softmax_keeps_positional_accumulation_dtype(monkeypatch):

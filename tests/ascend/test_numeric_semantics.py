@@ -1,0 +1,84 @@
+"""Check rounding boundaries and signed zeros after the first graph call."""
+
+import pytest
+import torch
+
+import tilelang.testing
+from torch_tilelang import build_runner, fx_to_relax
+from torch_tilelang.fusion import make_fusion_candidate
+from tests.ascend.test_backend import _BACKENDS, _assert_exact_values, _capture_backend, _config
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_zero_dimensional_tensor_keeps_eager_rounding(target, execution_backend, policy, dtype):
+    def model(x, scale):
+        return (
+            (x + scale).float() - x.float(),
+            (scale + x).float(),
+            (x - scale).float(),
+            (scale - x).float(),
+            (x * scale).float(),
+            (scale * x).float(),
+            (scale / x).float(),
+            (x / scale).float(),
+        )
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.ones(16, dtype=dtype, device="npu")
+    s = torch.ones((), dtype=torch.float32, device="npu")
+    # The initial values agree under both promotion rules. The later values
+    # expose both a missing result cast and premature narrowing of the scalar.
+    batches = ((x, s), (x, s * 0.001), (x * 123, s * 1.0435), (x * -65504, s * 65536))
+    for inputs in batches:
+        for actual, expected in zip(compiled(*inputs), model(*inputs), strict=True):
+            _assert_exact_values(actual, expected)
+    report, = reports
+    assert not report.native_nodes and report.partitions
+    assert all(part.compiled_calls == len(batches) and not part.fallback_calls for part in report.partitions)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("sample_device", ["cpu", "meta"])
+def test_offline_mixed_scalar_rounding_runs_on_npu(target, execution_backend, sample_device):
+    gm = torch.fx.symbolic_trace(lambda x, s: x + s)
+    examples = (torch.ones((5, 7), dtype=torch.float16, device=sample_device).t(), torch.ones((), device=sample_device))
+    runner = build_runner(fx_to_relax(gm, examples), _config(target, execution_backend))
+    x = torch.full((5, 7), -65504, dtype=torch.float16, device="npu").t()
+    scalar = torch.tensor(65536.0, device="npu")
+    expected = gm(x, scalar)
+    assert (expected.cpu() == 32).all()
+    torch.testing.assert_close(runner(x, scalar), expected, rtol=0, atol=0, check_stride=True)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_relu_preserves_ascend_signed_zero_after_warmup(target, execution_backend, dtype):
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution_backend))
+    compiled = torch.compile(torch.relu, backend=backend, fullgraph=True, dynamic=False)
+    values = torch.tensor([-0.0, 0.0, -1.0, 1.0, float("nan"), -float("inf"), float("inf")], dtype=dtype, device="npu")
+    for x in (torch.ones_like(values), values):
+        _assert_exact_values(compiled(x), torch.relu(x))
+    partition, = reports[0].partitions
+    assert partition.compiled_calls == 2 and not partition.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_fused_gemm_relu_keeps_its_scalar_predicate(target, execution_backend):
+    model = torch.fx.symbolic_trace(lambda x, w, b: torch.relu(x @ w + b))
+    x = torch.eye(32, dtype=torch.bfloat16, device="npu")
+    bias = torch.tensor([1, -1, 0, -0.0, float("nan"), float("inf"), -float("inf"), 0] * 4, dtype=x.dtype, device="npu")
+    inputs = (x, -x, bias)
+    mod = make_fusion_candidate(fx_to_relax(model, inputs))
+    runner = build_runner(mod, _config(target, execution_backend))
+    kernel, = runner.kernels.values()
+    assert kernel.prim_func.attrs["tl.graph_schedule"] == "gemm_epilogue"
+    _assert_exact_values(runner(*inputs), model(*inputs))

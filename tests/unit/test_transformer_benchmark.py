@@ -87,6 +87,30 @@ def test_ffn_requires_both_projections_and_gelu_compiled_together():
         transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
 
 
+@pytest.mark.parametrize("kernel_count", [8, 14], ids=["single-kernel-softmax", "decomposed-softmax"])
+def test_attention_accepts_complete_partition_across_softmax_revisions(kernel_count):
+    report = GraphReport(partitions=[PartitionReport(
+        "attention", compiled=True, compiled_calls=2, target_backend="pto", execution_backend="pto", kernel_count=kernel_count,
+        targets=("torch.bmm", "_operator.mul", "torch.softmax", "torch.bmm"),
+    )])
+    result = transformer_workloads._snapshot_reports("attention", [report], ("pto", "pto"))
+    assert result["kernel_count"] == kernel_count and result["native_node_count"] == 0
+
+
+@pytest.mark.parametrize("fault", ["native_scale", "missing_scale", "split_partition", "extra_native"])
+def test_attention_rejects_partial_partition(fault):
+    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto", "kernel_count": 2}
+    scores = ("torch.bmm",) if fault in ("native_scale", "missing_scale") else ("torch.bmm", "_operator.mul")
+    context = ("torch.softmax", "torch.bmm")
+    if fault in ("native_scale", "split_partition"):
+        parts = [PartitionReport("scores", **calls, targets=scores), PartitionReport("context", **calls, targets=context)]
+    else:
+        parts = [PartitionReport("attention", **calls, targets=scores + context)]
+    native = [NativeNodeReport("scale", "_operator.mul", "native operator")] if fault in ("native_scale", "extra_native") else []
+    with pytest.raises(RuntimeError, match="in one compiled partition"):
+        transformer_workloads._snapshot_reports("attention", [GraphReport(partitions=parts, native_nodes=native)], ("pto", "pto"))
+
+
 @pytest.mark.parametrize("fault", [None, "missing_bmm", "extra_native", "no_partitions"])
 def test_attention_control_compiles_both_bmms_with_only_native_softmax(fault):
     calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto"}

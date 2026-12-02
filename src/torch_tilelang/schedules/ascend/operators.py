@@ -545,7 +545,7 @@ def try_schedule_gemm(func, config=None):
             em, en = final.body.indices
             if not isinstance(em, tirx.Var) or not isinstance(en, tirx.Var):
                 return None
-            allowed = (tirx.BufferLoad, tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.Cast, tirx.Add, tirx.Max)
+            allowed = (tirx.BufferLoad, tirx.Var, tirx.IntImm, tirx.FloatImm, tirx.Cast, tirx.Add, tirx.Max, tirx.Select, tirx.LE)
             if any(not isinstance(value, allowed) for value in _nodes(final.body.value, tvm.ir.PrimExpr)):
                 return None
             rewriter = _Epilogue(store.buffer, buffers[2:-1], em, en, out_shape)
@@ -568,6 +568,8 @@ def try_schedule_gemm(func, config=None):
     cores, threads = _settings(config, tiles)
     dtype, out_dtype = str(a.dtype), str(output.dtype)
     mixed = epilogue is not None or out_dtype != "float32"
+    # PTO requires a scalar predicate for the ReLU epilogue's Select.
+    epilogue_width = 1 if epilogue is not None and _nodes(epilogue, tirx.Select) else None
 
     def matrix_tile(buffer, batch, row, col, height, width):
         if batched:
@@ -607,7 +609,7 @@ def try_schedule_gemm(func, config=None):
                     if mixed:
                         T.copy(accumulator, accumulator_ub, sub_blockid=0)
                         with T.SimtVF(threads=threads):
-                            for i, j in T.Parallel(tile_m, tile_n):
+                            for i, j in T.Parallel(tile_m, tile_n, coalesced_width=epilogue_width):
                                 if m_start + i < m_size and n_start + j < n_size:
                                     if batched:
                                         C[batch, m_start + i, n_start + j] = T.Cast(out_dtype, accumulator_ub[i, j])

@@ -141,14 +141,17 @@ def rms_norm_argument_reason(normalized_shape, eps, input_shape=None) -> str | N
     return None
 
 
-def is_plain_module(module, *module_types) -> bool:
+def has_global_forward_hooks() -> bool:
     hooks = torch.nn.modules.module
+    return bool(hooks._global_forward_hooks or hooks._global_forward_pre_hooks)
+
+
+def is_plain_module(module, *module_types) -> bool:
     return (
         type(module) in module_types
         and "forward" not in vars(module)
         and module._compiled_call_impl is None
-        and not hooks._global_forward_hooks
-        and not hooks._global_forward_pre_hooks
+        and not has_global_forward_hooks()
     )
 
 

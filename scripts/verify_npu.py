@@ -165,7 +165,15 @@ def device_problem(activity, health):
         return "Other processes detected on the benchmark device"
 
 
-def run_command(output, name, command, timeout=1800, device_snapshots=False, validator=None):
+def pytest_collection_modifyitems(items):
+    """Include the runtime backend in JUnit when this script is loaded with pytest -p."""
+    for item in items:
+        if item.get_closest_marker("ascend") is not None:
+            backend = "pto" if item.get_closest_marker("pto") is not None else "ascendc"
+            item.user_properties.append(("npu_runtime_backend", backend))
+
+
+def run_command(output, name, command, timeout=1800, device_snapshots=False, validator=None, required_runtime_backend=None):
     start = time.monotonic()
     # Stages exercise the package default (AscendC) or select PTO explicitly.
     # Keep the caller's default target from redirecting a named hardware check.
@@ -208,18 +216,27 @@ def run_command(output, name, command, timeout=1800, device_snapshots=False, val
             record.update(acceptance_passed=False, error=problem)
     xml = output / f"{name}.xml"
     if xml.exists():
-        suites = ET.parse(xml).getroot().iter("testsuite")
+        results = ET.parse(xml).getroot()
         counts = {key: 0 for key in ("tests", "failures", "errors", "skipped")}
-        for suite in suites:
+        for suite in results.iter("testsuite"):
             for key in counts:
                 counts[key] += int(suite.get(key, 0))
         counts["passed"] = counts["tests"] - counts["failures"] - counts["errors"] - counts["skipped"]
         record["pytest"] = counts
         record["skips"] = [dict(module=case.get("classname"), case=case.get("name"), reason=case.find("skipped").get("message"))
-                           for case in ET.parse(xml).getroot().iter("testcase") if case.find("skipped") is not None]
+                           for case in results.iter("testcase") if case.find("skipped") is not None]
         record["acceptance_passed"] = record["exit_code"] == 0 and counts["passed"] > 0 and not any(
             row["module"].startswith(("tests.ascend.", "examples.ascend.")) for row in record["skips"]
         )
+        if required_runtime_backend:
+            marker = f"properties/property[@name='npu_runtime_backend'][@value='{required_runtime_backend}']"
+            counts["runtime_passed"] = sum(
+                case.find(marker) is not None and all(case.find(outcome) is None for outcome in ("skipped", "failure", "error"))
+                for case in results.iter("testcase")
+            )
+    if required_runtime_backend and not record.get("pytest", {}).get("runtime_passed"):
+        record["acceptance_passed"] = False
+        record.setdefault("error", f"No passing {required_runtime_backend} runtime test in the JUnit report")
     if validator is not None:
         try:
             if record["exit_code"] == 0 and record.get("acceptance_passed") is not False:
@@ -406,9 +423,12 @@ def main():
     def selected(stage):
         return args.stage in ("all", stage)
 
-    def pytest(directory, name, paths, *options):
-        return run_command(directory, name, [python, "-m", "pytest", *paths, "-q", "--tb=short", "-ra",
-                                             f"--junitxml={directory / (name + '.xml')}", *options])
+    def pytest(directory, name, paths, *options, require_runtime=True):
+        xml = directory / (name + ".xml")
+        xml.unlink(missing_ok=True)
+        return run_command(directory, name, [python, "-m", "pytest", "-p", "scripts.verify_npu", *paths,
+                                             "-q", "--tb=short", "-ra", f"--junitxml={xml}", *options],
+                           required_runtime_backend=directory.name if require_runtime else None)
 
     if args.stage in ("all", "regression", "examples", "soak", "benchmarks"):
         directory = output / "ascendc"
@@ -446,7 +466,8 @@ def main():
                 blocked_reason = f"{name} did not pass; dependent PTO stages were not attempted"
 
         if full:
-            stage("pto-codegen", lambda: pytest(directory, "pto-codegen", ["tests/ascend"], "-m", "pto and not ascend"))
+            stage("pto-codegen", lambda: pytest(directory, "pto-codegen", ["tests/ascend"], "-m", "pto and not ascend",
+                                                require_runtime=False))
             stage("pto-runtime", lambda: pytest(directory, "pto-runtime", ["tests/ascend", "examples/ascend"], "-m", "pto and ascend",
                                                "--ignore=tests/ascend/test_pto_cache.py"))
             stage("pto-cache", lambda: pytest(directory, "pto-cache", ["tests/ascend/test_pto_cache.py"], "-m", "pto"))

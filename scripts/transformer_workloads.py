@@ -101,8 +101,11 @@ def _snapshot_reports(name, reports, expected_backend):
     elif name == "attention_control":
         if native != {"aten._softmax.default": 1} or partition_ops != [["bmm", "mul"], ["bmm"]]:
             raise RuntimeError(f"{name} needs one native Softmax between two compiled batched matrix multiplies: {report!r}")
-    elif targets["softmax"] != 1 or (name == "attention" and targets["bmm"] != 2):
-        raise RuntimeError(f"{name} is missing a compiled Softmax or batched matrix multiply: {report!r}")
+    elif name == "attention":
+        if native or partition_ops != [["bmm", "mul", "softmax", "bmm"]]:
+            raise RuntimeError(f"{name} needs both batched matrix multiplies, scaling and Softmax in one compiled partition: {report!r}")
+    elif native or partition_ops != [["softmax"]]:
+        raise RuntimeError(f"{name} probe needs one compiled Softmax partition: {report!r}")
 
     # Take a value copy before warmups and timing change the live call counters.
     return {
