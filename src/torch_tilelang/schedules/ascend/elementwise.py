@@ -355,7 +355,7 @@ def _vector_width(expression, coordinates, shape, tile_size, threads, config):
     """
     requested = int(getattr(config, "vector_width", 0))
     if requested not in (0, 1, 4):
-        raise ElementwiseScheduleError("vector_width must be 0 (automatic), 1, or 4")
+        raise ValueError("vector_width must be 0 (automatic), 1, or 4")
     if requested == 1 or not shape or shape[-1] % 4 or tile_size % (threads * 4):
         return 1
     analyzer = tvm.arith.Analyzer()
@@ -448,7 +448,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     threads = int(getattr(config, "threads", 128))
     num_cores = int(getattr(config, "num_cores", 32))
     if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ElementwiseScheduleError("Positive tile_size/num_cores and 1..1024 threads are required")
+        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
     size = math.prod(shape)
     num_tiles = (size + tile_size - 1) // tile_size

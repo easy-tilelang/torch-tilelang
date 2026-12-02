@@ -12,7 +12,11 @@ class UnsupportedScheduleError(ValueError):
 
 
 def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
-    """Select an Ascend schedule without falling through to GPU templates."""
+    """Try the next family only when a rule declines the input TIR.
+
+    Injective matching raises ElementwiseScheduleError on a mismatch. The
+    try_schedule rules return None. Errors from a matching rule propagate.
+    """
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:
@@ -21,10 +25,7 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     from .operators import try_schedule_gemm, try_schedule_reduction
 
     for schedule in (try_schedule_reduction, try_schedule_gemm):
-        try:
-            scheduled = schedule(func, config)
-        except ValueError:
-            continue
+        scheduled = schedule(func, config)
         if scheduled is not None:
             return scheduled
     raise UnsupportedScheduleError(f"No Ascend graph schedule applies: {elementwise_error}") from elementwise_error

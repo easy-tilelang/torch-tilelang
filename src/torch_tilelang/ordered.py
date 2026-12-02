@@ -10,7 +10,7 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import GEMM_NAMES, function_name, gemm_shape_reason, matmul_args, native_function_reason
+from .fx_ops import GEMM_NAMES, function_name, gemm_shape_reason, matmul_args, native_function_reason, softmax_args
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -101,10 +101,11 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 return reason
     if name in _REDUCTIONS:
         x = inputs[0]
-        if name == "softmax" and len(node.args) > 2:
-            return "native softmax with additional positional arguments"
-        if node.op == "call_module":
-            dim = submodules[target].dim
+        if name == "softmax":
+            if len(node.args) > 2:
+                return "native softmax with additional positional arguments"
+            # Ordered regions admit only explicit dimensions.
+            dim = softmax_args(node, submodules[target] if node.op == "call_module" else None).dim
         else:
             dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
         if isinstance(dim, (tuple, list)) and len(dim) == 1:

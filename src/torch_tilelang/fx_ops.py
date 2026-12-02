@@ -3,6 +3,7 @@
 import inspect
 import math
 import operator
+from typing import NamedTuple
 
 import torch
 
@@ -36,6 +37,32 @@ _ATEN_OVERLOADS = {
 FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
 GEMM_NAMES = {"mm", "matmul", "bmm"}
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
+
+
+class SoftmaxArgs(NamedTuple):
+    input: torch.fx.Node
+    dim: int | torch.fx.Node | None
+    dtype: torch.dtype | torch.fx.Node | None
+    functional_default: bool = False
+
+    def effective_dim(self, rank: int):
+        # The deprecated implicit dimension in F.softmax depends on the rank.
+        if self.functional_default:
+            return 0 if rank in (0, 1, 3) else 1
+        return self.dim
+
+
+def softmax_args(node: torch.fx.Node, module: torch.nn.Softmax | None = None) -> SoftmaxArgs:
+    """Bind FX Softmax operands while retaining whether the caller supplied a dimension."""
+    tensor = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+    if module is not None:
+        return SoftmaxArgs(tensor, module.dim, None)
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    functional = node.target is torch.nn.functional.softmax
+    # F.softmax has an extra _stacklevel argument between dim and dtype.
+    dtype_index = 3 if functional else 2
+    dtype = node.args[dtype_index] if len(node.args) > dtype_index else node.kwargs.get("dtype")
+    return SoftmaxArgs(tensor, dim, dtype, functional and dim is None)
 
 
 def matmul_args(node: torch.fx.Node):

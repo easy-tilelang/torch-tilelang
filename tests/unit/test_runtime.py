@@ -504,6 +504,45 @@ def test_middle_axis_softmax_positional_dtype(softmax):
     assert fx_to_relax(gm, (x,))["main"].ret_struct_info.dtype == "float32"
 
 
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_softmax_entry_points_preserve_axis_and_dtype(monkeypatch, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.activation = torch.nn.Softmax(dim=-1)
+
+        def forward(self, x):
+            return (
+                torch.softmax(input=x, dim=2, dtype=torch.float32),
+                torch.nn.functional.softmax(input=x, dim=-1, dtype=torch.float32),
+                x.softmax(dim=-1, dtype=torch.float32),
+                torch.ops.aten.softmax.int(self=x, dim=-1, dtype=torch.float32),
+                self.activation(input=x),
+            )
+
+    gm = torch.fx.symbolic_trace(Model())
+    x = torch.arange(30).reshape(2, 3, 5).bfloat16()
+    FakeTensorProp(gm).propagate(x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    assert run.graph_report.partitions and not run.graph_report.native_nodes
+    assert all(part.compiled_calls == 1 and part.fallback_calls == 0 for part in run.graph_report.partitions)
+
+
+def test_ordered_keeps_implicit_functional_softmax_native(monkeypatch):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.nn.functional.softmax(x)))
+    x = torch.arange(6.0).reshape(2, 3)
+    FakeTensorProp(gm).propagate(x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    (native,) = run.graph_report.native_nodes
+    assert native.name == "softmax" and "axis" in native.reason
+
+
 def test_implicit_functional_softmax_on_rank_three_reduces_batch():
     gm = torch.fx.symbolic_trace(lambda x: torch.nn.functional.softmax(input=x))
     mod = fx_to_relax(gm, (torch.empty((2, 3, 5), device="meta"),))

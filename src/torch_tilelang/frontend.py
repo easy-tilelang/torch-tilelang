@@ -12,7 +12,7 @@ from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
     FUNCTION_NAMES, function_name, gemm_shape_reason, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
-    rms_norm_args, rms_norm_argument_reason,
+    rms_norm_args, rms_norm_argument_reason, softmax_args,
 )
 
 
@@ -97,6 +97,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "mean": self._mean,
                 "amax": self._amax,
                 "softmax": self._softmax,
+                torch.nn.Softmax: self._softmax,
                 "rms_norm": self._rms_norm,
                 torch.nn.RMSNorm: self._rms_norm,
                 "silu": self._silu,
@@ -215,26 +216,14 @@ class _AscendFXImporter(TorchFXImporter):
         return self._reduction(node, relax.op.max)
 
     def _softmax(self, node):
-        args = self.retrieve_args(node)
-        value = self._reduction_input(node)
-        dim = args[1] if len(args) > 1 else node.kwargs.get("dim")
-        if dim is None:
-            if node.target is not torch.nn.functional.softmax:
-                raise UnsupportedGraphError("Softmax requires an explicit dimension")
-            # F.softmax's legacy default depends on rank (rank three reduces batch).
-            dim = 0 if value.struct_info.ndim in (0, 1, 3) else 1
-        dtype_index = 3 if node.target is torch.nn.functional.softmax else 2
-        dtype = args[dtype_index] if len(args) > dtype_index else node.kwargs.get("dtype")
-        output_dtype = self._convert_data_type(dtype or value.struct_info.dtype)
-        return self._softmax_value(value, dim, output_dtype)
-
-    def _softmax_module(self, node):
-        value = self._reduction_input(node)
-        dtype = value.struct_info.dtype
-        dim = self.named_modules[node.target].dim
+        module = self.named_modules[node.target] if node.op == "call_module" else None
+        args = softmax_args(node, module)
+        value = self.env[args.input]
+        dim = self._retrieve_args(args.effective_dim(value.struct_info.ndim))
         if dim is None:
             raise UnsupportedGraphError("Softmax requires an explicit dimension")
-        return self._softmax_value(value, dim, dtype)
+        dtype = self._retrieve_args(args.dtype)
+        return self._softmax_value(value, dim, self._convert_data_type(dtype or value.struct_info.dtype))
 
     def _softmax_value(self, value, dim, output_dtype):
         # Keep reductions in separate call_tir functions for the unfused
