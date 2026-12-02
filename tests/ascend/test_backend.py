@@ -96,6 +96,176 @@ def test_torch_compile_uses_ascend_kernels(dtype, target, execution_backend, mon
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_torch_compile_overlapping_readonly_slices(policy, dtype, target, execution_backend, monkeypatch):
+    from tilelang.jit.kernel import JITKernel
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(torch.add, backend=backend, fullgraph=True, dynamic=False)
+    launches = []
+    call = JITKernel.__call__
+
+    def layout(tensor):
+        return (tensor.data_ptr(), tensor.storage_offset(), tensor.shape, tensor.stride())
+
+    def capture(kernel, lhs, rhs, output):
+        launches.append((kernel, (layout(lhs), layout(rhs)), output.data_ptr()))
+        return call(kernel, lhs, rhs, output)
+
+    monkeypatch.setattr(JITKernel, "__call__", capture)
+    base = torch.arange(80, device="npu", dtype=dtype)
+    original = base.cpu()
+    saved = []
+    for left, right, width in ((4, 8, 4), (1, 8, 1), (4, 3, 1), (4, 8, 4)):
+        lhs = base[left:left + 64].view(2, 32)
+        rhs = base[right:right + 64].view(2, 32)
+        launches.clear()
+        actual = compiled(lhs, rhs)
+        expected = (original[left:left + 64] + original[right:right + 64]).view(2, 32)
+        torch.testing.assert_close(actual.cpu(), expected)
+        # A new partition signature also launches the kernel for validation.
+        _assert_kernel_backends((kernel for kernel, _, _ in launches), execution_backend)
+        for kernel, inputs, _ in launches:
+            assert sorted(inputs) == sorted((layout(lhs), layout(rhs)))
+            assert int(kernel.prim_func.attrs["tl.graph_vector_width"]) == width
+        output_ptr = launches[-1][-1]
+        assert actual.data_ptr() == output_ptr and actual.storage_offset() == 0
+        assert actual.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()
+        saved.append((actual, expected))
+
+    assert len({out.data_ptr() for out, _ in saved}) == len(saved)
+    for out, expected in saved:
+        torch.testing.assert_close(out.cpu(), expected)
+    torch.testing.assert_close(base.cpu(), original)
+    assert all(report.partitions and not report.native_nodes for report in reports)
+    partitions = [part for report in reports for part in report.partitions]
+    assert all(part.compiled and part.kernel_count == 1 and part.fallback_calls == 0 for part in partitions)
+    assert sum(part.compiled_calls for part in partitions) == len(saved)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_torch_compile_readonly_matrix_transpose(dtype, policy, target, execution_backend, monkeypatch):
+    from tilelang.jit.kernel import JITKernel
+
+    def model(a, b):
+        summed = a + b
+        return torch.relu(a), summed, torch.relu(summed)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    native_call = JITKernel.__call__
+    launches = []
+
+    def capture(kernel, *args):
+        layouts = [(x.data_ptr(), x.shape, x.stride()) for x in args]
+        launches.append((kernel, layouts[:-1], layouts[-1][0]))
+        return native_call(kernel, *args)
+
+    monkeypatch.setattr(JITKernel, "__call__", capture)
+    storage = torch.arange(-23, 37, device="npu", dtype=dtype)
+    view = storage.view(12, 5).t()
+    dense = view.contiguous() + 2
+    other = (storage * -2).view(12, 5).t()
+    bias = torch.arange(12, device="npu", dtype=dtype)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    saved = []
+    for lhs, rhs in ((view, dense), (dense, other), (view, other), (view, bias)):
+        launches.clear()
+        with torch.npu.stream(stream):
+            actual = compiled(lhs, rhs)
+            expected = model(lhs, rhs)
+        torch.npu.current_stream().wait_stream(stream)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        _assert_kernel_backends((kernel for kernel, _, _ in launches), execution_backend)
+        inputs = {layout for _, reads, _ in launches for layout in reads}
+        for operand in (lhs, rhs):
+            physical = operand if operand.is_contiguous() else operand.t()
+            assert (operand.data_ptr(), physical.shape, physical.stride()) in inputs
+        outputs = {ptr for _, _, ptr in launches}
+        for result in actual:
+            assert result.data_ptr() in outputs
+            assert result.storage_offset() == 0
+            assert result.data_ptr() not in (lhs.data_ptr(), rhs.data_ptr())
+        saved.extend(zip(actual, expected))
+
+    assert len({out.data_ptr() for out, _ in saved}) == len(saved)
+    for result, eager in saved:
+        torch.testing.assert_close(result, eager, check_stride=True)
+    torch.testing.assert_close(storage, torch.arange(-23, 37, device="npu", dtype=dtype))
+    assert reports and all(r.partitions and not r.native_nodes for r in reports)
+    assert all(p.compiled and p.fallback_calls == 0 for r in reports for p in r.partitions)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_ordered_native_transpose_feeds_compiled_relu(target, execution_backend, monkeypatch):
+    def model(x):
+        view = x.t()
+        return view, torch.relu(view)
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.arange(-21, 21, device="npu", dtype=torch.float32).view(6, 7)
+    view, result = compiled(x)
+    torch.testing.assert_close((view, result), model(x), check_stride=True)
+    assert view.data_ptr() == x.data_ptr() and result.data_ptr() != x.data_ptr()
+    assert view.storage_offset() == result.storage_offset() == 0
+    _assert_kernel_backends(kernels, execution_backend)
+    (report,) = reports
+    assert len(report.native_nodes) == len(report.partitions) == 1
+    (partition,) = report.partitions
+    assert partition.compiled and partition.kernel_count == 1 and partition.fallback_calls == 0
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_transpose_runner_rejects_fractal_storage_before_launch(target, execution_backend, monkeypatch):
+    import torch_npu
+    from tilelang.jit.kernel import JITKernel
+    from torch_tilelang.backend import _signature
+
+    base = torch.arange(17 * 19, device="npu", dtype=torch.float16).view(17, 19)
+    x = base.t()
+    peer = x.contiguous()
+    packed = torch_npu.npu_format_cast(base, 29).t()
+    packed_peer = torch_npu.npu_format_cast(peer, 29)
+    if torch_npu.get_npu_format(packed) == torch_npu.get_npu_format(x):
+        pytest.skip("This device did not materialize FRACTAL_NZ storage")
+    gm = torch.fx.symbolic_trace(lambda a, b: a + b)
+    runner = build_runner(fx_to_relax(gm, (x, peer)), _config(target, execution_backend))
+    launch = JITKernel.__call__
+    calls = []
+
+    def capture(kernel, *args):
+        calls.append(kernel)
+        assert all(torch_npu.get_npu_format(arg) != torch_npu.get_npu_format(packed) for arg in args)
+        return launch(kernel, *args)
+
+    monkeypatch.setattr(JITKernel, "__call__", capture)
+    expected = x + peer
+    torch.testing.assert_close(runner(x, peer), expected, check_stride=True)
+    for operands in ((packed, peer), (x, packed_peer)):
+        for plain, other in zip((x, peer), operands):
+            assert (plain.shape, plain.stride(), plain.storage_offset()) == (other.shape, other.stride(), other.storage_offset())
+        assert _signature(operands) != _signature((x, peer))
+        with pytest.raises(ValueError, match="layout"):
+            runner(*operands)
+        assert len(calls) == 1
+    torch.testing.assert_close(runner(x, peer), expected, check_stride=True)
+    assert len(calls) == 2
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_torch_compile_silu(dtype, target, execution_backend, monkeypatch):
     torch._dynamo.reset()
@@ -344,7 +514,7 @@ def test_graph_preserves_current_stream_and_previous_outputs(target, execution_b
     kernels = _capture_kernels(monkeypatch)
     backend, reports = _capture_backend(_config(target, execution_backend))
     compiled = torch.compile(_model, backend=backend, fullgraph=True)
-    x = torch.ones(65536, device="npu")
+    x = torch.ones(65537, device="npu")[1:]
     bias = torch.ones_like(x)
     previous = compiled(x, bias)
     saved = previous.clone()
@@ -733,9 +903,10 @@ def test_ordered_decode_steps_share_mutated_cache(target, execution_backend, mon
     def step(cache, overlapping):
         before = cache.square()
         view = overlapping[1:]
+        old_window = torch.relu(view)
         view.add_(1)
         after = cache + cache
-        return before, after, view
+        return before, after, view, old_window
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
@@ -751,12 +922,12 @@ def test_ordered_decode_steps_share_mutated_cache(target, execution_backend, mon
         torch.testing.assert_close(cache, expected)
         assert actual[2].storage_offset() == 2
         assert actual[2].untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        saved.append((actual[0], actual[0].clone()))
+        saved.extend((value, value.clone()) for value in (actual[0], actual[3]))
     torch.npu.synchronize()
     for output, previous in saved:
         torch.testing.assert_close(output, previous)
     report, = reports
     assert not report.fallback_reason and report.native_nodes
-    assert len(report.partitions) == 2
+    assert len(report.partitions) == 3
     assert all(p.compiled and p.kernel_count > 0 and p.compiled_calls == 2 and p.fallback_calls == 0 for p in report.partitions)
     _assert_kernel_backends(kernels, execution_backend)

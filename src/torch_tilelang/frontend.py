@@ -11,10 +11,15 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
-    FUNCTION_NAMES, function_name, gelu_argument_reason, gemm_shape_reason, has_default_matmul_output, is_plain_module, matmul_args,
-    native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args,
+    FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, function_name, gelu_argument_reason, gemm_shape_reason,
+    has_default_matmul_output, has_known_dense_result, is_plain_module, matmul_args, native_function_reason, rms_norm_args,
+    rms_norm_argument_reason, softmax_args,
 )
 from .gelu import gelu_exact_bf16
+from .layout import (
+    OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR, has_compact_strides, has_linear_npu_storage,
+    input_layout_reason, input_offset_alignment, is_dense_transpose,
+)
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -60,7 +65,9 @@ def _legalize_binary(bb, call):
     return call.op.get_attr("FLegalize")(bb, call)
 
 
-def validate_inputs(inputs: Sequence[object], *, require_npu: bool = True) -> torch.device:
+def validate_inputs(
+    inputs: Sequence[object], *, require_npu: bool = True, allow_storage_offset: bool = False, allow_transpose: bool = False,
+) -> torch.device:
     """Validate an inference partition without probing or changing devices."""
     if not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
         raise UnsupportedGraphError("Ascend graph inputs must be tensors")
@@ -74,8 +81,9 @@ def validate_inputs(inputs: Sequence[object], *, require_npu: bool = True) -> to
             raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, and float32")
         if value.requires_grad and torch.is_grad_enabled():
             raise UnsupportedGraphError("Ascend graph compilation currently supports inference tensors only")
-        if not value.is_contiguous() or value.storage_offset() != 0:
-            raise UnsupportedGraphError("Ascend graph inputs must be contiguous with zero storage offset")
+        layout_reason = input_layout_reason(value, allow_storage_offset=allow_storage_offset, allow_transpose=allow_transpose)
+        if layout_reason is not None:
+            raise UnsupportedGraphError(layout_reason)
         if any(not isinstance(extent, int) or extent <= 0 for extent in value.shape):
             raise UnsupportedGraphError("Ascend graph inputs require positive static dimensions")
     return device
@@ -364,6 +372,59 @@ class _AscendFXImporter(TorchFXImporter):
         return self._binary_arithmetic(node, op)
 
 
+def _transposed_outputs(gm, inputs, imported):
+    """Check every transposed operand and record observable Torch output layouts."""
+    submodules = dict(gm.named_modules())
+    transposed = {node for node, value in inputs.items() if is_dense_transpose(value)}
+    npu = next(iter(inputs.values())).device.type == "npu"
+    values = {node: torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device="meta") for node, value in inputs.items()}
+
+    def meta_value(node):
+        if node in values:
+            return values[node]
+        info = imported[node].struct_info
+        return torch.empty(tuple(map(int, info.shape.values)), dtype=getattr(torch, str(info.dtype)), device="meta")
+
+    for node in gm.graph.nodes:
+        if node.op == "output":
+            leaves, _ = torch.utils._pytree.tree_flatten(node.args[0])
+            return tuple(i for i, leaf in enumerate(leaves) if leaf in transposed)
+        if node.op == "get_attr":
+            parent, _, attr = node.target.rpartition(".")
+            value = getattr(submodules[parent], attr)
+            if isinstance(value, torch.Tensor) and not has_compact_strides(value):
+                raise UnsupportedGraphError("Transpose specialization requires compact graph constants")
+        if not any(arg in transposed for arg in node.all_input_nodes):
+            # The standalone importer accepts additional TVM converters,
+            # including graph-created views. Treating their results as dense
+            # could change the strides of a returned tensor or a later add.
+            if (node.op.startswith("call_") and isinstance(imported[node], (relax.Expr, list, tuple))
+                    and not has_known_dense_result(node, submodules)):
+                raise UnsupportedGraphError(f"Unsupported tensor layout from {node.target} in a transpose specialization")
+            continue
+        if not accepts_transpose_input(node, submodules):
+            raise UnsupportedGraphError("Dense 2D transpose inputs require add or out-of-place ReLU")
+        args, kwargs = torch.fx.map_arg((node.args, node.kwargs), meta_value)
+        if node.op == "call_module":
+            output = torch.relu(args[0] if args else kwargs["input"])
+        elif node.op == "call_method":
+            output = getattr(args[0], node.target)(*args[1:], **kwargs)
+        else:
+            output = node.target(*args, **kwargs)
+        if getattr(torch, str(imported[node].struct_info.dtype)) != output.dtype:
+            raise UnsupportedGraphError("Tensor dtype promotion differs from Torch for a transposed input")
+        if npu:
+            # Ascend Torch add and ReLU allocate row-major outputs. CPU and
+            # Meta kernels instead follow the operand strides and their order.
+            continue
+        values[node] = output
+        if is_dense_transpose(output):
+            transposed.add(node)
+        elif not has_compact_strides(output):
+            raise UnsupportedGraphError("Unsupported broadcast result strides for a 2D transpose input")
+    raise UnsupportedGraphError("FX graph has no output")
+
+
 def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False) -> tvm.IRModule:
     """Convert one pure FX partition to unscheduled ``relax.call_tir`` IR.
 
@@ -372,7 +433,15 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     Backend partitions restrict generic matmul to matrices. Standalone IR
     conversion also accepts Torch matmul's vector and batch broadcasting forms.
     """
-    validate_inputs(example_inputs, require_npu=False)
+    validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True)
+    alignments = tuple(input_offset_alignment(value) for value in example_inputs)
+    transposes = tuple(i for i, value in enumerate(example_inputs) if is_dense_transpose(value))
+    if transposes and not all(has_linear_npu_storage(value) for value in example_inputs):
+        raise UnsupportedGraphError("2D transpose inputs require linear NPU storage for every operand")
+    if (any(alignments) or transposes) and not all(has_compact_strides(value) or is_dense_transpose(value) for value in example_inputs):
+        # A zero-offset operand with unusual singleton strides can determine
+        # the output strides of an elementwise operation on a slice.
+        raise UnsupportedGraphError("Ascend graph slice inputs must have canonical contiguous strides")
     if _has_forward_hooks(gm):
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
@@ -380,6 +449,11 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     # TVM indexes its FX converters by __name__, which omits the dispatcher
     # namespace. Check identities here too: fx_to_relax is a public entry point.
     custom_map = {}
+    submodules = dict(gm.named_modules())
+    inputs = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
+    for node, value in inputs.items():
+        if value.storage_offset() and any(not accepts_offset_input(user, submodules) for user in node.users):
+            raise UnsupportedGraphError(f"Nonzero storage offset requires a read-only elementwise consumer of {node.name}")
     for node in gm.graph.nodes:
         if node.op == "call_module":
             module = gm.get_submodule(node.target)
@@ -410,12 +484,20 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         no_bind_return_tuple=False,
         custom_convert_map=custom_map,
     )
+    outputs = _transposed_outputs(gm, inputs, importer.env) if transposes else ()
     legalizers = {f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}
     legalizers["relax.nn.silu"] = _legalize_silu
-    return tvm.transform.Sequential(
+    mod = tvm.transform.Sequential(
         [
             relax.transform.LegalizeOps(legalizers),
             relax.transform.AnnotateTIROpPattern(),
             relax.transform.DeadCodeElimination(),
         ]
     )(mod)
+    if any(alignments):
+        mod["main"] = mod["main"].with_attr(OFFSET_ALIGNMENT_ATTR, alignments)
+    if transposes:
+        mod["main"] = mod["main"].with_attr(TRANSPOSE_INPUTS_ATTR, transposes)
+        if outputs:
+            mod["main"] = mod["main"].with_attr(TRANSPOSE_OUTPUTS_ATTR, outputs)
+    return mod

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tvm import tirx
 
+from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
 
 
@@ -20,6 +21,8 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:
+        if func.attrs is not None and (KERNEL_ALIGNMENT_ATTR in func.attrs or TIR_TRANSPOSE_ATTR in func.attrs):
+            raise UnsupportedScheduleError(f"View inputs require a read-only elementwise schedule: {error}") from error
         elementwise_error = error
 
     from .operators import try_schedule_gemm, try_schedule_reduction

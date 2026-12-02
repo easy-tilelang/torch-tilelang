@@ -1,0 +1,83 @@
+"""Torch input layout facts carried from FX specialization to Ascend scheduling."""
+
+from __future__ import annotations
+
+import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
+
+OFFSET_ALIGNMENT_ATTR = "torch_tilelang.input_offset_alignments"
+KERNEL_ALIGNMENT_ATTR = "torch_tilelang.read_alignment"
+TRANSPOSE_INPUTS_ATTR = "torch_tilelang.transposed_inputs"
+TRANSPOSE_OUTPUTS_ATTR = "torch_tilelang.transposed_outputs"
+TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
+
+
+def is_dense_transpose(value: torch.Tensor) -> bool:
+    """Recognize the zero-offset transpose of an ordinary dense matrix."""
+    if value.layout != torch.strided or value.ndim != 2 or any(type(size) is not int or size <= 1 for size in value.shape):
+        return False
+    offset = value.storage_offset()
+    strides = value.stride()
+    return type(offset) is int and offset == 0 and all(type(s) is int for s in strides) and strides == (1, value.shape[0])
+
+
+def has_linear_npu_storage(value: torch.Tensor) -> bool:
+    """Torch strides describe raw addresses only for unblocked, axis-ordered storage."""
+    if value.layout != torch.strided:
+        return False
+    if value.device.type != "npu" or isinstance(value, FakeTensor):
+        return True
+    from torch_npu import get_npu_format
+
+    # ACL NCHW, ND, NCDHW, NC and NCL all store logical axes in order.
+    # FRACTAL_NZ, for example, reports the very same Torch shape and stride.
+    return int(get_npu_format(value)) in (0, 2, 30, 35, 47)
+
+
+def has_compact_strides(value: torch.Tensor) -> bool:
+    """Check the canonical dense strides, including size-one axes."""
+    stride = 1
+    for size, actual in zip(reversed(value.shape), reversed(value.stride())):
+        if actual != stride:
+            return False
+        stride *= size
+    return True
+
+
+def input_layout_reason(
+    value: torch.Tensor, *, allow_storage_offset: bool, require_compact_strides: bool = False, allow_transpose: bool = False
+) -> str | None:
+    """Check the input layout shared by FX admission and the runner."""
+    if value.layout != torch.strided:
+        return "Ascend graph inputs must be contiguous"
+    if value.is_neg():
+        return "Ascend graph inputs cannot have a lazy negative bit"
+    if allow_transpose and is_dense_transpose(value):
+        return None
+    if not value.is_contiguous():
+        return "Ascend graph inputs must be contiguous"
+    offset = value.storage_offset()
+    if type(offset) is not int:
+        return "Ascend graph inputs require a static storage offset"
+    if offset and not allow_storage_offset:
+        return "Nonzero storage offset requires a read-only elementwise input"
+    if (offset or require_compact_strides) and not has_compact_strides(value):
+        return "Ascend graph slice inputs must have canonical contiguous strides"
+    return None
+
+
+def input_offset_alignment(value: torch.Tensor) -> int:
+    """Return 0 for ordinary storage, or the safe lane width for a view read."""
+    if value.layout != torch.strided:
+        # Layout validation owns the fallback for non-strided tensors; a
+        # sparse tensor has no single data pointer to inspect for the cache.
+        return 0
+    offset = value.storage_offset()
+    if value.device.type == "meta" or isinstance(value, FakeTensor):
+        return 1 if offset else 0
+    # Imported storage can itself start at an unaligned address, even when
+    # Torch reports a zero offset. Both native ABIs see the logical data_ptr.
+    if value.data_ptr() % (4 * value.element_size()):
+        return 1
+    return 4 if offset else 0

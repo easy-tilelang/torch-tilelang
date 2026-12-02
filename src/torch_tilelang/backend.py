@@ -18,9 +18,10 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, function_name, gelu_partition_reason, has_default_matmul_output, is_plain_module, native_function_reason,
-    rms_norm_argument_reason,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
+    has_default_matmul_output, is_plain_module, native_function_reason, rms_norm_argument_reason,
 )
+from .layout import has_linear_npu_storage, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -169,7 +170,23 @@ class _SupportedOperators(OperatorSupportBase):
     def __init__(self, placeholders=None):
         self.placeholders = placeholders if placeholders is not None else {}
 
+    def view_input_reason(self, submodules, node):
+        for operand in node.all_input_nodes:
+            value = example_value(operand, self.placeholders)
+            if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
+                continue
+            offset = value.storage_offset()
+            if type(offset) is not int:
+                return "Ascend graph inputs require a static storage offset"
+            if offset and not accepts_offset_input(node, submodules):
+                return "Nonzero storage offset requires a read-only elementwise input"
+            if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
+                return "Dense 2D transpose inputs require add or out-of-place ReLU"
+        return None
+
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
+        if self.view_input_reason(submodules, node) is not None:
+            return False
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
         if name in GEMM_NAMES and not has_default_matmul_output(node):
             return False
@@ -215,13 +232,19 @@ class _SupportedOperators(OperatorSupportBase):
 
 def _signature(args):
     result = [torch.is_grad_enabled()]
+    npu_matrix_view = False
     for value in args:
         if isinstance(value, torch.Tensor):
-            result.append(
-                (tuple(value.shape), value.dtype, value.device, tuple(value.stride()), value.storage_offset(), value.requires_grad)
-            )
+            layout = value.layout
+            if layout == torch.strided:
+                layout = (tuple(value.stride()), value.storage_offset(), input_offset_alignment(value))
+                if value.device.type == "npu" and value.ndim == 2 and not value.is_contiguous():
+                    npu_matrix_view = True
+            result.append((tuple(value.shape), value.dtype, value.device, layout, value.is_neg(), value.requires_grad))
         else:
             result.append((type(value), repr(value)))
+    if npu_matrix_view:
+        result.append(tuple(has_linear_npu_storage(value) for value in args if isinstance(value, torch.Tensor)))
     return tuple(result)
 
 
@@ -237,7 +260,7 @@ class _CompiledPartition(torch.nn.Module):
 
     def _prepare(self, args):
         try:
-            validate_inputs(args)
+            validate_inputs(args, allow_storage_offset=True, allow_transpose=True)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config)
             if self.config.partition_policy == "ordered" and baseline.kernel_count == 0:
@@ -337,6 +360,15 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
+        # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a
+        # transpose. NPU eager allocates canonical rows for both. Correct the
+        # planning facts so a later reduction can consume that fresh result.
+        submodules = dict(partitioned.named_modules())
+        for node in partitioned.graph.nodes:
+            value = example_value(node, placeholders)
+            if (isinstance(value, torch.Tensor) and value.device.type == "npu" and is_dense_transpose(value)
+                    and accepts_transpose_input(node, submodules)):
+                placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
         support = _SupportedOperators(placeholders)
         report = GraphReport()
         if ordered:

@@ -109,7 +109,7 @@ def _snapshot(value):
     return _pytree.tree_map(lambda leaf: leaf.detach().clone() if isinstance(leaf, torch.Tensor) else leaf, value)
 
 
-def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_reductions=None):
+def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_reductions=None, expected_layouts=None):
     actual_leaves, actual_spec = _pytree.tree_flatten(actual)
     expected_leaves, expected_spec = _pytree.tree_flatten(expected)
     if actual_spec != expected_spec:
@@ -120,6 +120,8 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
         if isinstance(reference, torch.Tensor):
             if not isinstance(value, torch.Tensor):
                 raise GraphValidationError(f"Output {index} is not a Tensor")
+            if expected_layouts is not None and (value.stride(), value.storage_offset()) != expected_layouts[index]:
+                raise GraphValidationError(f"Compiled graph changed the strides or storage offset of output {index}")
             reduced = bool(output_reductions[index]) if output_reductions is not None else reduction
             tolerances = {
                 torch.float32: (1e-4, 1e-4 if reduced else 1e-5),
@@ -146,13 +148,21 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
     mismatches become GraphValidationError, which permits a safe eager fallback.
     """
     with torch.no_grad():
-        expected = _snapshot(reference(*inputs))
+        expected = reference(*inputs)
+        layouts = None
+        if getattr(runner, "has_transposed_inputs", False):
+            # Cloning for the numerical check can normalize a view. Capture
+            # its visible layout from eager before taking that snapshot.
+            layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
+                       for v in _pytree.tree_leaves(expected)]
+        expected = _snapshot(expected)
         actual = runner(*inputs)
         _assert_outputs_close(
             actual,
             expected,
             reduction=bool(getattr(runner, "has_reduction", False)),
             output_reductions=getattr(runner, "output_reductions", None),
+            expected_layouts=layouts,
         )
 
 

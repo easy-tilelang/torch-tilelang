@@ -37,6 +37,10 @@ _ATEN_OVERLOADS = {
 }
 FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
 GEMM_NAMES = {"mm", "matmul", "bmm"}
+_FRESH_ELEMENTWISE = frozenset({
+    "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
+    "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
+})
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
 
 
@@ -83,7 +87,7 @@ def gelu_argument_reason(node, *, bf16, shape, module=None):
 
 def gelu_partition_reason(node, placeholders, module=None):
     arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
-    value = placeholders.get(arg, arg.meta.get("example_value", arg.meta.get("val"))) if isinstance(arg, torch.fx.Node) else None
+    value = example_value(arg, placeholders) if isinstance(arg, torch.fx.Node) else None
     return gelu_argument_reason(node, bf16=getattr(value, "dtype", None) == torch.bfloat16, shape=getattr(value, "shape", ()), module=module)
 
 
@@ -151,6 +155,49 @@ def function_name(target) -> str:
     return getattr(target, "__name__", "").split(".", 1)[0]
 
 
+def example_value(node: torch.fx.Node, placeholders):
+    """Prefer concrete graph inputs over potentially stale traced layouts."""
+    return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
+
+
+def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:
+    """Admit slice reads only by known pointwise operators with fresh outputs."""
+    if node.op == "call_module":
+        module = submodules[node.target]
+        return is_plain_module(module, torch.nn.ReLU, torch.nn.SiLU, torch.nn.GELU) and not getattr(module, "inplace", False)
+    if node.kwargs.get("out") is not None:
+        return False
+    if node.op == "call_method":
+        return node.target in _FRESH_ELEMENTWISE
+    if node.op != "call_function" or function_name(node.target) not in _FRESH_ELEMENTWISE:
+        return False
+    if node.target is torch.nn.functional.relu:
+        inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
+        if inplace is not False:
+            return False
+    return native_function_reason(node) is None
+
+
+def accepts_transpose_input(node: torch.fx.Node, submodules) -> bool:
+    """Operators whose Torch output strides are known for dense 2D transposes."""
+    if node.op == "call_module":
+        return type(submodules[node.target]) is torch.nn.ReLU and accepts_offset_input(node, submodules)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    return name in {"add", "relu"} and accepts_offset_input(node, submodules)
+
+
+def has_known_dense_result(node: torch.fx.Node, submodules) -> bool:
+    """Match registered operators with known output layout on dense operands."""
+    if node.op == "call_module":
+        return accepts_offset_input(node, submodules) or is_plain_module(submodules[node.target], torch.nn.Softmax, torch.nn.RMSNorm)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name in _FRESH_ELEMENTWISE:
+        return accepts_offset_input(node, submodules)
+    if node.op == "call_method":
+        return name in FUNCTION_NAMES or name in {"to", "float", "half", "bfloat16", "type_as"}
+    return name in FUNCTION_NAMES and native_function_reason(node) is None
+
+
 def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None:
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
@@ -180,7 +227,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             return f"invalid RMSNorm arguments: {error}"
         input_shape = None
         if placeholders is not None and isinstance(arg, torch.fx.Node):
-            value = placeholders.get(arg, arg.meta.get("example_value", arg.meta.get("val")))
+            value = example_value(arg, placeholders)
             if isinstance(value, torch.Tensor) and all(type(dim) is int for dim in value.shape):
                 input_shape = value.shape
         return rms_norm_argument_reason(shape, eps, input_shape)

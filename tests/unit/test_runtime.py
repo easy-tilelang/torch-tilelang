@@ -65,7 +65,7 @@ def _cpu_kernel_compiler(func, _config):
 def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
     backend = importlib.import_module("torch_tilelang.backend")
     _require_native_ascend(config)
-    monkeypatch.setattr(backend, "validate_inputs", lambda inputs: validate_inputs(inputs, require_npu=False))
+    monkeypatch.setattr(backend, "validate_inputs", lambda inputs, **options: validate_inputs(inputs, require_npu=False, **options))
     monkeypatch.setattr(backend, "build_runner", lambda mod, cfg: build_runner(mod, cfg, kernel_compiler=compiler))
     return make_backend(config)
 
@@ -240,6 +240,135 @@ def test_graph_runner_counts_calls_and_rejects_shape_mismatch():
     assert len(runner.kernels) <= runner.kernel_count
     with pytest.raises(ValueError, match="compiled shape"):
         runner(torch.randn(3, 4), torch.randn(3, 4))
+
+
+def test_slice_specialization_uses_logical_pointer_and_survives_fusion():
+    from torch_tilelang.backend import _signature
+    from torch_tilelang.fusion import make_fusion_candidate
+    from torch_tilelang.schedules.ascend import schedule_primfunc
+
+    base = torch.arange(80, dtype=torch.float32)
+    rebased = torch.from_dlpack(base[1:])
+    aligned, unaligned = (storage[4:68].view(2, 32) for storage in (base, rebased))
+    assert aligned.storage_offset() == unaligned.storage_offset() == 4
+    assert _signature((aligned,)) != _signature((unaligned,))
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + x))
+    for value, lanes in ((aligned, 4), (unaligned, 1)):
+        mod = fx_to_relax(gm, (value,))
+        for candidate in (mod, make_fusion_candidate(mod)):
+            widths = []
+
+            def compile_kernel(func, config):
+                widths.append(int(schedule_primfunc(func, config).attrs["tl.graph_vector_width"]))
+                return _cpu_kernel_compiler(func, config)
+
+            runner = build_runner(candidate, GraphConfig(vector_width=4), kernel_compiler=compile_kernel)
+            assert lanes in widths
+            if value is aligned:
+                with pytest.raises(ValueError, match="layout"):
+                    runner(unaligned)
+            if candidate is mod:
+                torch.testing.assert_close(runner(value), gm(value))
+
+
+def test_slice_alignment_stops_at_fresh_results():
+    from torch_tilelang.layout import KERNEL_ALIGNMENT_ATTR
+
+    x = torch.arange(35, dtype=torch.float32)[1:33].view(2, 16)
+    gm = torch.fx.symbolic_trace(lambda a: torch.relu(a).sum(dim=-1))
+    alignments = {}
+
+    def compile_kernel(func, config):
+        alignments[str(func.attrs["global_symbol"])] = func.attrs.get(KERNEL_ALIGNMENT_ATTR)
+        return _cpu_kernel_compiler(func, config)
+
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=compile_kernel)
+    assert {int(a) for a in alignments.values() if a is not None} == {1}
+    assert len(alignments) == 2 and None in alignments.values()
+    torch.testing.assert_close(runner(x), gm(x))
+
+
+def test_slice_binary_checks_singleton_strides_of_the_other_operand():
+    typical = torch.rand(3, 1)
+    unusual = typical.as_strided((3, 1), (1, 19))
+    view = torch.rand(2)[1:]
+    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    assert unusual.storage_offset() == 0 and unusual.is_contiguous()
+    assert gm(unusual, view).stride() != typical.stride()
+    with pytest.raises(UnsupportedGraphError, match="canonical contiguous strides"):
+        fx_to_relax(gm, (unusual, view))
+    runner = build_runner(fx_to_relax(gm, (typical, view)), kernel_compiler=_cpu_kernel_compiler)
+    with pytest.raises(ValueError, match="layout"):
+        runner(unusual, view)
+
+
+def test_matrix_transpose_runner_keeps_per_call_layouts_and_old_outputs():
+    from torch_tilelang.layout import TIR_TRANSPOSE_ATTR
+
+    def model(a, b):
+        return a + b, b + a, torch.relu(a + 1)
+
+    base = torch.arange(-17, 18, dtype=torch.float32).view(5, 7)
+    view = base.t()
+    dense = torch.arange(35, dtype=torch.float32).view(7, 5)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (view, dense))
+
+    def compile_kernel(func, config):
+        transposed = {int(index) for index in func.attrs.get(TIR_TRANSPOSE_ATTR, ())}
+        logical_kernel = _cpu_kernel_compiler(func, config)
+
+        def launch(*args):
+            assert all(x.is_contiguous() for x in args)
+            logical_kernel(*(x.t() if i in transposed else x for i, x in enumerate(args)))
+
+        return launch
+
+    runner = build_runner(mod, kernel_compiler=compile_kernel)
+    results = []
+    for lhs in (view, (-base).t()):
+        actual = runner(lhs, dense)
+        expected = model(lhs, dense)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        assert actual[0].stride() != actual[1].stride()
+        assert all(x.storage_offset() == 0 and x.data_ptr() != lhs.data_ptr() for x in actual)
+        results.extend(zip(actual, expected))
+    assert len({x.data_ptr() for x, _ in results}) == len(results)
+    for output, reference in results:
+        torch.testing.assert_close(output, reference, check_stride=True)
+    with pytest.raises(ValueError, match="layout"):
+        runner(view.contiguous(), dense)
+
+
+def test_transpose_importer_rejects_incompatible_scalar_tensor_promotion():
+    base = torch.ones(5, 7, dtype=torch.float16)
+    peer = torch.tensor(1.0, dtype=torch.float32)
+    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    assert gm(base.t(), peer).dtype == base.dtype
+    with pytest.raises(UnsupportedGraphError, match="dtype promotion"):
+        fx_to_relax(gm, (base.t(), peer))
+
+
+def test_transpose_importer_rejects_peer_with_unknown_intermediate_layout():
+    base = torch.ones(5, 7)
+    gm = torch.fx.symbolic_trace(lambda x, y: y.transpose(0, 1) + x)
+    with pytest.raises(UnsupportedGraphError, match="Unsupported tensor layout"):
+        fx_to_relax(gm, (base.t(), base))
+
+
+@pytest.mark.parametrize("transpose", [False, True], ids=["slice", "transpose"])
+def test_reduction_schedule_rejects_direct_view_read(transpose):
+    from torch_tilelang.layout import OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR
+    from torch_tilelang.schedules.ascend import UnsupportedScheduleError, schedule_primfunc
+
+    x = torch.arange(32, dtype=torch.float32).view(2, 16)
+    gm = torch.fx.symbolic_trace(lambda a: a.sum(dim=-1))
+    mod = fx_to_relax(gm, (x,))
+    # A producer other than the FX importer can supply Relax IR to the runner.
+    attr, value = (TRANSPOSE_INPUTS_ATTR, [0]) if transpose else (OFFSET_ALIGNMENT_ATTR, [4])
+    mod["main"] = mod["main"].with_attr(attr, value)
+    with pytest.raises(UnsupportedScheduleError, match="read-only elementwise"):
+        build_runner(mod, kernel_compiler=schedule_primfunc)
 
 
 def test_only_native_runner_requires_npu_inputs(monkeypatch):
@@ -1455,9 +1584,9 @@ def _trace_ordered(fn, *args):
     return make_fx(fn, tracing_mode="fake")(*args)
 
 
-def _assert_ordered_calls(report, count):
+def _assert_ordered_calls(report, count, num_partitions=2):
     assert not report.fallback_reason
-    assert len(report.partitions) == 2
+    assert len(report.partitions) == num_partitions
     for part in report.partitions:
         assert part.compiled and part.kernel_count > 0
         assert part.compiled_calls == count and part.fallback_calls == 0
@@ -1561,13 +1690,43 @@ def test_ordered_preserves_mutation_through_overlapping_inputs(monkeypatch):
         if first is None:
             first = actual[0], actual[0].clone()
     torch.testing.assert_close(*first)
-    _assert_ordered_calls(run.graph_report, 2)
+    _assert_ordered_calls(run.graph_report, 2, num_partitions=3)
     native = [n.name for n in run.graph_report.native_nodes]
-    # ReLU itself is supported, but its input has a nonzero storage offset.
-    # It must execute natively here without an implicit materializing copy.
-    expected_native = (torch.ops.aten.slice.Tensor, torch.ops.aten.relu.default, torch.ops.aten.add_.Tensor)
+    expected_native = (torch.ops.aten.slice.Tensor, torch.ops.aten.add_.Tensor)
     assert native == [n.name for n in gm.graph.nodes if n.target in expected_native]
     assert all(n.target and n.reason for n in run.graph_report.native_nodes)
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize(
+    "make_args,model",
+    [
+        pytest.param(lambda x: (x[1::2],), torch.relu, id="strided_relu"),
+        pytest.param(lambda x: (x[1:257].view(16, 16).t(),), torch.relu, id="offset_transpose"),
+        pytest.param(lambda x: (x[:272].view(16, 17)[:, :16].t(),), torch.relu, id="padded_transpose"),
+        pytest.param(lambda x: (x[:16].expand(4, 16),), torch.relu, id="expanded_matrix"),
+        pytest.param(lambda x: (x[:256].view(16, 16).t(),), torch.exp, id="transpose_exp"),
+        pytest.param(lambda x: (x[:256].view(16, 16).t(),), lambda x: x.sum(-1), id="transpose_sum"),
+        pytest.param(lambda x: (x[:256].view(16, 16).t(), torch.eye(16, dtype=x.dtype)), torch.mm, id="transpose_gemm"),
+        pytest.param(lambda x: (x.as_strided((3, 1), (1, 19), 1),), torch.relu, id="singleton_stride"),
+        pytest.param(lambda x: (torch._neg_view(x[1:]),), torch.relu, id="lazy_negative"),
+        pytest.param(lambda x: (x[1:257].view(16, 16), torch.eye(16, dtype=x.dtype)), torch.mm, id="offset_gemm"),
+        pytest.param(lambda x: (x[1:257].view(16, 16),), lambda x: x.sum(-1), id="offset_sum"),
+    ],
+)
+def test_unsupported_view_inputs_stay_native(monkeypatch, policy, make_args, model):
+    args = make_args(torch.arange(513, dtype=torch.float16))
+    # Keep the direct operand in FX. Tracing a lazy negative tensor would
+    # insert aten.clone before ReLU and feed it a fresh, supported input.
+    gm = _trace_ordered(model, *(value.resolve_neg() for value in args))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, args)
+    torch.testing.assert_close(run(*args), model(*args), check_stride=True)
+    report = run.graph_report
+    assert report.fallback_reason or report.partitions
+    assert all(part.compiled_calls == 0 and part.fallback_calls == 1 for part in report.partitions)
+    if policy == "ordered":
+        (native,) = report.native_nodes
+        assert native.name == next(node.name for node in gm.graph.nodes if node.op == "call_function")
 
 
 def test_ordered_vendor_void_write_and_vendor_add_execute_once(monkeypatch):

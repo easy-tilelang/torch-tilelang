@@ -10,7 +10,10 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import GEMM_NAMES, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason, softmax_args
+from .fx_ops import (
+    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason, softmax_args,
+)
+from .layout import has_compact_strides, is_dense_transpose
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -32,10 +35,6 @@ def target_name(node: fx.Node) -> str:
     if isinstance(target, (str, torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
         return str(target)
     return f"{target.__module__}.{target.__qualname__}" if hasattr(target, "__qualname__") else str(target)
-
-
-def _metadata(node, placeholders):
-    return node.meta.get("example_value", node.meta.get("val", placeholders.get(node)))
 
 
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
@@ -64,7 +63,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 or (node.op == "call_module" and getattr(submodules[target], "inplace", False))):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
-        return "native operator outside the TileLang capability set"
+        return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
     if (
         (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
@@ -76,17 +75,19 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return "unused result retained in original order"
 
     operands = matmul_args(node) if name in GEMM_NAMES else node.all_input_nodes
-    inputs = [_metadata(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
-    output = _metadata(node, placeholders)
+    inputs = [example_value(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
+    output = example_value(node, placeholders)
     if not inputs or not all(isinstance(value, torch.Tensor) for value in (*inputs, output)):
         return "missing static tensor signature or non-tensor operand"
     if any(type(dim) is not int for value in (*inputs, output) for dim in value.shape):
         return "symbolic tensor dimensions are outside the static capability set"
     try:
-        validate_inputs([*inputs, output])
+        validate_inputs([*inputs, output], allow_storage_offset=True, allow_transpose=True)
     except UnsupportedGraphError as error:
         return str(error)
 
+    if output.storage_offset() != 0:
+        return "TileLang kernels require fresh zero-offset outputs"
     if name in _CAST_METHODS and inputs[0].dtype == output.dtype:
         return "same-dtype conversion may return the input"
     if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.promote_types(inputs[0].dtype, inputs[1].dtype):
@@ -124,11 +125,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
 
     # The runner allocates fresh dense outputs. Even contiguous singleton axes
     # may have observable noncanonical strides (e.g. from an input view).
-    stride = 1
-    for extent, actual in zip(reversed(output.shape), reversed(output.stride())):
-        if actual != stride:
-            return "output stride differs from TileLang's contiguous allocation"
-        stride *= extent
+    if not has_compact_strides(output) and not (is_dense_transpose(output) and any(is_dense_transpose(arg) for arg in inputs)):
+        return "output stride differs from TileLang's contiguous allocation"
     return None
 
 

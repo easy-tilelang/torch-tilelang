@@ -159,6 +159,16 @@ def test_validation_preserves_signed_zero():
         validate_runner(lambda x: -x, lambda x: x, [torch.zeros(8)])
 
 
+def test_validation_checks_eager_output_layout_for_transposed_inputs():
+    def wrong_layout(x):
+        return x.contiguous()
+
+    wrong_layout.has_transposed_inputs = True
+    view = torch.arange(24.0).reshape(4, 6).t()
+    with pytest.raises(GraphValidationError, match="strides or storage offset"):
+        validate_runner(wrong_layout, torch.relu, [view])
+
+
 def test_reduction_tolerance_does_not_leak_to_an_independent_output():
     def model(x):
         return x.sum(-1), x + 1

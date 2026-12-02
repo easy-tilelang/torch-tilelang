@@ -574,7 +574,7 @@
             <div class="chip-target"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>Ascend NPU</div>
           </div>
         </div>
-        <div class="scope"><strong>输入约束</strong><span>静态形状</span><span>同一 NPU、连续且零偏移</span><span><code>float16 / bfloat16 / float32</code></span></div>
+        <div class="scope"><strong>输入约束</strong><span>静态形状、同一 NPU</span><span>按算子支持连续切片或二维转置</span><span><code>float16 / bfloat16 / float32</code></span></div>
       </figure>
     </section>
 <section id="pipeline" class="content-section" aria-labelledby="pipeline-title">
@@ -623,7 +623,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>这是省略类型和输出声明的伪代码。三行描述三次调用及其数据依赖。以加法为例，对应的 TIR 函数计算 <code>a[i, j] = x[i, j] + bias[j]</code>。第 0 行和第 6 行都读取同一个 <code>bias[j]</code>，这就是广播。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>一个 FX 分区及其真实 NPU 张量</dd></div><div><dt>输出</dt><dd>包含 Relax 主函数和未调度 PrimFunc 的 IRModule</dd></div></dl>
-      <p class="flow-edge">分区要求同一 NPU 上的连续推理张量，每维为正的静态整数，存储偏移为零，支持 float16、bfloat16、float32。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。</p>
+      <p class="flow-edge">分区要求同一 NPU 上的推理张量，每维为正的静态整数，支持 float16、bfloat16、float32。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · fx_to_relax</a></div>
     </article>
     <article id="flow-lower" class="flow-panel">
@@ -673,7 +673,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区保留最近一次签名及其 runner。形状、类型、设备、步幅、存储偏移、梯度状态等相同时直接复用，签名变化时重新准备。</p>
+      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、存储偏移、地址对齐类别和梯度状态等。签名相同就复用执行计划，变化时重新准备。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>

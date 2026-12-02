@@ -16,6 +16,10 @@ from tvm import relax, tirx
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError
+from .layout import (
+    KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR,
+    has_linear_npu_storage, input_layout_reason, input_offset_alignment, is_dense_transpose,
+)
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
     resolve_graph_context as _resolve_graph_context,
@@ -51,6 +55,58 @@ class _TensorSpec:
         if not isinstance(info, relax.TensorStructInfo):
             raise UnsupportedGraphError("Graph kernel arguments and outputs must be tensors")
         return cls(_shape(info.shape), _torch_dtype(info.dtype))
+
+
+@dataclass(frozen=True)
+class _BufferLayout:
+    alignment: int = 0
+    transposed: bool = False
+
+
+_DENSE = _BufferLayout()
+
+
+def _layout_indices(attrs, name, count):
+    if attrs is None or name not in attrs:
+        return set()
+    indices = tuple(map(int, attrs[name]))
+    if len(set(indices)) != len(indices) or any(i < 0 or i >= count for i in indices):
+        raise UnsupportedGraphError(f"Invalid graph layout indices for {name}")
+    return set(indices)
+
+
+def _transposed_return_buffers(main):
+    """Resolve flattened result indices to their producing call_tir buffers."""
+    if main.attrs is None or TRANSPOSE_OUTPUTS_ATTR not in main.attrs:
+        return set()
+    bindings = relax.analysis.get_var2val(main)
+
+    def paths(info, prefix=()):
+        if isinstance(info, relax.TupleStructInfo):
+            for i, field in enumerate(info.fields):
+                yield from paths(field, (*prefix, i))
+        else:
+            yield prefix
+
+    def producer(expr, path):
+        if isinstance(expr, relax.SeqExpr):
+            return producer(expr.body, path)
+        if isinstance(expr, relax.Var) and expr in bindings:
+            return producer(bindings[expr], path)
+        if isinstance(expr, relax.TupleGetItem):
+            return producer(expr.tuple_value, (int(expr.index), *path))
+        if isinstance(expr, relax.Tuple):
+            return producer(expr.fields[path[0]], path[1:])
+        return expr, path[0] if path else 0
+
+    leaves = list(paths(main.ret_struct_info))
+    selected = _layout_indices(main.attrs, TRANSPOSE_OUTPUTS_ATTR, len(leaves))
+    layouts = {}
+    for i, path in enumerate(leaves):
+        key = producer(main.body, path)
+        if layouts.setdefault(key, i in selected) != (i in selected):
+            raise UnsupportedGraphError("Aliased graph outputs require identical layouts")
+    return {key for key, transposed in layouts.items() if transposed}
 
 
 def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
@@ -90,6 +146,17 @@ class TorchGraphRunner:
 
         check_return(self.main.ret_struct_info)
         self.input_specs = tuple(_TensorSpec.from_struct_info(param.struct_info) for param in self.main.params)
+        attrs = self.main.attrs
+        self.input_alignments = (
+            tuple(map(int, attrs[OFFSET_ALIGNMENT_ATTR]))
+            if attrs is not None and OFFSET_ALIGNMENT_ATTR in attrs else (0,) * len(self.input_specs)
+        )
+        if len(self.input_alignments) != len(self.input_specs) or any(a not in (0, 1, 4) for a in self.input_alignments):
+            raise UnsupportedGraphError("Invalid graph input alignment metadata")
+        transposed = _layout_indices(attrs, TRANSPOSE_INPUTS_ATTR, len(self.input_specs))
+        self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
+        self.has_transposed_inputs = bool(transposed)
+        self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs
         self.kernels = {}
         self.output_specs = {}
         self.constants = {}
@@ -139,9 +206,16 @@ class TorchGraphRunner:
                 raise UnsupportedGraphError(f"Unsupported graph runtime expression {type(expr).__name__}")
 
         relax.analysis.post_order_visit(self.main.body, check)
+        compiled_kernels = {}
+        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main))
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
-        for name, func in pending_kernels.items():
+        for (name, transpose_indices), alignment in variants.items():
+            func = pending_kernels[name]
+            if alignment:
+                func = func.with_attr(KERNEL_ALIGNMENT_ATTR, alignment)
+            if transpose_indices:
+                func = func.with_attr(TIR_TRANSPOSE_ATTR, transpose_indices)
             kernel = compiler(func, self.config)
             actual_context = getattr(kernel, "backend_context", None)
             if actual_context is not None:
@@ -150,19 +224,66 @@ class TorchGraphRunner:
                     raise UnsupportedGraphError("Graph kernels resolved inconsistent target and execution backends")
                 self.backend_context = actual_context
                 self.target_backend, self.execution_backend = actual_pair
-            self.kernels[name] = kernel
-        self._build_execution_plan()
+            compiled_kernels[name, transpose_indices] = kernel
+            label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
+            self.kernels[label] = kernel
 
-    def _build_execution_plan(self):
+    def _build_execution_plan(self, kernels, transposed_returns):
         """Resolve IR once into Python operations and integer value slots."""
         variables = {param: index for index, param in enumerate(self.main.params)}
         constants = {}
         steps = []
+        # Internal temporaries may use row-major storage. Observable outputs
+        # retain their Torch layout through subsequent uses and tuple aliases.
+        slot_layouts = {i: layout for i, layout in enumerate(self._input_layouts) if layout != _DENSE}
+        variants = {}
 
         def emit(reads, execute):
             destination = len(self.input_specs) + len(steps)
             steps.append((destination, reads, execute))
             return destination
+
+        def compile_call(expr, inputs):
+            specs = self.output_specs[expr]
+            input_layouts = tuple(slot_layouts.get(index, _DENSE) for index in inputs)
+            transposed_inputs = tuple(i for i, layout in enumerate(input_layouts) if layout.transposed)
+            transposed_outputs = tuple(i for i in range(len(specs)) if (expr, i) in transposed_returns)
+            buffer_indices = transposed_inputs + tuple(len(inputs) + i for i in transposed_outputs)
+            key = (expr.args[0].name_hint, buffer_indices)
+            width = variants.get(key, 0)
+            for layout in input_layouts:
+                if layout.alignment:
+                    width = min(width or 4, layout.alignment)
+            variants[key] = width
+
+            allocations = []
+            for i, spec in enumerate(specs):
+                shape = spec.shape
+                if i in transposed_outputs:
+                    if len(shape) != 2 or min(shape) <= 1:
+                        raise UnsupportedGraphError("Transposed graph outputs require a non-degenerate matrix")
+                    shape = shape[::-1]
+                allocations.append((shape, spec.dtype))
+            returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
+
+            def launch(values, device):
+                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
+                if transposed_inputs:
+                    operands = [values[index] for index in inputs]
+                    for i in transposed_inputs:
+                        operands[i] = operands[i].t()
+                    kernels[key](*operands, *outputs)
+                else:
+                    kernels[key](*(values[index] for index in inputs), *outputs)
+                if transposed_outputs:
+                    outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))
+                return outputs if returns_tuple else outputs[0]
+
+            slot = emit(inputs, launch)
+            if transposed_outputs:
+                layouts = tuple(_BufferLayout(transposed=i in transposed_outputs) for i in range(len(specs)))
+                slot_layouts[slot] = layouts if returns_tuple else layouts[0]
+            return slot
 
         def compile_expr(expr):
             if isinstance(expr, relax.Var):
@@ -182,7 +303,10 @@ class TorchGraphRunner:
                 def pack(values, device):
                     return tuple(values[index] for index in fields)
 
-                return emit(fields, pack)
+                slot = emit(fields, pack)
+                if any(index in slot_layouts for index in fields):
+                    slot_layouts[slot] = tuple(slot_layouts.get(index, _DENSE) for index in fields)
+                return slot
             if isinstance(expr, relax.TupleGetItem):
                 source = compile_expr(expr.tuple_value)
                 index = int(expr.index)
@@ -190,19 +314,15 @@ class TorchGraphRunner:
                 def getitem(values, device):
                     return values[source][index]
 
-                return emit((source,), getitem)
+                slot = emit((source,), getitem)
+                if source in slot_layouts:
+                    layout = slot_layouts[source][index]
+                    if layout != _DENSE:
+                        slot_layouts[slot] = layout
+                return slot
             if isinstance(expr, relax.Call):
                 inputs = tuple(compile_expr(field) for field in expr.args[1].fields)
-                kernel = self.kernels[expr.args[0].name_hint]
-                specs = self.output_specs[expr]
-                returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
-
-                def launch(values, device):
-                    outputs = tuple(torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs)
-                    kernel(*(values[index] for index in inputs), *outputs)
-                    return outputs if returns_tuple else outputs[0]
-
-                return emit(inputs, launch)
+                return compile_call(expr, inputs)
             if isinstance(expr, relax.SeqExpr):
                 for block in expr.blocks:
                     for binding in block.bindings:
@@ -226,6 +346,7 @@ class TorchGraphRunner:
         self._execution_plan = tuple((destination, execute, tuple(releases[index]))
                                      for index, (destination, _, execute) in enumerate(steps))
         self._num_slots = len(self.input_specs) + len(steps)
+        return variants
 
     def __call__(self, *args):
         if len(args) != len(self.input_specs):
@@ -237,14 +358,20 @@ class TorchGraphRunner:
         device = args[0].device
         if self._requires_npu and device.type != "npu":
             raise UnsupportedGraphError("Native Ascend graph execution requires NPU tensors")
-        for value, spec in zip(args, self.input_specs):
+        for value, spec, layout in zip(args, self.input_specs, self._input_layouts):
             if (
                 not isinstance(value, torch.Tensor)
                 or value.device != device
                 or tuple(value.shape) != spec.shape
                 or value.dtype != spec.dtype
-                or not value.is_contiguous()
-                or value.storage_offset() != 0
+                or (layout.transposed and not is_dense_transpose(value))
+                or (self.has_transposed_inputs and not has_linear_npu_storage(value))
+                or input_layout_reason(
+                    value, allow_storage_offset=bool(layout.alignment), require_compact_strides=self._requires_compact_inputs,
+                    allow_transpose=layout.transposed,
+                ) is not None
+                # A scalar specialization can read either pointer alignment.
+                or (layout.alignment != 1 and input_offset_alignment(value) != layout.alignment)
                 or (value.requires_grad and torch.is_grad_enabled())
             ):
                 raise ValueError("Graph input does not match its compiled shape, dtype, device, or layout")

@@ -156,7 +156,7 @@
         <div class="breadcrumb"><a href="architecture.zh.html">项目架构导览</a><span aria-hidden="true">/</span>v2</div>
         <h1>功能开发现状</h1>
         <p class="hero-intro">静态 PyTorch 推理图已能分区、编译并在 AscendC 或 PTO 上执行。逐元素、归约和矩阵乘各有调度范围，训练反向与符号动态形状仍待实现。</p>
-        <p class="meta"><span>源码快照 <code>main_clear / bd75b49</code></span><time datetime="2026-11-26">2026-11-26</time></p>
+        <p class="meta"><span>开发分支 <code>main_clear</code></span><time datetime="2026-12-02">2026-12-02</time></p>
       </div>
       <figure class="trace">
         <figcaption><strong>有序分区</strong><small>本版新增 · 缓存更新示例</small></figcaption>
@@ -228,8 +228,10 @@
         <dl class="entries">
           <div>
             <dt>推理输入与布局</dt>
-            <dd>同一 NPU 上的 FP16、BF16、FP32 张量可进入分区。各维须为正静态整数，数据连续且存储偏移为零。整数、量化张量和任意跨步视图超出当前输入范围。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/frontend.py">输入校验</a><a href="../tests/unit/test_runtime.py">输入用例</a></dd>
+            <dd>同一 NPU 上的 FP16、BF16、FP32 张量各维须为正静态整数。四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、指数、平方根、平方根倒数及平方支持直接读取非零偏移的连续切片。分区内的连续操作数须采用标准步幅，包括长度为 1 的维度。多个只读输入可以共享存储，计算结果使用独立存储。</dd>
+            <dd>例如，在基址按四个元素对齐时，<code>x[1:129] + y[4:132]</code> 使用标量访存。换成 <code>x[4:132] + y[4:132]</code>，两个切片首元素的实际地址及末轴长度都满足四路向量访存条件。</dd>
+            <dd>非原位 ReLU 和加法也支持形状为 <code>(M,N)</code>、步幅为 <code>(1,M)</code>、偏移为零的转置输入，两维均须大于 1。内核通过共享存储的紧凑视图按 <code>[j,i]</code> 读取逻辑元素 <code>[i,j]</code>，在当前 NPU 上返回行主序结果。图内创建转置视图仍由 Torch 执行，有序分区可将后续 ReLU 交给 TileLang。</dd>
+            <dd class="refs"><a href="../src/torch_tilelang/fx_ops.py">只读逐元素准入</a><a href="ascend-walkthrough.zh.md#readonly-slice-inputs">切片传参与对齐</a><a href="ascend-walkthrough.zh.md#readonly-matrix-transpose">转置传参与步幅查询</a><a href="../tests/ascend/test_backend.py">真机用例</a></dd>
           </div>
           <div>
             <dt>逐元素、广播与转换</dt>
@@ -283,7 +285,7 @@
 
     <section id="operators" class="content-section" aria-labelledby="operators-title">
       <h2 id="operators-title">支持哪些算子？</h2>
-      <p class="section-intro">下表列出可编译的常见 PyTorch 调用。输入须为同一 NPU 上连续、零存储偏移的静态推理张量。除矩阵乘另有要求外，输入类型为 FP16、BF16 或 FP32。同名函数的参数和 ATen 重载也会影响分区。<a href="#operator-registry">如何维护这份清单？</a></p>
+      <p class="section-intro">下表列出可编译的常见 PyTorch 调用。输入须为同一 NPU 上的静态推理张量。各算子的类型、参数和 ATen 重载决定其准入范围。非零偏移切片及二维转置的适用条件见上方的输入布局说明。<a href="#operator-registry">如何维护这份清单？</a></p>
       <dl class="entries operator-list">
         <div>
           <dt>四则运算与广播</dt>
