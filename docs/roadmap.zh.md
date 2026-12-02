@@ -6,7 +6,7 @@
 
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
-| 算子入口与融合 | 非原位 SiLU 和 BF16 `[B,M,128]` 末轴 Softmax 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | GELU 的 TileLang 路径。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
+| 算子入口与融合 | 非原位 SiLU、BF16 精确模式 GELU 和 BF16 `[B,M,128]` 末轴 Softmax 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | GELU 的其他类型及 `tanh` 模式。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
 | 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16 输入、FP32 累加和 M/N/K 尾块 | 其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul` 和 FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
 | 输入与动态形状 | 同一 NPU 上、连续、零存储偏移、各维为正静态整数的 FP16/BF16/FP32 输入；分区可按具体签名重新准备 | 带偏移和跨步的输入、含长度为 0 的维度的空张量、整数或量化数据；一个编译内核接受符号维度。见 [输入校验](../src/torch_tilelang/frontend.py)、[分区签名](../src/torch_tilelang/backend.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
@@ -22,8 +22,9 @@
 | P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、零的符号和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时使用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 | P1d　已完成 BF16 末轴 Softmax 热点 | 五种 PyTorch 入口共用参数解析。连续、零偏移的 BF16 `[B,M,128]` 沿末轴计算并输出 BF16 时，在一个内核中完成 FP32 归约和归一化。 | 两条后端上，`[4,128,128]` 的独立 Softmax 从 7 次内核调用降至 1 次，完整注意力从 14 次降至 8 次，保留单分区、两次编译的 `bmm` 和零回退。[真机用例](../tests/ascend/test_softmax_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
+| P1e　已完成 BF16 精确模式 GELU | 函数、模块和 ATen 入口共用准入条件。`approximate="none"` 的 BF16 GELU 复用逐元素调度。 | AscendC 和 PTO 上，前馈层从两个编译分区和一个 Torch GELU 变为一个编译分区，两次矩阵乘和 GELU 都进入 TileLang，回退次数为零。[真机用例](../tests/ascend/test_gelu_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
 
-前馈层仍有一个交给 Torch 执行的 GELU。带索引的 `max(dim)` 还需要整数输出和并列最大值的索引语义，FP32 GEMM 需要确认各目标的输入精度。[前馈层与注意力基准](../scripts/benchmark_graph.py)
+下一个布局里程碑是只读、连续且带非零存储偏移的输入。带索引的 `max(dim)` 还需要整数输出和并列最大值的索引语义，FP32 GEMM 需要确认各目标的输入精度。
 
 ## 运行时与长期里程碑
 

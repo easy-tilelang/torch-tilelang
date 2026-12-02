@@ -11,9 +11,10 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
-    FUNCTION_NAMES, function_name, gemm_shape_reason, has_default_matmul_output, is_plain_rms_norm, matmul_args, native_function_reason,
-    rms_norm_args, rms_norm_argument_reason, softmax_args,
+    FUNCTION_NAMES, function_name, gelu_argument_reason, gemm_shape_reason, has_default_matmul_output, is_plain_module, matmul_args,
+    native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args,
 )
+from .gelu import gelu_exact_bf16
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -99,6 +100,8 @@ class _AscendFXImporter(TorchFXImporter):
                 "amax": self._amax,
                 "softmax": self._softmax,
                 torch.nn.Softmax: self._softmax,
+                "gelu": self._gelu,
+                torch.nn.GELU: self._gelu,
                 "rms_norm": self._rms_norm,
                 torch.nn.RMSNorm: self._rms_norm,
                 "silu": self._silu,
@@ -155,8 +158,18 @@ class _AscendFXImporter(TorchFXImporter):
     def _silu(self, node):
         if node.op == "call_module" and self.named_modules[node.target].inplace:
             raise UnsupportedGraphError("Graph conversion requires out-of-place SiLU")
-        arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
-        return self.block_builder.emit(relax.op.nn.silu(self.env[arg]))
+        return self.block_builder.emit(relax.op.nn.silu(self._tensor_input(node)))
+
+    def _gelu(self, node):
+        module = self.named_modules[node.target] if node.op == "call_module" else None
+        if module is not None and not is_plain_module(module, torch.nn.GELU):
+            raise UnsupportedGraphError("Graph conversion requires the standard GELU forward")
+        value = self._tensor_input(node)
+        shape = tuple(map(int, value.struct_info.shape.values))
+        reason = gelu_argument_reason(node, bf16=value.struct_info.dtype == "bfloat16", shape=shape, module=module)
+        if reason is not None:
+            raise UnsupportedGraphError(reason)
+        return self.block_builder.emit_te(gelu_exact_bf16, value, primfunc_name_hint="gelu")
 
     def _matmul(self, node):
         if not has_default_matmul_output(node):
@@ -186,13 +199,13 @@ class _AscendFXImporter(TorchFXImporter):
             value = self.block_builder.emit(relax.op.astype(value, output_dtype))
         return value
 
-    def _reduction_input(self, node):
+    def _tensor_input(self, node):
         arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
         return self.env[arg]
 
     def _reduction(self, node, op, *, cast_input=False):
         args = self.retrieve_args(node)
-        value = self._reduction_input(node)
+        value = self._tensor_input(node)
         dim = args[1] if len(args) > 1 else node.kwargs.get("dim", None)
         keepdim = args[2] if len(args) > 2 else node.kwargs.get("keepdim", False)
         output_dtype = self._convert_data_type(node.kwargs.get("dtype") or value.struct_info.dtype)
@@ -371,7 +384,7 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         if node.op == "call_module":
             module = gm.get_submodule(node.target)
             if type(module) is torch.nn.RMSNorm:
-                if not is_plain_rms_norm(module):
+                if not is_plain_module(module, torch.nn.RMSNorm):
                     raise UnsupportedGraphError("Graph conversion requires the standard RMSNorm forward")
                 if module.weight is not None:
                     # The Dynamo/backend path lifts this weight before conversion.

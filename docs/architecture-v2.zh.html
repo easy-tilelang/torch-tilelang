@@ -293,7 +293,8 @@
         <div>
           <dt>一元逐元素</dt>
           <dd><code>relu</code>（含非原位 <code>nn.ReLU</code>）、<code>exp</code>、<code>sqrt</code>、<code>rsqrt</code>、<code>square</code>。非原位 <code>F.silu(x)</code> 和 <code>aten.silu.default</code> 生成一个逐元素内核，使用 FP32 计算并返回输入 dtype。<code>pow(x, 2)</code> 或 <code>x ** 2</code> 展开为 <code>x * x</code>，只接受常量指数 2。</dd>
-          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a></dd>
+          <dd><code>F.gelu(x)</code>、<code>nn.GELU()</code> 和 <code>aten.gelu.default</code> 支持 BF16 的 <code>approximate="none"</code> 模式。输入至少一维，最多包含 2<sup>31</sup>−1 个元素。一个逐元素内核完成 FP32 中间计算并写回 BF16。以基准前馈层为例，<code>[128,1024]</code> 的 GELU 可与前后两次矩阵乘处于同一个编译分区。</dd>
+          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a><a href="../tests/ascend/test_gelu_backend.py">GELU 与前馈层测试</a></dd>
         </div>
         <div>
           <dt>浮点类型转换</dt>
@@ -315,7 +316,7 @@
         </div>
       </dl>
       <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。<code>width</code> 必须等于输入的末轴长度，整个输入最多包含 2<sup>31</sup>−1 个元素。宽度为 32769 时，均方值的归约分三块计算，分母为 32769。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。两条后端的真机数值测试覆盖到宽度 32769，单行 2<sup>31</sup>−1 的带权模型已验证二进制编译。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
-      <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code>、<code>F.gelu</code> 在图中可交给 Torch 执行。有序分区也将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
+      <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code> 在图中可交给 Torch 执行。GELU 的 <code>approximate="tanh"</code> 模式及 FP16、FP32 输入也由 Torch 执行。有序分区将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
     </section>
 
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">

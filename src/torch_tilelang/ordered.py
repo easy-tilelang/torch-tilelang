@@ -10,7 +10,7 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import GEMM_NAMES, function_name, gemm_shape_reason, matmul_args, native_function_reason, softmax_args
+from .fx_ops import GEMM_NAMES, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason, softmax_args
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -47,7 +47,11 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         name = function_name(target)
     elif node.op == "call_module":
         module = submodules[target]
-        name = "softmax" if type(module) is torch.nn.Softmax else "relu"
+        name = type(module).__name__.lower()
+        if type(module) is torch.nn.GELU:
+            reason = gelu_partition_reason(node, placeholders, module)
+            if reason is not None:
+                return reason
     else:
         name = str(target)
         if name.endswith("_") and not name.startswith("__"):
@@ -62,7 +66,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not support.is_node_supported(submodules, node):
         return "native operator outside the TileLang capability set"
     if (
-        (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "rms_norm"})
+        (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"

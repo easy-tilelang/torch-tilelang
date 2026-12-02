@@ -38,7 +38,7 @@ def test_operator_probe_receives_actual_intermediates_for_both_inputs(name):
         torch.testing.assert_close(workload.model(*inputs), expected, atol=0, rtol=0)
 
 
-def _ffn_report():
+def _native_gelu_ffn_report():
     calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto"}
     return GraphReport(
         partitions=[
@@ -50,8 +50,8 @@ def _ffn_report():
 
 
 def test_model_report_snapshots_checked_calls_before_timing():
-    report = _ffn_report()
-    snapshot = transformer_workloads._snapshot_reports("ffn", [report], ("pto", "pto"))
+    report = _native_gelu_ffn_report()
+    snapshot = transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
     assert snapshot["kernel_count"] == 7
     assert snapshot["native_node_count"] == 1
     assert snapshot["native_targets"] == {"torch._C._nn.gelu": 1}
@@ -65,10 +65,26 @@ def test_model_report_snapshots_checked_calls_before_timing():
     ("fallback_calls", 1), ("execution_backend", "tvm_ffi"), ("targets", ("_operator.add",)),
 ])
 def test_model_report_rejects_partial_matrix_multiply_execution(field, value):
-    report = _ffn_report()
+    report = _native_gelu_ffn_report()
     setattr(report.partitions[1], field, value)
     with pytest.raises(RuntimeError):
+        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
+
+
+def test_ffn_requires_both_projections_and_gelu_compiled_together():
+    report = _native_gelu_ffn_report()
+    with pytest.raises(RuntimeError):
         transformer_workloads._snapshot_reports("ffn", [report], ("pto", "pto"))
+    first, second = report.partitions
+    first.targets += ("torch._C._nn.gelu",) + second.targets
+    first.kernel_count += 1 + second.kernel_count
+    report.partitions.remove(second)
+    report.native_nodes.clear()
+    snapshot = transformer_workloads._snapshot_reports("ffn", [report], ("pto", "pto"))
+    assert snapshot["kernel_count"] == 8 and snapshot["partition_count"] == 1
+    assert snapshot["native_node_count"] == snapshot["fallback_calls"] == 0
+    with pytest.raises(RuntimeError):
+        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
 
 
 @pytest.mark.parametrize("fault", [None, "missing_bmm", "extra_native", "no_partitions"])

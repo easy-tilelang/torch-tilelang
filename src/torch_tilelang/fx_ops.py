@@ -19,6 +19,7 @@ _ATEN_OVERLOADS = {
     "divide": _BINARY,
     "true_divide": _BINARY,
     "relu": ("default",),
+    "gelu": ("default",),
     "silu": ("default",),
     "rms_norm": ("default",),
     "sum": ("default", "dim_IntList"),
@@ -63,6 +64,27 @@ def softmax_args(node: torch.fx.Node, module: torch.nn.Softmax | None = None) ->
     dtype_index = 3 if functional else 2
     dtype = node.args[dtype_index] if len(node.args) > dtype_index else node.kwargs.get("dtype")
     return SoftmaxArgs(tensor, dim, dtype, functional and dim is None)
+
+
+def gelu_argument_reason(node, *, bf16, shape, module=None):
+    operand = "self" if node.target is torch.ops.aten.gelu.default else "input"
+    keywords = {operand} if module is not None else {operand, "approximate"}
+    if len(node.args) + (operand in node.kwargs) != 1 or not keywords.issuperset(node.kwargs):
+        return "GELU requires a single tensor operand and a keyword-only approximate mode"
+    approximate = module.approximate if module is not None else node.kwargs.get("approximate", "none")
+    if not isinstance(approximate, str) or approximate != "none":
+        return "GELU requires approximate='none'"
+    if not bf16:
+        return "GELU requires a bfloat16 input"
+    if not shape or any(type(dim) is not int or dim <= 0 for dim in shape) or math.prod(shape) > 2**31 - 1:
+        return "GELU requires a positive static non-scalar input within the signed 32-bit element limit"
+    return None
+
+
+def gelu_partition_reason(node, placeholders, module=None):
+    arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+    value = placeholders.get(arg, arg.meta.get("example_value", arg.meta.get("val"))) if isinstance(arg, torch.fx.Node) else None
+    return gelu_argument_reason(node, bf16=getattr(value, "dtype", None) == torch.bfloat16, shape=getattr(value, "shape", ()), module=module)
 
 
 def matmul_args(node: torch.fx.Node):
@@ -114,10 +136,10 @@ def rms_norm_argument_reason(normalized_shape, eps, input_shape=None) -> str | N
     return None
 
 
-def is_plain_rms_norm(module) -> bool:
+def is_plain_module(module, *module_types) -> bool:
     hooks = torch.nn.modules.module
     return (
-        type(module) is torch.nn.RMSNorm
+        type(module) in module_types
         and "forward" not in vars(module)
         and module._compiled_call_impl is None
         and not hooks._global_forward_hooks
@@ -149,6 +171,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             return "native in-place SiLU"
     elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
         return "native external or opaque callable"
+    if name == "gelu" and placeholders is not None:
+        return gelu_partition_reason(node, placeholders)
     if name == "rms_norm":
         try:
             arg, shape, _, eps = rms_norm_args(node)

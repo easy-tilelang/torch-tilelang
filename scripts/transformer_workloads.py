@@ -88,13 +88,16 @@ def _snapshot_reports(name, reports, expected_backend):
     partition_ops = [[target.removesuffix(".default").rsplit(".", 1)[-1] for target in part.targets] for part in partitions]
     targets = Counter(op for ops in partition_ops for op in ops)
     native = Counter(node.target for node in report.native_nodes)
-    if name == "ffn":
-        gelu_count = targets["gelu"] + sum(count for target, count in native.items() if target.removesuffix(".default").endswith(".gelu"))
-        if targets["matmul"] + targets["mm"] != 2 or gelu_count != 1:
-            raise RuntimeError(f"{name} needs both matrix multiplies compiled and one GELU: {report!r}")
+    if name == "ffn_native_gelu":
+        projected = [["mm" if op == "matmul" else op for op in ops] for ops in partition_ops]
+        if projected != [["mm", "add"], ["mm", "add", "add"]] or native not in ({"torch._C._nn.gelu": 1}, {"aten.gelu.default": 1}):
+            raise RuntimeError(f"{name} needs one native GELU between its two compiled projections: {report!r}")
+    elif name == "ffn":
+        if len(partitions) != 1 or native or targets["matmul"] + targets["mm"] != 2 or targets["gelu"] != 1:
+            raise RuntimeError(f"{name} needs both matrix multiplies and GELU compiled in one partition: {report!r}")
     elif name == "gelu":
-        if targets["gelu"] != 1:
-            raise RuntimeError(f"{name} probe is missing a compiled GELU: {report!r}")
+        if len(partitions) != 1 or native or targets != {"gelu": 1} or partitions[0].kernel_count != 1:
+            raise RuntimeError(f"{name} probe needs one compiled GELU kernel: {report!r}")
     elif name == "attention_control":
         if native != {"aten._softmax.default": 1} or partition_ops != [["bmm", "mul"], ["bmm"]]:
             raise RuntimeError(f"{name} needs one native Softmax between two compiled batched matrix multiplies: {report!r}")
@@ -113,9 +116,11 @@ def _snapshot_reports(name, reports, expected_backend):
     }
 
 
-def compile_and_validate(workload: Workload, config: GraphConfig, *, probe: bool = False):
+def compile_and_validate(workload: Workload, config: GraphConfig, *, probe: bool = False, native_gelu: bool = False):
     """Validate both inputs and snapshot their coverage before entering timed calls."""
     name = workload.probe_name if probe else workload.name
+    if name == "ffn" and (native_gelu or workload.inputs[0].dtype == torch.float16):
+        name = "ffn_native_gelu"
     model = workload.probe_model if probe else workload.model
     batches = (workload.probe_inputs, workload.second_probe_inputs) if probe else (workload.inputs, workload.second_inputs)
     return _compile_checked(name, model, model, batches, config)
@@ -149,6 +154,6 @@ def _compile_checked(name, model, reference, batches, config):
         actual = compiled(*inputs)
         rtol = 0.02 if expected.dtype == torch.bfloat16 else 0.01
         # Softmax probabilities average 1/128 in this workload.
-        atol = 1e-6 if name == "softmax" else rtol
+        atol = {"softmax": 1e-6, "gelu": 0}.get(name, rtol)
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
     return compiled, _snapshot_reports(name, reports, (context.module.name, context.execution_backend.name))

@@ -18,7 +18,8 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, function_name, has_default_matmul_output, is_plain_rms_norm, native_function_reason, rms_norm_argument_reason,
+    FUNCTION_NAMES, GEMM_NAMES, function_name, gelu_partition_reason, has_default_matmul_output, is_plain_module, native_function_reason,
+    rms_norm_argument_reason,
 )
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
@@ -91,7 +92,7 @@ def _expand_rms_norm_modules(gm):
         if node.op != "call_module":
             continue
         module = gm.get_submodule(node.target)
-        if not is_plain_rms_norm(module) or rms_norm_argument_reason(module.normalized_shape, module.eps) is not None:
+        if not is_plain_module(module, torch.nn.RMSNorm) or rms_norm_argument_reason(module.normalized_shape, module.eps) is not None:
             continue
         value = node.args[0] if node.args else node.kwargs["x"]
         weight = None
@@ -118,7 +119,9 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             module = gm.get_submodule(str(node.target))
             # An opaque module may mutate its inputs or internal state. Keep
             # it in its original graph instead of moving partitions across it.
-            if (type(module) not in _MODULE_TYPES and not is_plain_rms_norm(module)) or getattr(module, "inplace", False):
+            if type(module) not in _MODULE_TYPES and not is_plain_module(module, torch.nn.RMSNorm, torch.nn.GELU):
+                return True
+            if getattr(module, "inplace", False):
                 return True
         elif node.op == "call_function":
             if _is_dtype_query(node):
@@ -164,7 +167,7 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
 
 class _SupportedOperators(OperatorSupportBase):
     def __init__(self, placeholders=None):
-        self.placeholders = placeholders
+        self.placeholders = placeholders if placeholders is not None else {}
 
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
@@ -195,7 +198,10 @@ class _SupportedOperators(OperatorSupportBase):
                 return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
             return node.target in _METHOD_NAMES
         if node.op == "call_module":
-            return type(submodules[node.target]) in _MODULE_TYPES
+            module = submodules[node.target]
+            if type(module) is torch.nn.GELU:
+                return is_plain_module(module, torch.nn.GELU) and gelu_partition_reason(node, self.placeholders, module) is None
+            return type(module) in _MODULE_TYPES
         if node.op != "call_function":
             return False
         if _is_dtype_query(node):

@@ -1,0 +1,670 @@
+{
+  "baseline": "9386f7e313e8ad7a512e5c4b0f28318ef1a47a67",
+  "package_source_sha256": {
+    "before": "3d38d6712af3b0a742bf899530d1a45fae0f9a387cbdcf773842462cfd08bc38",
+    "after": "38a6ec16bc1685bbaaabd88b3e93c0b049cf6cd769bf9eb410c590ff8714d8c5"
+  },
+  "workload": "ffn",
+  "dtype": "bfloat16",
+  "seed": 0,
+  "partition_policy": "ordered",
+  "fusion": "off",
+  "device": "npu:0",
+  "visible_devices": "7",
+  "cpu_affinity": [
+    112,
+    113,
+    114,
+    115
+  ],
+  "omp_num_threads": "1",
+  "python": "3.12.3",
+  "versions": {
+    "torch": "2.12.0+cpu",
+    "torch-npu": "2.12.0.post2",
+    "tilelang": "0.1.15+gitabaa21cb",
+    "driver": "25.9.0",
+    "cann_toolkit": "9.3.0",
+    "tilelang_git": "4b03a249733551f6005df04d41c3aa746877f772",
+    "tvm_git": "5fb5cb27e3c57bad1c9eab31cafa14545567b5fa"
+  },
+  "backends": {
+    "ascendc": {
+      "graphs": {
+        "before": {
+          "ffn": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 3,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "ascend",
+                    "execution_backend": "tvm_ffi",
+                    "node_names": [
+                      "matmul",
+                      "add"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add"
+                    ]
+                  },
+                  {
+                    "name": "tilelang_partition_1",
+                    "compiled": true,
+                    "kernel_count": 4,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "ascend",
+                    "execution_backend": "tvm_ffi",
+                    "node_names": [
+                      "matmul_1",
+                      "add_1",
+                      "add_2"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add",
+                      "_operator.add"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": [
+                  {
+                    "name": "gelu",
+                    "target": "torch._C._nn.gelu",
+                    "reason": "native operator outside the TileLang capability set"
+                  }
+                ]
+              }
+            ],
+            "partition_count": 2,
+            "kernel_count": 7,
+            "compiled_calls": 4,
+            "fallback_calls": 0,
+            "native_node_count": 1,
+            "native_targets": {
+              "torch._C._nn.gelu": 1
+            }
+          },
+          "gelu": {
+            "execution": "torch_eager",
+            "graphs": []
+          }
+        },
+        "after": {
+          "ffn": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 8,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "ascend",
+                    "execution_backend": "tvm_ffi",
+                    "node_names": [
+                      "matmul",
+                      "add",
+                      "gelu",
+                      "matmul_1",
+                      "add_1",
+                      "add_2"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add",
+                      "torch._C._nn.gelu",
+                      "_operator.matmul",
+                      "_operator.add",
+                      "_operator.add"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": []
+              }
+            ],
+            "partition_count": 1,
+            "kernel_count": 8,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "native_node_count": 0,
+            "native_targets": {}
+          },
+          "gelu": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 1,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "ascend",
+                    "execution_backend": "tvm_ffi",
+                    "node_names": [
+                      "gelu"
+                    ],
+                    "targets": [
+                      "torch._C._nn.gelu"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": []
+              }
+            ],
+            "partition_count": 1,
+            "kernel_count": 1,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "native_node_count": 0,
+            "native_targets": {}
+          }
+        }
+      },
+      "timing": {
+        "protocol": {
+          "rounds": 5,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "scopes": {
+          "ffn": {
+            "variants": {
+              "before": {
+                "event_ms": [
+                  0.0975940003991127,
+                  0.09615399688482285,
+                  0.10037100315093994,
+                  0.09756699949502945,
+                  0.10049500316381454
+                ],
+                "wall_ms": [
+                  0.10177202057093382,
+                  0.10483799269422889,
+                  0.10860298061743379,
+                  0.18614903092384338,
+                  0.10147201828658581
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.044480257610499244,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.8076939519838676,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.0975940003991127,
+                "median_wall_ms": 0.10483799269422889
+              },
+              "after": {
+                "event_ms": [
+                  0.23805999755859375,
+                  0.07920199632644653,
+                  0.08240599930286407,
+                  0.08292999863624573,
+                  0.08346600085496902
+                ],
+                "wall_ms": [
+                  0.24111202219501138,
+                  0.084065948612988,
+                  0.08711102418601513,
+                  0.08494697976857424,
+                  0.08502701530233026
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 1.9155673923129197,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 1.847013834645556,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.08292999863624573,
+                "median_wall_ms": 0.08502701530233026
+              }
+            },
+            "before_over_after": {
+              "event": null,
+              "wall": null
+            }
+          },
+          "gelu": {
+            "variants": {
+              "before": {
+                "event_ms": [
+                  0.006068000104278326,
+                  0.006955999881029129,
+                  0.006920000072568655,
+                  0.007695999927818775,
+                  0.004714000038802624
+                ],
+                "wall_ms": [
+                  0.014380959328263998,
+                  0.01198798418045044,
+                  0.015513971447944641,
+                  0.012509000953286886,
+                  0.01056597102433443
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.4309248349341786,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.39555520397574717,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.006920000072568655,
+                "median_wall_ms": 0.012509000953286886
+              },
+              "after": {
+                "event_ms": [
+                  0.03122900053858757,
+                  0.03414500132203102,
+                  0.03305799886584282,
+                  0.032182998955249786,
+                  0.031665999442338943
+                ],
+                "wall_ms": [
+                  0.04583800910040736,
+                  0.047411012928932905,
+                  0.04796200664713979,
+                  0.04663004074245691,
+                  0.04660995909944177
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.09060686940636352,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.045549982648814505,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.032182998955249786,
+                "median_wall_ms": 0.04663004074245691
+              }
+            },
+            "before_over_after": {
+              "event": null,
+              "wall": null
+            }
+          }
+        }
+      }
+    },
+    "pto": {
+      "graphs": {
+        "before": {
+          "ffn": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 3,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "pto",
+                    "execution_backend": "pto",
+                    "node_names": [
+                      "matmul",
+                      "add"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add"
+                    ]
+                  },
+                  {
+                    "name": "tilelang_partition_1",
+                    "compiled": true,
+                    "kernel_count": 4,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "pto",
+                    "execution_backend": "pto",
+                    "node_names": [
+                      "matmul_1",
+                      "add_1",
+                      "add_2"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add",
+                      "_operator.add"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": [
+                  {
+                    "name": "gelu",
+                    "target": "torch._C._nn.gelu",
+                    "reason": "native operator outside the TileLang capability set"
+                  }
+                ]
+              }
+            ],
+            "partition_count": 2,
+            "kernel_count": 7,
+            "compiled_calls": 4,
+            "fallback_calls": 0,
+            "native_node_count": 1,
+            "native_targets": {
+              "torch._C._nn.gelu": 1
+            }
+          },
+          "gelu": {
+            "execution": "torch_eager",
+            "graphs": []
+          }
+        },
+        "after": {
+          "ffn": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 8,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "pto",
+                    "execution_backend": "pto",
+                    "node_names": [
+                      "matmul",
+                      "add",
+                      "gelu",
+                      "matmul_1",
+                      "add_1",
+                      "add_2"
+                    ],
+                    "targets": [
+                      "_operator.matmul",
+                      "_operator.add",
+                      "torch._C._nn.gelu",
+                      "_operator.matmul",
+                      "_operator.add",
+                      "_operator.add"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": []
+              }
+            ],
+            "partition_count": 1,
+            "kernel_count": 8,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "native_node_count": 0,
+            "native_targets": {}
+          },
+          "gelu": {
+            "graphs": [
+              {
+                "partitions": [
+                  {
+                    "name": "tilelang_partition_0",
+                    "compiled": true,
+                    "kernel_count": 1,
+                    "compiled_calls": 2,
+                    "fallback_calls": 0,
+                    "fallback_reason": null,
+                    "fusion_decision": null,
+                    "target_backend": "pto",
+                    "execution_backend": "pto",
+                    "node_names": [
+                      "gelu"
+                    ],
+                    "targets": [
+                      "torch._C._nn.gelu"
+                    ]
+                  }
+                ],
+                "fallback_reason": null,
+                "native_nodes": []
+              }
+            ],
+            "partition_count": 1,
+            "kernel_count": 1,
+            "compiled_calls": 2,
+            "fallback_calls": 0,
+            "native_node_count": 0,
+            "native_targets": {}
+          }
+        }
+      },
+      "timing": {
+        "protocol": {
+          "rounds": 5,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "scopes": {
+          "ffn": {
+            "variants": {
+              "before": {
+                "event_ms": [
+                  0.36855000257492065,
+                  0.22729599475860596,
+                  0.12691299617290497,
+                  0.14466600120067596,
+                  0.128151997923851
+                ],
+                "wall_ms": [
+                  0.13393000699579716,
+                  0.23535301443189383,
+                  0.1341709867119789,
+                  0.1306060003116727,
+                  0.13780698645859957
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 1.670309570987759,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.7806979488425364,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.14466600120067596,
+                "median_wall_ms": 0.1341709867119789
+              },
+              "after": {
+                "event_ms": [
+                  0.11405099928379059,
+                  0.11196199804544449,
+                  0.11740999668836594,
+                  0.12813700735569,
+                  0.12164200097322464
+                ],
+                "wall_ms": [
+                  0.11814699973911047,
+                  0.1155240461230278,
+                  0.12162199709564447,
+                  0.12054102262482047,
+                  0.11770694982260466
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.13776517985242634,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.05161325286365316,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.11740999668836594,
+                "median_wall_ms": 0.11814699973911047
+              }
+            },
+            "before_over_after": {
+              "event": null,
+              "wall": null
+            }
+          },
+          "gelu": {
+            "variants": {
+              "before": {
+                "event_ms": [
+                  0.007400999777019024,
+                  0.007540999911725521,
+                  0.007000999990850687,
+                  0.00430699996650219,
+                  0.0072200000286102295
+                ],
+                "wall_ms": [
+                  0.015883997548371553,
+                  0.01591397449374199,
+                  0.01278001582249999,
+                  0.011818017810583115,
+                  0.01535296905785799
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.4479224283113806,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.26678596613613786,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.0072200000286102295,
+                "median_wall_ms": 0.01535296905785799
+              },
+              "after": {
+                "event_ms": [
+                  0.03291900083422661,
+                  0.034265000373125076,
+                  0.034405000507831573,
+                  0.03651199862360954,
+                  0.03686700016260147
+                ],
+                "wall_ms": [
+                  0.0382169964723289,
+                  0.03950000973418355,
+                  0.043665990233421326,
+                  0.041181978303939104,
+                  0.04374596755951643
+                ],
+                "timing_validity": {
+                  "event": {
+                    "valid": false,
+                    "relative_range": 0.11475074175558242,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  },
+                  "wall": {
+                    "valid": false,
+                    "relative_range": 0.13425705405363383,
+                    "reason": "missing, non-finite, or more than 2% variability"
+                  }
+                },
+                "median_event_ms": 0.034405000507831573,
+                "median_wall_ms": 0.041181978303939104
+              }
+            },
+            "before_over_after": {
+              "event": null,
+              "wall": null
+            }
+          }
+        }
+      }
+    }
+  },
+  "device_name": "Ascend950PR_957b",
+  "ffn_inputs": [
+    [
+      128,
+      256
+    ],
+    [
+      256,
+      1024
+    ],
+    [
+      1024
+    ],
+    [
+      1024,
+      256
+    ],
+    [
+      256
+    ]
+  ],
+  "gelu_input": [
+    128,
+    1024
+  ]
+}

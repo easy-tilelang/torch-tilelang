@@ -14,7 +14,7 @@ from tvm import s_tir, tirx
 
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-_SCALAR_INTRINSICS = tuple(tvm.ir.Op.get(name) for name in ("tirx.exp", "tirx.sqrt", "tirx.rsqrt"))
+_SCALAR_INTRINSICS = tuple(tvm.ir.Op.get(name) for name in ("tirx.exp", "tirx.sqrt", "tirx.rsqrt", "tirx.fabs"))
 
 
 class ElementwiseScheduleError(ValueError):
@@ -318,7 +318,7 @@ def _validate_scalar(expression, coordinates, shape, inputs):
             or len(node.args) != 1
             or str(node.args[0].dtype) not in _FLOAT_DTYPES
         ):
-            errors.append("Only unary floating exp/sqrt/rsqrt intrinsics are supported")
+            errors.append("Only unary floating exp/sqrt/rsqrt/fabs intrinsics are supported")
             return
         if isinstance(node, tirx.Var) and node not in allowed_vars:
             # Buffer data Vars are visited through Buffer metadata, not through
