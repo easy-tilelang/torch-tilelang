@@ -6,6 +6,7 @@ import operator
 from typing import NamedTuple
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 _BINARY = ("Tensor", "Scalar")
@@ -160,6 +161,33 @@ def example_value(node: torch.fx.Node, placeholders):
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
 
 
+def transpose_view_input(node: torch.fx.Node) -> torch.fx.Node | None:
+    """Bind the explicit Torch matrix transpose forms, including negative axes."""
+    if node.op == "call_method" and node.target in ("t", "transpose"):
+        names = ("self",) if node.target == "t" else ("self", "dim0", "dim1")
+    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
+        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
+        names = (arg,) if node.target in (torch.t, torch.ops.aten.t.default) else (arg, "dim0", "dim1")
+    else:
+        return None
+    supplied = dict(zip(names, node.args))
+    if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
+        return None
+    supplied.update(node.kwargs)
+    if supplied.keys() != set(names) or not isinstance(supplied[names[0]], torch.fx.Node):
+        return None
+    if len(names) == 3:
+        a, b = supplied["dim0"], supplied["dim1"]
+        if any(type(i) is not int or i not in (-2, -1, 0, 1) for i in (a, b)) or a % 2 == b % 2:
+            return None
+    return supplied[names[0]]
+
+
+def is_plain_tensor(value) -> bool:
+    """Only standard Torch tensors and their tracing stand-ins have known view dispatch."""
+    return type(value) in (torch.Tensor, torch.nn.Parameter, FakeTensor) and not {"t", "transpose"}.intersection(vars(value))
+
+
 def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:
     """Admit slice reads only by known pointwise operators with fresh outputs."""
     if node.op == "call_module":
@@ -202,6 +230,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
+    if transpose_view_input(node) is not None:
+        return None
     if isinstance(target, torch._ops.OpOverload):
         schema = target._schema
         if schema.is_mutable or any(result.alias_info is not None for result in schema.returns):

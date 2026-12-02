@@ -230,7 +230,7 @@
             <dt>推理输入与布局</dt>
             <dd>同一 NPU 上的 FP16、BF16、FP32 张量各维须为正静态整数。四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、指数、平方根、平方根倒数及平方支持直接读取非零偏移的连续切片。分区内的连续操作数须采用标准步幅，包括长度为 1 的维度。多个只读输入可以共享存储，计算结果使用独立存储。</dd>
             <dd>例如，在基址按四个元素对齐时，<code>x[1:129] + y[4:132]</code> 使用标量访存。换成 <code>x[4:132] + y[4:132]</code>，两个切片首元素的实际地址及末轴长度都满足四路向量访存条件。</dd>
-            <dd>非原位 ReLU 和加法也支持形状为 <code>(M,N)</code>、步幅为 <code>(1,M)</code>、偏移为零的转置输入，两维均须大于 1。内核通过共享存储的紧凑视图按 <code>[j,i]</code> 读取逻辑元素 <code>[i,j]</code>，在当前 NPU 上返回行主序结果。图内创建转置视图仍由 Torch 执行，有序分区可将后续 ReLU 交给 TileLang。</dd>
+            <dd>非原位 ReLU 和加法也支持形状为 <code>(M,N)</code>、步幅为 <code>(1,M)</code>、偏移为零的转置输入，两维均须大于 1。内核通过共享存储的紧凑视图按 <code>[j,i]</code> 读取逻辑元素 <code>[i,j]</code>，在当前 NPU 上返回行主序结果。对于 <code>v = x.t()</code> 后返回 <code>(v, relu(v))</code> 的分区，运行器在原存储上创建视图，ReLU 使用独立输出。向返回的视图写入会更新输入。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/fx_ops.py">只读逐元素准入</a><a href="ascend-walkthrough.zh.md#readonly-slice-inputs">切片传参与对齐</a><a href="ascend-walkthrough.zh.md#readonly-matrix-transpose">转置传参与步幅查询</a><a href="../tests/ascend/test_backend.py">真机用例</a></dd>
           </div>
           <div>

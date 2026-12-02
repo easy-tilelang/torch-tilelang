@@ -11,7 +11,8 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
 from .fx_ops import (
-    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason, softmax_args,
+    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason,
+    softmax_args, transpose_view_input,
 )
 from .layout import has_compact_strides, is_dense_transpose
 
@@ -64,8 +65,9 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
         return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
+    view = transpose_view_input(node)
     if (
-        (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
+        (not node.args and view is None and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"
@@ -86,6 +88,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     except UnsupportedGraphError as error:
         return str(error)
 
+    if view is not None:
+        return None
     if output.storage_offset() != 0:
         return "TileLang kernels require fresh zero-offset outputs"
     if name in _CAST_METHODS and inputs[0].dtype == output.dtype:
@@ -149,9 +153,11 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
         if region:
             # An opaque operator's fake dtype may differ from its runtime
             # dtype. A cast-only region could then be an alias with no kernel.
-            if all(n.op == "call_method" and n.target in _CAST_METHODS for n in region):
-                for cast in region:
-                    report.native_nodes.append(NativeNodeReport(cast.name, target_name(cast), "standalone dtype conversions stay native"))
+            if all(transpose_view_input(n) is not None or (n.op == "call_method" and n.target in _CAST_METHODS) for n in region):
+                for n in region:
+                    boundary = ("standalone matrix views stay native" if transpose_view_input(n) is not None
+                                else "standalone dtype conversions stay native")
+                    report.native_nodes.append(NativeNodeReport(n.name, target_name(n), boundary))
             else:
                 regions.append(region)
             region = []

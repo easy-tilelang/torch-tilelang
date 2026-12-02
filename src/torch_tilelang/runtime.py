@@ -16,9 +16,11 @@ from tvm import relax, tirx
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError
+from .fx_ops import is_plain_tensor
 from .layout import (
     KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    has_linear_npu_storage, input_layout_reason, input_offset_alignment, is_dense_transpose,
+    TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, has_linear_npu_storage, input_layout_reason, input_offset_alignment,
+    is_dense_transpose, is_transpose_view_call,
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
@@ -77,7 +79,7 @@ def _layout_indices(attrs, name, count):
 
 def _transposed_return_buffers(main):
     """Resolve flattened result indices to their producing call_tir buffers."""
-    if main.attrs is None or TRANSPOSE_OUTPUTS_ATTR not in main.attrs:
+    if main.attrs is None or not (TRANSPOSE_OUTPUTS_ATTR in main.attrs or main.attrs.get(TRANSPOSE_VIEWS_ATTR)):
         return set()
     bindings = relax.analysis.get_var2val(main)
 
@@ -88,23 +90,26 @@ def _transposed_return_buffers(main):
         else:
             yield prefix
 
-    def producer(expr, path):
+    def producer(expr, path, flipped=False):
         if isinstance(expr, relax.SeqExpr):
-            return producer(expr.body, path)
+            return producer(expr.body, path, flipped)
         if isinstance(expr, relax.Var) and expr in bindings:
-            return producer(bindings[expr], path)
+            return producer(bindings[expr], path, flipped)
         if isinstance(expr, relax.TupleGetItem):
-            return producer(expr.tuple_value, (int(expr.index), *path))
+            return producer(expr.tuple_value, (int(expr.index), *path), flipped)
         if isinstance(expr, relax.Tuple):
-            return producer(expr.fields[path[0]], path[1:])
-        return expr, path[0] if path else 0
+            return producer(expr.fields[path[0]], path[1:], flipped)
+        if is_transpose_view_call(expr):
+            return producer(expr.args[1], path, not flipped)
+        return (expr, path[0] if path else 0), flipped
 
     leaves = list(paths(main.ret_struct_info))
     selected = _layout_indices(main.attrs, TRANSPOSE_OUTPUTS_ATTR, len(leaves))
     layouts = {}
     for i, path in enumerate(leaves):
-        key = producer(main.body, path)
-        if layouts.setdefault(key, i in selected) != (i in selected):
+        key, flipped = producer(main.body, path)
+        transposed = (i in selected) != flipped
+        if layouts.setdefault(key, transposed) != transposed:
             raise UnsupportedGraphError("Aliased graph outputs require identical layouts")
     return {key for key, transposed in layouts.items() if transposed}
 
@@ -117,7 +122,7 @@ def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
 
 
 class TorchGraphRunner:
-    """Execute precompiled TIR kernels with fresh Torch-owned outputs.
+    """Execute precompiled kernels and explicit Torch storage-sharing views.
 
     Compilation is eager when constructing the runner. Runtime failures from a
     kernel are propagated; the executor never retries after a device error.
@@ -156,7 +161,9 @@ class TorchGraphRunner:
         transposed = _layout_indices(attrs, TRANSPOSE_INPUTS_ATTR, len(self.input_specs))
         self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
         self.has_transposed_inputs = bool(transposed)
-        self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs
+        self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
+        self._requires_linear_storage = self.has_transposed_inputs or self.has_transpose_views
+        self._requires_compact_inputs = any(self.input_alignments) or self._requires_linear_storage
         self.kernels = {}
         self.output_specs = {}
         self.constants = {}
@@ -170,6 +177,14 @@ class TorchGraphRunner:
 
         def check(expr):
             if isinstance(expr, relax.Call):
+                if is_transpose_view_call(expr):
+                    if not self.has_transpose_views:
+                        raise UnsupportedGraphError("Transpose view instruction requires graph layout metadata")
+                    source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
+                    result = _TensorSpec.from_struct_info(expr.struct_info)
+                    if len(source.shape) != 2 or min(source.shape) <= 1 or result != _TensorSpec(source.shape[::-1], source.dtype):
+                        raise UnsupportedGraphError("Transpose view requires a non-degenerate matrix with swapped output dimensions")
+                    return
                 if not isinstance(expr.op, tvm.ir.Op) or expr.op.name != "relax.call_tir":
                     raise UnsupportedGraphError(f"Unsupported graph runtime call {expr.op}")
                 if len(expr.args) != 2 or not isinstance(expr.args[0], tvm.ir.GlobalVar):
@@ -192,6 +207,8 @@ class TorchGraphRunner:
                     if func.attrs is None or "global_symbol" not in func.attrs:
                         func = func.with_attr("global_symbol", name)
                     pending_kernels[name] = func
+            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol == TRANSPOSE_VIEW_SYMBOL:
+                pass  # Validated together with its call.
             elif isinstance(expr, relax.Constant):
                 _TensorSpec.from_struct_info(expr.struct_info)
                 self.constants[expr] = torch.from_dlpack(expr.data)
@@ -321,6 +338,19 @@ class TorchGraphRunner:
                         slot_layouts[slot] = layout
                 return slot
             if isinstance(expr, relax.Call):
+                if is_transpose_view_call(expr):
+                    source = compile_expr(expr.args[1])
+                    layout = slot_layouts.get(source, _DENSE)
+
+                    def transpose(values, device):
+                        value = values[source]
+                        if value.storage_offset() != 0:
+                            raise ValueError("Transpose view source requires zero storage offset")
+                        return value.t()
+
+                    slot = emit((source,), transpose)
+                    slot_layouts[slot] = _BufferLayout(layout.alignment, not layout.transposed)
+                    return slot
                 inputs = tuple(compile_expr(field) for field in expr.args[1].fields)
                 return compile_call(expr, inputs)
             if isinstance(expr, relax.SeqExpr):
@@ -353,6 +383,8 @@ class TorchGraphRunner:
             raise ValueError(f"Graph expects {len(self.input_specs)} inputs, got {len(args)}")
         if not args:
             raise UnsupportedGraphError("Graph execution requires at least one tensor input")
+        if self.has_transpose_views and not all(is_plain_tensor(value) for value in args):
+            raise ValueError("Transpose views require graph inputs with standard tensor dispatch")
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
         device = args[0].device
@@ -365,7 +397,7 @@ class TorchGraphRunner:
                 or tuple(value.shape) != spec.shape
                 or value.dtype != spec.dtype
                 or (layout.transposed and not is_dense_transpose(value))
-                or (self.has_transposed_inputs and not has_linear_npu_storage(value))
+                or (self._requires_linear_storage and not has_linear_npu_storage(value))
                 or input_layout_reason(
                     value, allow_storage_offset=bool(layout.alignment), require_compact_strides=self._requires_compact_inputs,
                     allow_transpose=layout.transposed,

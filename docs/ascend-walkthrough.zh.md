@@ -223,7 +223,7 @@ backend = make_backend(GraphConfig(target="ascendc", partition_policy="ordered",
 decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgraph=True)
 ```
 
-`target="pto"` 使用同一分区策略。有序策略只组合原图中连续且签名受支持的纯计算。视图、原地写入和第三方算子保留在原来的执行位置。即使第三方算子的注册声明没有副作用，它也在原生端执行；首次校验与融合试跑只会执行选中的纯分区。只有类型转换的区域也保留在原生端，避免供应商算子的运行时 dtype 与捕获阶段推断不同而将恒等转换误计为内核。模型带有 forward hook 时继续使用保守保护。
+`target="pto"` 使用同一分区策略。有序策略只组合原图中连续且签名受支持的操作。受支持的二维转置视图可以与后续计算进入同一分区。其他视图、原地写入和第三方算子由 Torch 在原来的位置执行。即使第三方算子的注册声明没有副作用，它也在原生端执行。首次校验与融合试跑只会执行选中的纯分区。只有类型转换的区域也保留在原生端，避免供应商算子的运行时 dtype 与捕获阶段推断不同而将恒等转换误计为内核。模型带有 forward hook 时继续使用保守保护。
 
 在自定义 Dynamo 回调中保留 `runner = backend(gm, example_inputs)`，可通过 `runner.graph_report` 检查实际覆盖。`native_nodes` 记录计划留在原生端的节点和原因，`partitions` 记录每个 TileLang 分区的 `node_names`、`targets`、内核数及调用计数。设备同步完成后，比较预热前后或请求前后的 `compiled_calls` 和 `fallback_calls`。严格模式要求至少有一个可编译分区，并传播所选分区的构建或校验错误；允许计划中的原生调用。
 
@@ -291,7 +291,22 @@ assert y[2, 1].item() == 6  # base[1, 2] + bias[1]
 assert y.stride() == (4, 1)
 ```
 
-运行器向两个原生适配器传入与 `x` 共享指针的紧凑视图，其形状为 `(4, 3)`。TIR 将逻辑读取 `x[i, j]` 改写为该视图的 `[j, i]`。输入无需复制，计算结果使用独立存储。在当前 NPU 上，ReLU 和加法的二维结果为行主序。CPU 注入测试及 Meta 推断按对应 eager 规则确定步幅，例如交换两个布局不同的加数可能改变 CPU 结果的步幅。有序分区中，图内创建转置视图的 `x.t()` 由 Torch 执行，后续 ReLU 可进入 TileLang。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) · [真机测试](../tests/ascend/test_backend.py)
+运行器向两个原生适配器传入与 `x` 共享指针的紧凑视图，其形状为 `(4, 3)`。TIR 将逻辑读取 `x[i, j]` 改写为该视图的 `[j, i]`。输入无需复制，计算结果使用独立存储。在当前 NPU 上，ReLU 和加法的二维结果为行主序。CPU 注入测试及 Meta 推断按对应 eager 规则确定步幅，例如交换两个布局不同的加数可能改变 CPU 结果的步幅。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)
+
+**在分区中返回共享视图。** 对两维均大于 1、零偏移的普通矩阵，`t()` 和交换两轴的 `transpose` 可以和后续计算一起进入分区。FX 导入器在 Relax 中标记 Torch 的视图语义，执行计划在原张量上创建视图。纯转置使用 `fx_to_relax` 和 `build_runner` 可执行零内核视图计划；在 `torch.compile` 中，只有视图的区域由 Torch 执行。下例的分区有一个 ReLU 计算内核，两个返回值分别与输入共享存储、拥有独立存储。[执行计划](../src/torch_tilelang/runtime.py) · [两种分区策略的真机测试](../tests/ascend/test_backend.py)
+
+```python
+@torch.compile(backend="tilelang", fullgraph=True, dynamic=False)
+def view_and_relu(x):
+    view = x.t()
+    return view, torch.relu(view)
+
+x = torch.arange(12, device="npu", dtype=torch.float32).reshape(4, 3)
+view, activated = view_and_relu(x)
+view[2, 1] = 99
+assert x[1, 2].item() == 99
+assert activated[2, 1].item() == 5
+```
 
 **在图外检查 NPU 结果的步幅。** 当前环境中，如果在被编译的函数内对这些 ReLU 或加法的结果调用 `stride()` 或 `is_contiguous()`，Dynamo 可能在捕获 FX 图时按 Meta 布局提前计算该值。直接执行原 FX 图的后端 `lambda gm, inputs: gm.forward` 也能复现这种差异。示例中的 `y.stride()` 在编译调用返回后执行，读取的是实际 NPU 张量的步幅。
 

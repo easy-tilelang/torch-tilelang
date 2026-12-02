@@ -302,9 +302,20 @@ def test_slice_binary_checks_singleton_strides_of_the_other_operand():
         runner(unusual, view)
 
 
-def test_matrix_transpose_runner_keeps_per_call_layouts_and_old_outputs():
+def _cpu_layout_kernel_compiler(func, config):
     from torch_tilelang.layout import TIR_TRANSPOSE_ATTR
 
+    transposed = {int(index) for index in func.attrs.get(TIR_TRANSPOSE_ATTR, ())}
+    logical_kernel = _cpu_kernel_compiler(func, config)
+
+    def launch(*args):
+        assert all(x.is_contiguous() for x in args)
+        logical_kernel(*(x.t() if i in transposed else x for i, x in enumerate(args)))
+
+    return launch
+
+
+def test_matrix_transpose_runner_keeps_per_call_layouts_and_old_outputs():
     def model(a, b):
         return a + b, b + a, torch.relu(a + 1)
 
@@ -314,17 +325,7 @@ def test_matrix_transpose_runner_keeps_per_call_layouts_and_old_outputs():
     gm = torch.fx.symbolic_trace(model)
     mod = fx_to_relax(gm, (view, dense))
 
-    def compile_kernel(func, config):
-        transposed = {int(index) for index in func.attrs.get(TIR_TRANSPOSE_ATTR, ())}
-        logical_kernel = _cpu_kernel_compiler(func, config)
-
-        def launch(*args):
-            assert all(x.is_contiguous() for x in args)
-            logical_kernel(*(x.t() if i in transposed else x for i, x in enumerate(args)))
-
-        return launch
-
-    runner = build_runner(mod, kernel_compiler=compile_kernel)
+    runner = build_runner(mod, kernel_compiler=_cpu_layout_kernel_compiler)
     results = []
     for lhs in (view, (-base).t()):
         actual = runner(lhs, dense)
@@ -351,9 +352,114 @@ def test_transpose_importer_rejects_incompatible_scalar_tensor_promotion():
 
 def test_transpose_importer_rejects_peer_with_unknown_intermediate_layout():
     base = torch.ones(5, 7)
-    gm = torch.fx.symbolic_trace(lambda x, y: y.transpose(0, 1) + x)
+    gm = torch.fx.symbolic_trace(lambda x, y: y.permute(1, 0) + x)
     with pytest.raises(UnsupportedGraphError, match="Unsupported tensor layout"):
         fx_to_relax(gm, (base.t(), base))
+
+
+@pytest.mark.parametrize("transpose", [
+    pytest.param(lambda x: x.t(), id="method_t"),
+    pytest.param(torch.t, id="torch_t"),
+    pytest.param(torch.ops.aten.t.default, id="aten_t"),
+    pytest.param(lambda x: x.transpose(-1, 0), id="method_transpose"),
+    pytest.param(lambda x: torch.transpose(x, 0, 1), id="torch_transpose"),
+    pytest.param(lambda x: torch.ops.aten.transpose.int(x, -2, 1), id="aten_transpose"),
+])
+def test_transpose_view_only_runner_uses_no_kernel(transpose):
+    def model(x):
+        view = transpose(x)
+        return view, (x, view)
+
+    x = torch.arange(35.0).view(5, 7)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (x,))
+    runner = build_runner(mod, kernel_compiler=lambda *_: pytest.fail("A view must not allocate or launch a kernel"))
+    assert runner.kernel_count == 0 and not runner.kernels
+    view, (source, duplicate) = runner(x)
+    assert source is x and duplicate is view and view is not x
+    assert view.data_ptr() == x.data_ptr() and view.storage_offset() == x.storage_offset()
+    torch.testing.assert_close(view, x.t(), check_stride=True)
+    view[2, 3] = 1234
+    assert x[3, 2].item() == 1234
+
+
+def test_compiled_transpose_runner_guards_dispatch_before_creating_view():
+    class CustomTranspose(torch.Tensor):
+        def t(self):
+            pytest.fail("A compiled view must not call a custom transpose")
+
+    x = torch.arange(35.0).view(5, 7)
+    gm = torch.fx.symbolic_trace(lambda a: a.t())
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+    with pytest.raises(ValueError, match="standard tensor dispatch"):
+        runner(x.as_subclass(CustomTranspose))
+    x.t = lambda: pytest.fail("A compiled view must not call a replacement transpose")
+    with pytest.raises(ValueError, match="standard tensor dispatch"):
+        runner(x)
+
+
+def test_transpose_view_of_kernel_output_retains_producer_storage():
+    def model(x):
+        owner = torch.relu(x)
+        view = owner.t()
+        return owner, view, view.t()
+
+    x = torch.arange(-17.0, 18.0).view(5, 7)
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), (x,))
+    runner = build_runner(mod, kernel_compiler=_cpu_layout_kernel_compiler)
+    assert runner.kernel_count == 1
+    owner, view, back = runner(x)
+    assert owner.data_ptr() != x.data_ptr()
+    assert owner.data_ptr() == view.data_ptr() == back.data_ptr()
+    torch.testing.assert_close((owner, view, back), model(x), check_stride=True)
+    del owner
+    view[2, 3] = 1234
+    assert back[3, 2].item() == 1234
+    assert runner(x)[0][3, 2].item() != 1234
+
+
+@pytest.mark.parametrize("source", [
+    pytest.param(lambda x: x[1:36].view(5, 7), id="offset"),
+    pytest.param(lambda x: x.view(7, 6)[:, ::2], id="stepped"),
+    pytest.param(lambda x: x[:7].expand(5, 7), id="expanded"),
+    pytest.param(lambda x: x[:7].view(1, 7), id="singleton"),
+])
+def test_fx_transpose_rejects_unsupported_source(source):
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x.t()))
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (source(torch.arange(42.0)),))
+
+
+def test_ordinary_relax_permutation_keeps_its_allocation():
+    # A raw Relax permutation has its own memory contract. Only the Torch
+    # view instruction imports PyTorch's alias semantics into this executor.
+    builder = relax.BlockBuilder()
+    arg = relax.Var("x", relax.TensorStructInfo((5, 7), "float32"))
+    with builder.function("main", [arg]):
+        builder.emit_func_output(relax.op.permute_dims(arg, [1, 0]))
+    mod = relax.transform.LegalizeOps()(builder.get())
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda x, out: out.copy_(x.t()))
+    x = torch.arange(35.0).view(5, 7)
+    actual = runner(x)
+    assert runner.kernel_count == 1 and actual.data_ptr() != x.data_ptr()
+    torch.testing.assert_close(actual, x.t().contiguous(), check_stride=True)
+
+
+@pytest.mark.parametrize("marked,shape", [(False, (7, 5)), (True, (5, 7))])
+def test_runner_rejects_invalid_transpose_view_contract(marked, shape):
+    from torch_tilelang.layout import TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL
+
+    builder = relax.BlockBuilder()
+    arg = relax.Var("x", relax.TensorStructInfo((5, 7), "float32"))
+    with builder.function("main", [arg]):
+        result = relax.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, arg, sinfo_args=relax.TensorStructInfo(shape, "float32"))
+        builder.emit_func_output(result)
+    mod = builder.get()
+    if marked:
+        mod["main"] = mod["main"].with_attr(TRANSPOSE_VIEWS_ATTR, 1)
+    # TVM may translate a Python validation error inside its IR visitor.
+    with pytest.raises((UnsupportedGraphError, RuntimeError), match="(?i)transpose view"):
+        build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["slice", "transpose"])
@@ -1695,6 +1801,45 @@ def test_ordered_preserves_mutation_through_overlapping_inputs(monkeypatch):
     expected_native = (torch.ops.aten.slice.Tensor, torch.ops.aten.add_.Tensor)
     assert native == [n.name for n in gm.graph.nodes if n.target in expected_native]
     assert all(n.target and n.reason for n in run.graph_report.native_nodes)
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_standalone_transpose_stays_native(monkeypatch, policy):
+    x = torch.arange(35.0).view(5, 7)
+    gm = _trace_ordered(lambda x: x.t(), x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, (x,))
+    view = run(x)
+    torch.testing.assert_close(view, x.t(), check_stride=True)
+    assert view.data_ptr() == x.data_ptr()
+    assert not run.graph_report.partitions
+    if policy == "ordered":
+        assert [node.target for node in run.graph_report.native_nodes] == ["aten.t.default"]
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_partition_keeps_writes_through_transpose_in_program_order(monkeypatch, policy):
+    def step(x):
+        view = x.t()
+        before = torch.relu(view)
+        view.add_(11)
+        return view, before, torch.relu(view)
+
+    x = torch.arange(-18.0, 17.0).view(5, 7)
+    reference = x.clone()
+    gm = _trace_ordered(step, x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy), compiler=_cpu_layout_kernel_compiler)(gm, (x,))
+    for _ in range(2):
+        actual = run(x)
+        expected = step(reference)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        torch.testing.assert_close(x, reference)
+        assert actual[0].data_ptr() == x.data_ptr()
+    report = run.graph_report
+    if policy == "ordered":
+        _assert_ordered_calls(report, 2)
+        assert [node.target for node in report.native_nodes] == ["aten.add_.Tensor"]
+    else:
+        assert report.fallback_reason and not report.partitions
 
 
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])

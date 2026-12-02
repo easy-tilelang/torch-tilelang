@@ -11,6 +11,19 @@ KERNEL_ALIGNMENT_ATTR = "torch_tilelang.read_alignment"
 TRANSPOSE_INPUTS_ATTR = "torch_tilelang.transposed_inputs"
 TRANSPOSE_OUTPUTS_ATTR = "torch_tilelang.transposed_outputs"
 TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
+TRANSPOSE_VIEWS_ATTR = "torch_tilelang.has_transpose_views"
+TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
+
+
+def is_transpose_view_call(expr) -> bool:
+    """Identify the graph executor's explicit storage-sharing instruction."""
+    from tvm import relax
+
+    return (
+        isinstance(expr, relax.Call) and getattr(expr.op, "name", None) == "relax.call_pure_packed"
+        and len(expr.args) == 2 and isinstance(expr.args[0], relax.ExternFunc)
+        and expr.args[0].global_symbol == TRANSPOSE_VIEW_SYMBOL
+    )
 
 
 def is_dense_transpose(value: torch.Tensor) -> bool:

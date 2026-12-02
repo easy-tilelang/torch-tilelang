@@ -12,13 +12,13 @@ from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
     FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, function_name, gelu_argument_reason, gemm_shape_reason,
-    has_default_matmul_output, has_known_dense_result, is_plain_module, matmul_args, native_function_reason, rms_norm_args,
-    rms_norm_argument_reason, softmax_args,
+    has_default_matmul_output, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args, native_function_reason,
+    rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
 )
 from .gelu import gelu_exact_bf16
 from .layout import (
-    OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR, has_compact_strides, has_linear_npu_storage,
-    input_layout_reason, input_offset_alignment, is_dense_transpose,
+    OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
+    has_compact_strides, has_linear_npu_storage, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
@@ -67,8 +67,11 @@ def _legalize_binary(bb, call):
 
 def validate_inputs(
     inputs: Sequence[object], *, require_npu: bool = True, allow_storage_offset: bool = False, allow_transpose: bool = False,
+    transpose_views: bool = False,
 ) -> torch.device:
     """Validate an inference partition without probing or changing devices."""
+    if transpose_views and not all(is_plain_tensor(v) for v in inputs):
+        raise UnsupportedGraphError("Matrix transpose views require standard Torch tensor inputs")
     if not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
         raise UnsupportedGraphError("Ascend graph inputs must be tensors")
     device = inputs[0].device
@@ -95,6 +98,7 @@ class _AscendFXImporter(TorchFXImporter):
     def __init__(self, *, matrix_matmul_only):
         super().__init__()
         self.matrix_matmul_only = matrix_matmul_only
+        self.transpose_views = {}
 
     def create_convert_map(self):
         mapping = super().create_convert_map()
@@ -127,9 +131,27 @@ class _AscendFXImporter(TorchFXImporter):
                 "pow": self._square_power,
                 "__pow__": self._square_power,
                 "to": self._to,
+                "t": self._matrix_transpose,
+                "transpose": self._matrix_transpose,
             }
         )
         return mapping
+
+    def _matrix_transpose(self, node):
+        source = transpose_view_input(node)
+        value = self.env[source] if source is not None else None
+        if not isinstance(value, relax.Expr) or not isinstance(value.struct_info, relax.TensorStructInfo) or value.struct_info.ndim != 2:
+            # The standalone importer can still lower general axis permutations
+            # to TIR. Only the validated two-axis swap is an executor view.
+            if not self.matrix_matmul_only and (node.target == "transpose" or node.target is torch.transpose):
+                return super()._transpose(node)
+            raise UnsupportedGraphError("A matrix transpose view requires a rank-two tensor and swapped constant axes")
+        shape = value.struct_info.shape.values
+        if any(int(size) <= 1 for size in shape):
+            raise UnsupportedGraphError("A matrix transpose view requires two dimensions greater than one")
+        self.transpose_views[node] = source
+        info = relax.TensorStructInfo(list(reversed(shape)), value.struct_info.dtype)
+        return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
 
     def _rms_norm(self, node):
         if node.op == "call_module":
@@ -372,12 +394,13 @@ class _AscendFXImporter(TorchFXImporter):
         return self._binary_arithmetic(node, op)
 
 
-def _transposed_outputs(gm, inputs, imported):
+def _transposed_outputs(gm, inputs, imported, views):
     """Check every transposed operand and record observable Torch output layouts."""
     submodules = dict(gm.named_modules())
     transposed = {node for node, value in inputs.items() if is_dense_transpose(value)}
     npu = next(iter(inputs.values())).device.type == "npu"
     values = {node: torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device="meta") for node, value in inputs.items()}
+    frozen = set()
 
     def meta_value(node):
         if node in values:
@@ -394,6 +417,20 @@ def _transposed_outputs(gm, inputs, imported):
             value = getattr(submodules[parent], attr)
             if isinstance(value, torch.Tensor) and not has_compact_strides(value):
                 raise UnsupportedGraphError("Transpose specialization requires compact graph constants")
+            if isinstance(value, torch.Tensor):
+                frozen.add(imported[node])
+        if node in views:
+            source = views[node]
+            if imported[source] in frozen:
+                raise UnsupportedGraphError("Pass the transpose source as an input to preserve its shared storage")
+            value = inputs.get(source)
+            if value is not None and value.storage_offset() != 0:
+                raise UnsupportedGraphError("A matrix transpose view requires a zero-offset source")
+            result = meta_value(source).t()
+            values[node] = result
+            if is_dense_transpose(result):
+                transposed.add(node)
+            continue
         if not any(arg in transposed for arg in node.all_input_nodes):
             # The standalone importer accepts additional TVM converters,
             # including graph-created views. Treating their results as dense
@@ -433,15 +470,10 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     Backend partitions restrict generic matmul to matrices. Standalone IR
     conversion also accepts Torch matmul's vector and batch broadcasting forms.
     """
-    validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True)
+    transpose_views = any(transpose_view_input(node) is not None for node in gm.graph.nodes)
+    validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views)
     alignments = tuple(input_offset_alignment(value) for value in example_inputs)
     transposes = tuple(i for i, value in enumerate(example_inputs) if is_dense_transpose(value))
-    if transposes and not all(has_linear_npu_storage(value) for value in example_inputs):
-        raise UnsupportedGraphError("2D transpose inputs require linear NPU storage for every operand")
-    if (any(alignments) or transposes) and not all(has_compact_strides(value) or is_dense_transpose(value) for value in example_inputs):
-        # A zero-offset operand with unusual singleton strides can determine
-        # the output strides of an elementwise operation on a slice.
-        raise UnsupportedGraphError("Ascend graph slice inputs must have canonical contiguous strides")
     if _has_forward_hooks(gm):
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
@@ -469,7 +501,7 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         base = function_name(target)
         if node.kwargs.get("out") is not None:
             raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
-        if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)) or base in FUNCTION_NAMES:
+        if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)) or base in FUNCTION_NAMES or base in ("t", "transpose"):
             reason = native_function_reason(node)
             if reason is not None:
                 raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
@@ -484,7 +516,14 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         no_bind_return_tuple=False,
         custom_convert_map=custom_map,
     )
-    outputs = _transposed_outputs(gm, inputs, importer.env) if transposes else ()
+    has_transposes = bool(transposes or importer.transpose_views)
+    if has_transposes and not all(has_linear_npu_storage(value) for value in example_inputs):
+        raise UnsupportedGraphError("2D transpose inputs require linear NPU storage for every operand")
+    if (any(alignments) or has_transposes) and not all(has_compact_strides(v) or is_dense_transpose(v) for v in example_inputs):
+        # A zero-offset operand with unusual singleton strides can determine
+        # the output strides of an elementwise operation on a slice.
+        raise UnsupportedGraphError("Ascend graph view operands require canonical contiguous strides or a dense matrix transpose")
+    outputs = _transposed_outputs(gm, inputs, importer.env, importer.transpose_views) if has_transposes else ()
     legalizers = {f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}
     legalizers["relax.nn.silu"] = _legalize_silu
     mod = tvm.transform.Sequential(
@@ -498,6 +537,8 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         mod["main"] = mod["main"].with_attr(OFFSET_ALIGNMENT_ATTR, alignments)
     if transposes:
         mod["main"] = mod["main"].with_attr(TRANSPOSE_INPUTS_ATTR, transposes)
-        if outputs:
-            mod["main"] = mod["main"].with_attr(TRANSPOSE_OUTPUTS_ATTR, outputs)
+    if outputs:
+        mod["main"] = mod["main"].with_attr(TRANSPOSE_OUTPUTS_ATTR, outputs)
+    if importer.transpose_views:
+        mod["main"] = mod["main"].with_attr(TRANSPOSE_VIEWS_ATTR, 1)
     return mod

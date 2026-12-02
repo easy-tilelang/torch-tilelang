@@ -19,9 +19,9 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
-    has_default_matmul_output, is_plain_module, native_function_reason, rms_norm_argument_reason,
+    has_default_matmul_output, is_plain_module, is_plain_tensor, native_function_reason, rms_norm_argument_reason, transpose_view_input,
 )
-from .layout import has_linear_npu_storage, input_offset_alignment, is_dense_transpose
+from .layout import has_compact_strides, has_linear_npu_storage, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -106,10 +106,20 @@ def _expand_rms_norm_modules(gm):
         node.kwargs = {}
 
 
-def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
+def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
     if _has_forward_hooks(gm):
         return True
+    placeholders = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
+    proven_views = set()
     for node in gm.graph.nodes:
+        source = transpose_view_input(node)
+        if source is not None:
+            # A .t() method on an unknown object can run user code. Only a
+            # known Tensor or a prior proven view may bypass the alias gate.
+            if source not in proven_views and not is_plain_tensor(example_value(source, placeholders)):
+                return True
+            proven_views.add(node)
+            continue
         if node.op == "call_method":
             name = str(node.target)
             if (name.endswith("_") and not name.startswith("__")) or name in _ALIAS_METHODS or name == "__setitem__":
@@ -171,13 +181,21 @@ class _SupportedOperators(OperatorSupportBase):
         self.placeholders = placeholders if placeholders is not None else {}
 
     def view_input_reason(self, submodules, node):
+        source = transpose_view_input(node)
         for operand in node.all_input_nodes:
             value = example_value(operand, self.placeholders)
+            if source is not None and value is not None and not is_plain_tensor(value):
+                return "Matrix transpose views require a standard Torch tensor"
             if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
                 continue
             offset = value.storage_offset()
             if type(offset) is not int:
                 return "Ascend graph inputs require a static storage offset"
+            if source is not None:
+                if (value.ndim != 2 or any(type(size) is not int or size <= 1 for size in value.shape)
+                        or offset or not (has_compact_strides(value) or is_dense_transpose(value))):
+                    return "Matrix transpose views require a non-degenerate zero-offset dense matrix"
+                continue
             if offset and not accepts_offset_input(node, submodules):
                 return "Nonzero storage offset requires a read-only elementwise input"
             if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
@@ -187,6 +205,8 @@ class _SupportedOperators(OperatorSupportBase):
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
         if self.view_input_reason(submodules, node) is not None:
             return False
+        if transpose_view_input(node) is not None:
+            return True
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
         if name in GEMM_NAMES and not has_default_matmul_output(node):
             return False
@@ -230,7 +250,10 @@ class _SupportedOperators(OperatorSupportBase):
         return name in FUNCTION_NAMES
 
 
-def _signature(args):
+def _signature(args, *, transpose_views=False):
+    if transpose_views and not all(is_plain_tensor(value) for value in args):
+        # Unsupported tensor subclasses can override even shape/stride queries.
+        return ("unsupported matrix transpose operand", tuple(type(value) for value in args))
     result = [torch.is_grad_enabled()]
     npu_matrix_view = False
     for value in args:
@@ -243,7 +266,7 @@ def _signature(args):
             result.append((tuple(value.shape), value.dtype, value.device, layout, value.is_neg(), value.requires_grad))
         else:
             result.append((type(value), repr(value)))
-    if npu_matrix_view:
+    if npu_matrix_view or transpose_views:
         result.append(tuple(has_linear_npu_storage(value) for value in args if isinstance(value, torch.Tensor)))
     return tuple(result)
 
@@ -254,17 +277,18 @@ class _CompiledPartition(torch.nn.Module):
         self.original = original
         self.config = config
         self.report = report
+        self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._signature = None
         self._runner = None
         self._compile_lock = threading.Lock()
 
     def _prepare(self, args):
         try:
-            validate_inputs(args, allow_storage_offset=True, allow_transpose=True)
+            validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config)
-            if self.config.partition_policy == "ordered" and baseline.kernel_count == 0:
-                raise UnsupportedGraphError("Ordered partition compiled to zero TileLang kernels")
+            if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
+                raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
             # This region only constructs and compiles IR. Kernel execution,
             # including validation/profiling below, is outside this catch.
@@ -298,7 +322,7 @@ class _CompiledPartition(torch.nn.Module):
         return selected, None
 
     def forward(self, *args):
-        signature = _signature(args)
+        signature = _signature(args, transpose_views=self._has_transpose_views)
         with self._compile_lock:
             if signature != self._signature:
                 runner, fallback_reason = self._prepare(args)
@@ -346,7 +370,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             module_hooks = torch.nn.modules.module
             unsafe = _has_forward_hooks(gm) or module_hooks._global_forward_hooks or module_hooks._global_forward_pre_hooks
         else:
-            unsafe = _has_unsafe_effects(gm)
+            unsafe = _has_unsafe_effects(gm, example_inputs)
         if unsafe:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph contains mutation, aliases, or opaque effects")
@@ -365,8 +389,14 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # planning facts so a later reduction can consume that fresh result.
         submodules = dict(partitioned.named_modules())
         for node in partitioned.graph.nodes:
+            source = transpose_view_input(node)
+            if source is not None:
+                matrix = example_value(source, placeholders)
+                if is_plain_tensor(matrix) and matrix.layout == torch.strided and matrix.ndim == 2:
+                    placeholders[node] = matrix.t()
+                continue
             value = example_value(node, placeholders)
-            if (isinstance(value, torch.Tensor) and value.device.type == "npu" and is_dense_transpose(value)
+            if (is_plain_tensor(value) and value.device.type == "npu" and is_dense_transpose(value)
                     and accepts_transpose_input(node, submodules)):
                 placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
         support = _SupportedOperators(placeholders)
@@ -375,7 +405,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
-            partitions = partitioner.propose_partitions()
+            partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
             if partitions:
                 partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
             planned = {
