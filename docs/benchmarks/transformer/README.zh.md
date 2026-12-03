@@ -1,8 +1,21 @@
 # Transformer 子图在 Ascend 上的分区与耗时
 
-在 AscendC 和 PTO 上，BF16 `[4,128,128]` 末轴 Softmax 已从 7 次 TileLang 内核调用降至 1 次。对应的注意力子图从 14 次降至 8 次，仍在一个分区内执行两次 `bmm`。以下先列出 `c348d13` 的基线，再分别比较 Softmax 和 GELU 的实现变更。
+本文记录 2026-12-02 的基线与 Softmax、GELU 对照实验。在 `c348d13` 和 `9386f7e` 之间，BF16 `[4,128,128]` 末轴 Softmax 在 AscendC 和 PTO 上均由 7 次内核调用减至 1 次，完整注意力由 14 次减至 8 次。在 `9386f7e` 和 `459f078` 之间，完整前馈层的 GELU 进入了 TileLang 分区。两组跨版本测量的波动均超过报告稳定加速比所用的 2% 阈值。[Softmax 原始数据](softmax-before-after.json) · [GELU 原始数据](gelu-before-after.json)
 
-2026-12-02 的测量使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。PyTorch 为 2.12.0，torch-npu 为 2.12.0.post2，本机 TileLang 源码为 `4b03a249`，TVM 源码为 `5fb5cb27e`。数据类型为 BF16，随机种子为 0。两个后端都使用 `torch.compile`、静态形状、有序分区和 `fusion="off"`。[工作负载实现](../../../scripts/transformer_workloads.py)
+`c348d13` 的基线与原生 Softmax 对照使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。后续 Softmax、GELU 跨版本测量记录的是 CANN 9.3.0。各组均使用 PyTorch 2.12.0+cpu、torch-npu 2.12.0.post2、BF16、种子 0、静态形状、有序分区和 `fusion="off"`。基线 JSON 记录的 TileLang 发行包版本为 `0.1.15+gitabaa21cb`，跨版本 JSON 还记录了实际源码提交 TileLang `4b03a249` 和 TVM `5fb5cb27e`。[基线环境](ascendc-attention.json) · [跨版本环境](softmax-before-after.json)
+
+## 测量当前检出
+
+在已配置 Ascend 的 Python 环境中，从仓库根目录运行。将物理卡号 `7` 替换为分配给当前进程的卡。以下命令测量完整注意力与独立 Softmax，也可将 `--workload` 改为 `ffn` 测量前馈层与 GELU。测 PTO 时使用 `--target pto --execution-backend pto`。[安装手册](../../install.zh.md) · [整图基准脚本](../../../scripts/benchmark_graph.py)
+
+```bash
+report_dir=$(mktemp -d)
+ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
+  python scripts/benchmark_graph.py --workload attention --target ascendc --execution-backend tvm_ffi \
+  --dtype bfloat16 --seed 0 --bench --repeats 5 --output "$report_dir/attention.json"
+```
+
+JSON 中的 `graph` 给出两次正确性验证的分区与回退计数，`local_operator` 给出局部算子的执行信息，`timing.scopes` 包含各轮 event 和端到端时间（毫秒）。下方历史表格统一换算为微秒。
 
 ## 优化前的两个子图
 
@@ -46,25 +59,36 @@
 
 ## 复现基线
 
-在 `c348d13` 的仓库根目录执行以下命令，并确认 Python 从该目录加载 `torch_tilelang`。示例使用基线测量的物理 6 号卡，进程内可见设备为 `npu:0`。CPU 亲和性设为 112–115，其他主机可按实际拓扑调整。首次编译、输入构造和正确性验证均在计时前完成。
+以下命令从包含这些历史提交的本仓库根目录执行，要求已经配置 AscendC 和 PTO 运行环境。示例沿用历史物理卡号与 CPU 亲和性，实际运行请替换成已分配的卡和可用 CPU。只暴露一张卡后，进程内设备为 `npu:0`。先建立独立的本地检出目录，后文的两组跨版本实验也使用这个目录。每段命令可以在完成这一步后独立运行。
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=6 OMP_NUM_THREADS=1
+bench_dir=$(mktemp -d)
+git clone --quiet --no-checkout . "$bench_dir/repo"
+```
+
+基线使用 `c348d13` 的脚本与后端。显式设置包搜索路径，可避免共用 Python 环境中的 editable 安装加载另一份代码。输出写入 `$bench_dir`。
+
+```bash
+git -C "$bench_dir/repo" switch --quiet --detach c348d13
 for target in ascendc pto; do
+  adapter=tvm_ffi
+  if [ "$target" = pto ]; then adapter=pto; fi
   for workload in ffn attention; do
-    taskset -c 112-115 python scripts/benchmark_graph.py \
-      --workload "$workload" --target "$target" --dtype bfloat16 \
-      --seed 0 --bench --repeats 5 --output "/tmp/$target-$workload.json"
+    ASCEND_RT_VISIBLE_DEVICES=6 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
+      taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_graph.py" \
+      --workload "$workload" --target "$target" --execution-backend "$adapter" --dtype bfloat16 \
+      --seed 0 --bench --repeats 5 --output "$bench_dir/$target-$workload.json"
   done
-  taskset -c 112-115 python scripts/benchmark_graph.py \
-    --workload attention --native-softmax-control --target "$target" \
-    --dtype bfloat16 --seed 0 --bench --repeats 5 --output "/tmp/$target-attention-control.json"
+  ASCEND_RT_VISIBLE_DEVICES=6 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
+    taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_graph.py" \
+    --workload attention --native-softmax-control --target "$target" --execution-backend "$adapter" \
+    --dtype bfloat16 --seed 0 --bench --repeats 5 --output "$bench_dir/$target-attention-control.json"
 done
 ```
 
 ## 单内核 Softmax 的同卡配对结果
 
-两版均使用物理 7 号 Ascend 950PR、驱动 25.9.0 和 CANN 9.3.0。脚本从 Git 提取 `c348d13`，用两个独立的常驻进程分别加载旧版与当前版。两版使用同样的 BF16 输入和种子 0，先在两组输入上与 eager 对照，再交替执行五轮计时。下表是各版的五轮中位数，单位为微秒。
+两版均使用物理 7 号 Ascend 950PR、驱动 25.9.0 和 CANN 9.3.0。两个独立的常驻进程分别加载 `c348d13` 和 `9386f7e`。两版使用同样的 BF16 输入和种子 0，先在两组输入上与 eager 对照，再交替执行五轮计时。下表是各版的五轮中位数，单位为微秒。
 
 | 后端 | 范围 | 事件耗时（改前 → 改后） | 端到端耗时（改前 → 改后） |
 | --- | --- | ---: | ---: |
@@ -75,17 +99,18 @@ done
 
 两种后端的独立 Softmax 均由 7 个内核减至 1 个。完整注意力的 14 个内核减至 8 个，保持一个分区、两次编译的 `bmm`、零原生节点和零回退。计时波动超过预设的 2% 阈值，AscendC 完整注意力的事件耗时中位数还出现上升。各项速度比在报告中均记为 `null`。[五轮原始样本与分区记录](softmax-before-after.json)
 
-在待比较的新版仓库根目录执行以下命令。脚本会校验两版后端的导入位置，并记录源码指纹。
+复测表中两版代码时，先按“复现基线”建立 `$bench_dir/repo`。比较脚本从 Git 提取 `--before`，并将脚本所在检出的 `src` 当作改后版本。报告中的 `package_source_sha256` 可与归档 JSON 核对。
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 taskset -c 112-115 \
-  python scripts/benchmark_softmax_revisions.py --before c348d13 --rounds 5 \
-  --output /tmp/softmax-before-after.json
+git -C "$bench_dir/repo" switch --quiet --detach 9386f7e
+ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
+  taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_softmax_revisions.py" \
+  --before c348d13 --rounds 5 --output "$bench_dir/softmax-before-after.json"
 ```
 
 ## 精确 GELU 与完整前馈层
 
-在相同的 BF16 输入上比较 `9386f7e` 和引入精确 GELU 的版本。旧版分两段编译前馈层，分别执行 3 和 4 个 TileLang 内核，中间调用 Torch 的 `F.gelu(approximate="none")`。新版在一个分区内执行 8 个 TileLang 内核，编译目标包括两次矩阵乘和一次 GELU。两个后端都在两组输入上通过 eager 数值校验，均为零回退，新版的原生节点数为零。
+在相同的 BF16 输入上比较 `9386f7e` 和引入精确 GELU 的 `459f078`。旧版分两段编译前馈层，分别执行 3 和 4 个 TileLang 内核，中间调用 Torch 的 `F.gelu(approximate="none")`。新版在一个分区内执行 8 个 TileLang 内核，编译目标包括两次矩阵乘和一次 GELU。两个后端都在两组输入上通过 eager 数值校验，均为零回退，新版的原生节点数为零。
 
 两版使用同一张 Ascend 950PR 物理 7 号卡、驱动 25.9.0、CANN 9.3.0、相同的 PyTorch/TileLang 版本和随机种子 0。局部计时直接使用前馈层第一次投影加偏置产生的 BF16 `[128,1024]` 张量。旧版调用 Torch eager，新版调用经 `torch.compile` 编译的单个 GELU 内核。下表为五轮交替测量的中位数，单位为微秒。
 
@@ -96,12 +121,13 @@ ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 taskset -c 112-115 \
 | PTO | 独立 GELU | 7.22 → 34.41 | 15.35 → 41.18 |
 | PTO | 完整前馈层 | 144.67 → 117.41 | 134.17 → 118.15 |
 
-独立 GELU 的新版事件和端到端耗时在两个后端的五轮中均高于 Torch eager。完整前馈层的两项中位数均下降，AscendC 首轮的比较方向相反。所有对比均超过 2% 波动阈值，耗时比保留为 `null`。按秒采样的设备进程列表显示该卡有其他进程间歇出现，PTO 计时阶段也观察到共享用卡。这些样本尚不足以确认整图的稳定加速比。[分区记录、原始样本和软件版本](gelu-before-after.json)
+独立 GELU 的新版事件和端到端耗时在两个后端的五轮中均高于 Torch eager。完整前馈层的两项中位数均下降，AscendC 首轮的比较方向相反。所有对比均超过 2% 波动阈值，耗时比保留为 `null`。当时的实验记录提到计时期间存在共享用卡。五轮 JSON 保存了分区、耗时和软件版本，逐卡的设备进程采样见下方十轮复测。[分区记录、原始样本和软件版本](gelu-before-after.json)
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 taskset -c 112-115 \
-  python scripts/benchmark_transformer_revisions.py --workload ffn --before 9386f7e \
-  --rounds 5 --output /tmp/gelu-before-after.json
+git -C "$bench_dir/repo" switch --quiet --detach 459f078
+ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
+  taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_transformer_revisions.py" \
+  --workload ffn --before 9386f7e --rounds 5 --output "$bench_dir/gelu-before-after.json"
 ```
 
 ### 前馈层稳定性复测
@@ -117,7 +143,7 @@ ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 taskset -c 112-115 \
 
 AscendC 在两张卡上每轮的端到端耗时均下降，PTO 在两张卡上的中位数变化方向不同。6 号卡上两个后端的中位数均下降约 15%，两版相对极差仍超过预设的 2% 门槛，各组正式加速比均为 `null`。独立 GELU 在两张卡、两条后端的每一轮都慢于 Torch eager。
 
-约每半秒采样一次设备进程列表。7 号卡两个后端的计时阶段均观察到其他进程，PTO 阶段有两个不同的外部进程。6 号卡计时期间仅观察到一个常驻外部进程，它在这些采样点之间的累计 CPU 时间没有增长。首次尝试在 PTO 初始化阶段中止，表中采用完成全套测量的运行，每组十轮样本全部保留。复现时沿用上面的命令，将 `--rounds` 改为 `10`，分别设置物理卡号。[两张卡的逐轮计时、源码指纹与设备采样记录](gelu-stability-retest.json)
+约每半秒采样一次设备进程列表。7 号卡两个后端的计时阶段均观察到其他进程，PTO 阶段有两个不同的外部进程。6 号卡计时期间仅观察到一个常驻外部进程，它在这些采样点之间的累计 CPU 时间没有增长。首次尝试在 PTO 初始化阶段中止，表中采用完成全套测量的运行，每组十轮样本全部保留。复测计时时沿用上面的命令，将 `--rounds` 改为 `10`，为每张卡分别设置卡号和输出文件名。归档中的 `device_process_sampling` 来自单独的 `npu-smi` 采样，比较脚本本身只生成单卡计时报告。[两张卡的逐轮计时、源码指纹与设备采样记录](gelu-stability-retest.json)
 
 ### 物理 0、5、6 号卡的复测
 
