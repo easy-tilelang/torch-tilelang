@@ -1,0 +1,1657 @@
+{
+  "source_sha256": "fb499ab88cda2114cd85ba4c2c05821cb1ea18d348ab4dcc4b7d50ff49c6b452",
+  "versions": {
+    "torch": "2.12.0+cpu",
+    "torch-npu": "2.12.0.post2",
+    "tilelang": "0.1.15+gitabaa21cb",
+    "driver": "25.9.0",
+    "cann_toolkit": "9.3.0",
+    "tilelang_git": "4b03a249733551f6005df04d41c3aa746877f772",
+    "tvm_git": "5fb5cb27e3c57bad1c9eab31cafa14545567b5fa"
+  },
+  "seed": 0,
+  "dtype": "bfloat16",
+  "device": "Ascend950PR_957b",
+  "physical_device": 5,
+  "cpu_affinity": [
+    112,
+    113,
+    114,
+    115
+  ],
+  "omp_num_threads": "1",
+  "host_samples_per_round": 51,
+  "backends": {
+    "ascendc": {
+      "transpose_add": {
+        "input_shapes": [
+          [
+            1024,
+            1024
+          ],
+          [
+            1024
+          ]
+        ],
+        "input_strides": [
+          [
+            1,
+            1024
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": false,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 1,
+          "compiled_calls": 2777,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "ascend",
+          "execution_backend": "tvm_ffi",
+          "node_names": [
+            "add"
+          ],
+          "targets": [
+            "torch._VariableFunctionsClass.add"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "add"
+        ],
+        "adapters": [
+          "TVMFFIKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.01319899968802929,
+                0.013167000375688076,
+                0.01318500004708767,
+                0.01322800014168024,
+                0.01321099977940321,
+                0.013233000412583351
+              ],
+              "wall_ms": [
+                0.026609981432557106,
+                0.027200032491236925,
+                0.02656003925949335,
+                0.026480003725737333,
+                0.02668995875865221,
+                0.026850029826164246
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": true,
+                  "relative_range": 0.004998109672562704,
+                  "reason": "valid"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.0270179952516474,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.01320499973371625,
+              "median_wall_ms": 0.026649970095604658
+            },
+            "compiled": {
+              "event_ms": [
+                0.061149001121520996,
+                0.0611720010638237,
+                0.06073800101876259,
+                0.06111299991607666,
+                0.060405001044273376,
+                0.060391999781131744
+              ],
+              "wall_ms": [
+                0.11557299876585603,
+                0.11509301839396358,
+                0.11465197894722223,
+                0.11117703979834914,
+                0.11138699483126402,
+                0.11112698120996356
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": true,
+                  "relative_range": 0.012802542067078582,
+                  "reason": "valid"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.03933850416653791,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.060925500467419624,
+              "median_wall_ms": 0.11301948688924313
+            }
+          },
+          "eager_over_compiled": {
+            "event": 0.2167657041348682,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            5.989,
+            5.939,
+            5.949,
+            5.929,
+            5.909,
+            5.899
+          ],
+          "fresh_outputs": [
+            2.263,
+            2.063,
+            2.064,
+            2.074,
+            2.043,
+            2.063
+          ],
+          "preallocated_submission": [
+            3.826,
+            3.756,
+            3.735,
+            3.685,
+            3.685,
+            3.685
+          ],
+          "runner_entry": [
+            13.921,
+            13.66,
+            13.701,
+            13.611,
+            13.591,
+            13.711
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnAdd_AddAiCore_Add"
+            ],
+            "task_us_per_call": [
+              [
+                12.472
+              ],
+              [
+                12.388
+              ],
+              [
+                13.839
+              ],
+              [
+                13.281
+              ],
+              [
+                13.995
+              ],
+              [
+                13.774
+              ]
+            ],
+            "median_summed_task_us": 13.5275
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "add_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                62.272
+              ],
+              [
+                60.093
+              ],
+              [
+                61.874
+              ],
+              [
+                60.946
+              ],
+              [
+                61.139
+              ],
+              [
+                61.61
+              ]
+            ],
+            "median_summed_task_us": 61.3745
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):268\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 31\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 0\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        }
+      },
+      "transpose_add_relu": {
+        "input_shapes": [
+          [
+            1024,
+            1024
+          ],
+          [
+            1024
+          ]
+        ],
+        "input_strides": [
+          [
+            1,
+            1024
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": true,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 1,
+          "compiled_calls": 2696,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "ascend",
+          "execution_backend": "tvm_ffi",
+          "node_names": [
+            "add",
+            "relu"
+          ],
+          "targets": [
+            "_operator.add",
+            "torch._VariableFunctionsClass.relu"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "fused_add_relu"
+        ],
+        "adapters": [
+          "TVMFFIKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.016419999301433563,
+                0.016100000590085983,
+                0.016001999378204346,
+                0.01600700058043003,
+                0.016032999381422997,
+                0.016005000099539757
+              ],
+              "wall_ms": [
+                0.030666007660329342,
+                0.03067601937800646,
+                0.030475028324872255,
+                0.030955998227000237,
+                0.03015500260517001,
+                0.03078603185713291
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.026092379758232843,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.02611572067319006,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.016019999980926514,
+              "median_wall_ms": 0.0306710135191679
+            },
+            "compiled": {
+              "event_ms": [
+                0.06567099690437317,
+                0.06568299978971481,
+                0.06583300232887268,
+                0.06577000021934509,
+                0.06578099727630615,
+                0.06587699800729752
+              ],
+              "wall_ms": [
+                0.11492299381643534,
+                0.11529301991686225,
+                0.11583400191739202,
+                0.11705502402037382,
+                0.11659500887617469,
+                0.11639401782304049
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": true,
+                  "relative_range": 0.003131882035803747,
+                  "reason": "valid"
+                },
+                "wall": {
+                  "valid": true,
+                  "relative_range": 0.018361524215049604,
+                  "reason": "valid"
+                }
+              },
+              "median_event_ms": 0.06577549874782562,
+              "median_wall_ms": 0.11611400987021625
+            }
+          },
+          "eager_over_compiled": {
+            "event": null,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            5.869,
+            5.839,
+            5.809,
+            5.799,
+            5.818,
+            5.789
+          ],
+          "fresh_outputs": [
+            2.283,
+            2.073,
+            2.043,
+            2.043,
+            2.043,
+            2.073
+          ],
+          "preallocated_submission": [
+            3.545,
+            3.545,
+            3.575,
+            3.505,
+            3.516,
+            3.545
+          ],
+          "runner_entry": [
+            13.731,
+            13.571,
+            13.55,
+            13.59,
+            13.65,
+            13.541
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnRelu_Relu_Relu"
+            ],
+            "task_us_per_call": [
+              [
+                12.639,
+                3.219
+              ],
+              [
+                13.264,
+                3.175
+              ],
+              [
+                13.01,
+                3.293
+              ],
+              [
+                14.893,
+                3.993
+              ],
+              [
+                13.118,
+                3.335
+              ],
+              [
+                12.972,
+                2.701
+              ]
+            ],
+            "median_summed_task_us": 16.371000000000002
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "fused_add_relu_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                68.444
+              ],
+              [
+                66.487
+              ],
+              [
+                67.806
+              ],
+              [
+                66.249
+              ],
+              [
+                65.711
+              ],
+              [
+                67.276
+              ]
+            ],
+            "median_summed_task_us": 66.88149999999999
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 3\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 58\n\tAivector Usage Rate(%)         : 32\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 14\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 58\n\tAicube Usage Rate(%)           : 0"
+        }
+      },
+      "ffn": {
+        "input_shapes": [
+          [
+            128,
+            256
+          ],
+          [
+            256,
+            1024
+          ],
+          [
+            1024
+          ],
+          [
+            1024,
+            256
+          ],
+          [
+            256
+          ]
+        ],
+        "input_strides": [
+          [
+            256,
+            1
+          ],
+          [
+            1024,
+            1
+          ],
+          [
+            1
+          ],
+          [
+            256,
+            1
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": false,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 8,
+          "compiled_calls": 3106,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "ascend",
+          "execution_backend": "tvm_ffi",
+          "node_names": [
+            "matmul",
+            "add",
+            "gelu",
+            "matmul_1",
+            "add_1",
+            "add_2"
+          ],
+          "targets": [
+            "_operator.matmul",
+            "_operator.add",
+            "torch._C._nn.gelu",
+            "_operator.matmul",
+            "_operator.add",
+            "_operator.add"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "matmul",
+          "cast",
+          "add",
+          "gelu",
+          "matmul1",
+          "cast1",
+          "add1",
+          "add2"
+        ],
+        "adapters": [
+          "TVMFFIKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.03336299955844879,
+                0.03330500051379204,
+                0.032997000962495804,
+                0.033139001578092575,
+                0.03228500112891197,
+                0.03232700005173683
+              ],
+              "wall_ms": [
+                0.041102000977844,
+                0.0409809872508049,
+                0.040511018596589565,
+                0.040620972868055105,
+                0.04070095019415021,
+                0.04025001544505358
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.032599443211743566,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.020953403478634315,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.03306800127029419,
+              "median_wall_ms": 0.04066096153110266
+            },
+            "compiled": {
+              "event_ms": [
+                0.08693300187587738,
+                0.08596599847078323,
+                0.08652599900960922,
+                0.08606400340795517,
+                0.09096299856901169,
+                0.09069199860095978
+              ],
+              "wall_ms": [
+                0.0925580388866365,
+                0.0926380162127316,
+                0.09264895925298333,
+                0.09295903146266937,
+                0.09864801540970802,
+                0.09941903408616781
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.057615921603599594,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.07392995498822255,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.0867295004427433,
+              "median_wall_ms": 0.09280399535782635
+            }
+          },
+          "eager_over_compiled": {
+            "event": null,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            6.299,
+            6.409,
+            6.45,
+            6.39,
+            6.41,
+            6.45
+          ],
+          "fresh_outputs": [
+            16.775,
+            16.825,
+            16.845,
+            16.825,
+            16.855,
+            16.776
+          ],
+          "preallocated_submission": [
+            29.695,
+            29.584,
+            29.584,
+            29.434,
+            29.474,
+            28.813
+          ],
+          "runner_entry": [
+            13.29,
+            13.29,
+            13.18,
+            13.179,
+            13.16,
+            13.129
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnMatmul_MatMulV3Common_MatMulV3",
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnGeluV2_GeluV2_GeluV2",
+              "aclnnMatmul_MatMulV3Common_MatMulV3",
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnAdd_AddAiCore_Add"
+            ],
+            "task_us_per_call": [
+              [
+                3.014,
+                2.99,
+                3.565,
+                3.624,
+                2.738,
+                2.074
+              ],
+              [
+                2.945,
+                3.451,
+                3.111,
+                3.981,
+                2.794,
+                3.117
+              ],
+              [
+                3.072,
+                3.473,
+                3.771,
+                3.714,
+                3.182,
+                2.25
+              ],
+              [
+                3.0,
+                3.037,
+                2.745,
+                4.075,
+                2.795,
+                2.5
+              ],
+              [
+                3.165,
+                4.299,
+                3.652,
+                3.791,
+                2.77,
+                1.928
+              ],
+              [
+                2.831,
+                3.92,
+                3.802,
+                3.676,
+                2.746,
+                2.431
+              ]
+            ],
+            "median_summed_task_us": 19.4025
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "matmul_kernel",
+              "cast_kernel",
+              "add_kernel",
+              "gelu_kernel",
+              "matmul1_kernel",
+              "cast1_kernel",
+              "add1_kernel",
+              "add2_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                3.935,
+                3.932,
+                3.976,
+                17.738,
+                4.694,
+                2.078,
+                2.331,
+                2.09
+              ],
+              [
+                3.916,
+                3.824,
+                4.085,
+                17.792,
+                4.779,
+                2.149,
+                2.413,
+                2.095
+              ],
+              [
+                3.99,
+                3.889,
+                3.885,
+                17.854,
+                4.831,
+                2.222,
+                2.196,
+                2.193
+              ],
+              [
+                3.979,
+                3.891,
+                4.014,
+                17.779,
+                4.636,
+                2.08,
+                2.41,
+                2.135
+              ],
+              [
+                4.042,
+                3.903,
+                3.903,
+                17.709,
+                4.715,
+                2.15,
+                2.243,
+                2.214
+              ],
+              [
+                3.91,
+                3.826,
+                3.909,
+                17.759,
+                4.718,
+                2.12,
+                2.346,
+                2.064
+              ]
+            ],
+            "median_summed_task_us": 40.9015
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 0\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 1\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 0\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 2\n\tAicube Usage Rate(%)           : 0"
+        }
+      }
+    },
+    "pto": {
+      "transpose_add": {
+        "input_shapes": [
+          [
+            1024,
+            1024
+          ],
+          [
+            1024
+          ]
+        ],
+        "input_strides": [
+          [
+            1,
+            1024
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": false,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 1,
+          "compiled_calls": 2706,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "pto",
+          "execution_backend": "pto",
+          "node_names": [
+            "add"
+          ],
+          "targets": [
+            "torch._VariableFunctionsClass.add"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "add"
+        ],
+        "adapters": [
+          "PTOKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.013268999755382538,
+                0.013182999566197395,
+                0.013201000168919563,
+                0.013166000135242939,
+                0.013245999813079834,
+                0.013255000114440918
+              ],
+              "wall_ms": [
+                0.02597901038825512,
+                0.026449968572705984,
+                0.02599897561594844,
+                0.026258989237248898,
+                0.026619993150234222,
+                0.026919995434582233
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": true,
+                  "relative_range": 0.007789134511264295,
+                  "reason": "valid"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.03570493841748451,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.013223499990999699,
+              "median_wall_ms": 0.02635447890497744
+            },
+            "compiled": {
+              "event_ms": [
+                0.11359699815511703,
+                0.06055599823594093,
+                0.060194000601768494,
+                0.06021299958229065,
+                0.06031600013375282,
+                0.06021500006318092
+              ],
+              "wall_ms": [
+                0.11571397772058845,
+                0.11395104229450226,
+                0.11404097313061357,
+                0.11375104077160358,
+                0.11394103057682514,
+                0.11365098180249333
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.8861288376615842,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": true,
+                  "relative_range": 0.018105025700125357,
+                  "reason": "valid"
+                }
+              },
+              "median_event_ms": 0.06026550009846687,
+              "median_wall_ms": 0.1139460364356637
+            }
+          },
+          "eager_over_compiled": {
+            "event": null,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            6.049,
+            6.039,
+            5.999,
+            6.029,
+            5.999,
+            6.009
+          ],
+          "fresh_outputs": [
+            2.133,
+            2.123,
+            2.103,
+            2.103,
+            2.103,
+            2.113
+          ],
+          "preallocated_submission": [
+            7.591,
+            7.511,
+            7.511,
+            7.491,
+            7.381,
+            7.351
+          ],
+          "runner_entry": [
+            14.161,
+            13.901,
+            13.871,
+            13.881,
+            13.901,
+            13.811
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnAdd_AddAiCore_Add"
+            ],
+            "task_us_per_call": [
+              [
+                13.142
+              ],
+              [
+                13.887
+              ],
+              [
+                13.056
+              ],
+              [
+                12.837
+              ],
+              [
+                12.555
+              ],
+              [
+                12.971
+              ]
+            ],
+            "median_summed_task_us": 13.0135
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "add_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                59.762
+              ],
+              [
+                60.15
+              ],
+              [
+                60.689
+              ],
+              [
+                59.88
+              ],
+              [
+                60.504
+              ],
+              [
+                60.117
+              ]
+            ],
+            "median_summed_task_us": 60.1335
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):373\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 5\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):375\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 23\n\tAivector Usage Rate(%)         : 13\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 3\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 23\n\tAicube Usage Rate(%)           : 0"
+        }
+      },
+      "transpose_add_relu": {
+        "input_shapes": [
+          [
+            1024,
+            1024
+          ],
+          [
+            1024
+          ]
+        ],
+        "input_strides": [
+          [
+            1,
+            1024
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": true,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 1,
+          "compiled_calls": 2628,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "pto",
+          "execution_backend": "pto",
+          "node_names": [
+            "add",
+            "relu"
+          ],
+          "targets": [
+            "_operator.add",
+            "torch._VariableFunctionsClass.relu"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "fused_add_relu"
+        ],
+        "adapters": [
+          "PTOKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.020515000447630882,
+                0.016047000885009766,
+                0.016033999621868134,
+                0.01602800004184246,
+                0.01595200039446354,
+                0.01600099913775921
+              ],
+              "wall_ms": [
+                0.03515300340950489,
+                0.03017496783286333,
+                0.03020500298589468,
+                0.03011501394212246,
+                0.026730005629360676,
+                0.030044990126043558
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.2846360240176772,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.2794161660748387,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.016030999831855297,
+              "median_wall_ms": 0.030144990887492895
+            },
+            "compiled": {
+              "event_ms": [
+                0.1852249950170517,
+                0.06042199954390526,
+                0.060350000858306885,
+                0.06038599833846092,
+                0.06069499999284744,
+                0.060545001178979874
+              ],
+              "wall_ms": [
+                0.11391099542379379,
+                0.11363998055458069,
+                0.11578400153666735,
+                0.11490302858874202,
+                0.11559296399354935,
+                0.11436099885031581
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 2.064612554043763,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": true,
+                  "relative_range": 0.018703509713546968,
+                  "reason": "valid"
+                }
+              },
+              "median_event_ms": 0.060483500361442566,
+              "median_wall_ms": 0.11463201371952891
+            }
+          },
+          "eager_over_compiled": {
+            "event": null,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            6.32,
+            6.209,
+            6.199,
+            6.19,
+            6.14,
+            8.793
+          ],
+          "fresh_outputs": [
+            2.173,
+            2.143,
+            2.143,
+            2.143,
+            2.143,
+            2.143
+          ],
+          "preallocated_submission": [
+            7.701,
+            7.661,
+            7.712,
+            7.672,
+            7.581,
+            7.551
+          ],
+          "runner_entry": [
+            14.402,
+            14.252,
+            14.252,
+            14.252,
+            14.292,
+            14.242
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnRelu_Relu_Relu"
+            ],
+            "task_us_per_call": [
+              [
+                13.528,
+                2.727
+              ],
+              [
+                12.385,
+                3.024
+              ],
+              [
+                13.004,
+                2.716
+              ],
+              [
+                12.853,
+                4.773
+              ],
+              [
+                14.187,
+                2.34
+              ],
+              [
+                13.492,
+                2.759
+              ]
+            ],
+            "median_summed_task_us": 16.253
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "fused_add_relu_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                60.351
+              ],
+              [
+                60.444
+              ],
+              [
+                61.219
+              ],
+              [
+                60.88
+              ],
+              [
+                61.473
+              ],
+              [
+                60.254
+              ]
+            ],
+            "median_summed_task_us": 60.662000000000006
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):375\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 1\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):375\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 17\n\tAivector Usage Rate(%)         : 9\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 2\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 17\n\tAicube Usage Rate(%)           : 0"
+        }
+      },
+      "ffn": {
+        "input_shapes": [
+          [
+            128,
+            256
+          ],
+          [
+            256,
+            1024
+          ],
+          [
+            1024
+          ],
+          [
+            1024,
+            256
+          ],
+          [
+            256
+          ]
+        ],
+        "input_strides": [
+          [
+            256,
+            1
+          ],
+          [
+            1024,
+            1
+          ],
+          [
+            1
+          ],
+          [
+            256,
+            1
+          ],
+          [
+            1
+          ]
+        ],
+        "forced_fusion_candidate": false,
+        "partition": {
+          "name": "tilelang_partition_0",
+          "compiled": true,
+          "kernel_count": 8,
+          "compiled_calls": 2539,
+          "fallback_calls": 0,
+          "fallback_reason": null,
+          "fusion_decision": null,
+          "target_backend": "pto",
+          "execution_backend": "pto",
+          "node_names": [
+            "matmul",
+            "add",
+            "gelu",
+            "matmul_1",
+            "add_1",
+            "add_2"
+          ],
+          "targets": [
+            "_operator.matmul",
+            "_operator.add",
+            "torch._C._nn.gelu",
+            "_operator.matmul",
+            "_operator.add",
+            "_operator.add"
+          ]
+        },
+        "native_fx_nodes": 0,
+        "kernel_symbols": [
+          "matmul",
+          "cast",
+          "add",
+          "gelu",
+          "matmul1",
+          "cast1",
+          "add1",
+          "add2"
+        ],
+        "adapters": [
+          "PTOKernelAdapter"
+        ],
+        "timing": {
+          "variants": {
+            "eager": {
+              "event_ms": [
+                0.03551800176501274,
+                0.033250998705625534,
+                0.03291099891066551,
+                0.03268900141119957,
+                0.032311998307704926,
+                0.032294001430273056
+              ],
+              "wall_ms": [
+                0.0432950328104198,
+                0.042042986024171114,
+                0.041531980969011784,
+                0.03972998820245266,
+                0.040109967812895775,
+                0.039969978388398886
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": false,
+                  "relative_range": 0.09829269265003635,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                },
+                "wall": {
+                  "valid": false,
+                  "relative_range": 0.0873336479875203,
+                  "reason": "missing, non-finite, or more than 2% variability"
+                }
+              },
+              "median_event_ms": 0.03280000016093254,
+              "median_wall_ms": 0.04082097439095378
+            },
+            "compiled": {
+              "event_ms": [
+                0.1188730001449585,
+                0.11675400286912918,
+                0.11704900115728378,
+                0.1186090037226677,
+                0.11881399899721146,
+                0.1190129965543747
+              ],
+              "wall_ms": [
+                0.12524699559435248,
+                0.12453703675419092,
+                0.12561900075525045,
+                0.12412597425282001,
+                0.1248269691132009,
+                0.12549798702821136
+              ],
+              "timing_validity": {
+                "event": {
+                  "valid": true,
+                  "relative_range": 0.019029273990867363,
+                  "reason": "valid"
+                },
+                "wall": {
+                  "valid": true,
+                  "relative_range": 0.011940679264044497,
+                  "reason": "valid"
+                }
+              },
+              "median_event_ms": 0.11871150135993958,
+              "median_wall_ms": 0.1250369823537767
+            }
+          },
+          "eager_over_compiled": {
+            "event": null,
+            "wall": null
+          }
+        },
+        "timing_protocol": {
+          "rounds": 6,
+          "variant_order": "reversed on alternating rounds",
+          "cache_flush": false,
+          "event_boundary": "current NPU stream around one call, including gaps between kernel launches",
+          "event_warmup_calls": 10,
+          "event_samples_per_round": 101,
+          "wall_boundary": "host elapsed time for one call through device synchronization",
+          "wall_warmup_ms": 10,
+          "wall_repeat_budget_ms": 30,
+          "round_statistic": "median",
+          "max_relative_range": 0.02,
+          "speedup_statistic": "median of paired latency ratios with stable timings and consistent direction"
+        },
+        "isolated_host_us": {
+          "partition_signature": [
+            6.52,
+            6.489,
+            6.469,
+            6.459,
+            6.47,
+            6.46
+          ],
+          "fresh_outputs": [
+            16.806,
+            16.815,
+            16.775,
+            16.815,
+            16.835,
+            16.795
+          ],
+          "preallocated_submission": [
+            61.092,
+            60.471,
+            60.11,
+            60.07,
+            60.1,
+            59.289
+          ],
+          "runner_entry": [
+            13.2,
+            13.18,
+            13.169,
+            13.119,
+            13.089,
+            13.099
+          ]
+        },
+        "device_profile": {
+          "eager": {
+            "names_in_launch_order": [
+              "aclnnMatmul_MatMulV3Common_MatMulV3",
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnGeluV2_GeluV2_GeluV2",
+              "aclnnMatmul_MatMulV3Common_MatMulV3",
+              "aclnnAdd_AddAiCore_Add",
+              "aclnnAdd_AddAiCore_Add"
+            ],
+            "task_us_per_call": [
+              [
+                3.126,
+                3.304,
+                2.756,
+                3.923,
+                2.697,
+                2.071
+              ],
+              [
+                3.456,
+                3.055,
+                3.234,
+                3.763,
+                2.754,
+                1.937
+              ],
+              [
+                3.106,
+                3.03,
+                2.828,
+                3.822,
+                2.748,
+                1.998
+              ],
+              [
+                3.55,
+                2.772,
+                2.98,
+                3.904,
+                2.692,
+                1.915
+              ],
+              [
+                3.153,
+                3.87,
+                2.836,
+                3.874,
+                2.789,
+                1.951
+              ],
+              [
+                3.552,
+                3.202,
+                3.442,
+                3.899,
+                3.187,
+                1.966
+              ]
+            ],
+            "median_summed_task_us": 18.038
+          },
+          "compiled": {
+            "names_in_launch_order": [
+              "matmul_kernel",
+              "cast_kernel",
+              "add_kernel",
+              "gelu_kernel",
+              "matmul1_kernel",
+              "cast1_kernel",
+              "add1_kernel",
+              "add2_kernel"
+            ],
+            "task_us_per_call": [
+              [
+                3.941,
+                3.999,
+                3.654,
+                6.628,
+                5.499,
+                1.997,
+                2.235,
+                2.29
+              ],
+              [
+                4.055,
+                4.084,
+                3.805,
+                6.625,
+                5.514,
+                2.016,
+                2.234,
+                2.329
+              ],
+              [
+                4.074,
+                3.987,
+                3.872,
+                6.653,
+                5.504,
+                2.083,
+                2.311,
+                2.161
+              ],
+              [
+                3.918,
+                4.151,
+                3.794,
+                6.719,
+                5.367,
+                1.988,
+                2.345,
+                2.133
+              ],
+              [
+                3.895,
+                4.055,
+                3.67,
+                6.732,
+                5.354,
+                2.039,
+                2.329,
+                2.247
+              ],
+              [
+                4.102,
+                4.215,
+                3.633,
+                6.57,
+                5.509,
+                2.011,
+                2.259,
+                2.31
+              ]
+            ],
+            "median_summed_task_us": 30.512
+          }
+        },
+        "device_before": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):375\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 2\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        },
+        "device_after": {
+          "proc-mem": "NPU ID                         : 5\n\tProcess id:3600353 Process name:python            Process memory(MB):377\n\tGet pid name failed.\n\tProcess id:1658906 Process name:                  Process memory(MB):1103",
+          "usages": "NPU ID                         : 5\n\tDDR Capacity(MB)               : 0\n\tDDR Usage Rate(%)              : 0\n\tDDR Hugepages Total(page)      : 0\n\tDDR Hugepages Usage Rate(%)    : 0\n\tHBM Capacity(MB)               : 114688\n\tHBM Usage Rate(%)              : 5\n\tAicore Usage Rate(%)           : 0\n\tAivector Usage Rate(%)         : 0\n\tAicpu Usage Rate(%)            : 0\n\tCtrlcpu Usage Rate(%)          : 1\n\tDDR Bandwidth Usage Rate(%)    : 0\n\tHBM Bandwidth Usage Rate(%)    : 0\n\tNPU Utilization(%)             : 0\n\tAicube Usage Rate(%)           : 0"
+        }
+      }
+    }
+  },
+  "source_revision": "331ddd709bd68eacb656d22fd26c22baad6a60d8"
+}

@@ -12,14 +12,19 @@ import threading
 
 import torch
 from torch import fx
+from torch._guards import CompileContext
+from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, function_name, has_default_matmul_output, is_plain_rms_norm, native_function_reason, rms_norm_argument_reason,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
+    rms_norm_argument_reason, transpose_view_input,
 )
+from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
@@ -91,7 +96,7 @@ def _expand_rms_norm_modules(gm):
         if node.op != "call_module":
             continue
         module = gm.get_submodule(node.target)
-        if not is_plain_rms_norm(module) or rms_norm_argument_reason(module.normalized_shape, module.eps) is not None:
+        if not is_plain_module(module, torch.nn.RMSNorm) or rms_norm_argument_reason(module.normalized_shape, module.eps) is not None:
             continue
         value = node.args[0] if node.args else node.kwargs["x"]
         weight = None
@@ -104,10 +109,20 @@ def _expand_rms_norm_modules(gm):
         node.kwargs = {}
 
 
-def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
+def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
     if _has_forward_hooks(gm):
         return True
+    placeholders = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
+    proven_views = set()
     for node in gm.graph.nodes:
+        source = transpose_view_input(node)
+        if source is not None:
+            # A .t() method on an unknown object can run user code. Only a
+            # known Tensor or a prior proven view may bypass the alias gate.
+            if source not in proven_views and not is_plain_tensor(example_value(source, placeholders)):
+                return True
+            proven_views.add(node)
+            continue
         if node.op == "call_method":
             name = str(node.target)
             if (name.endswith("_") and not name.startswith("__")) or name in _ALIAS_METHODS or name == "__setitem__":
@@ -118,7 +133,9 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
             module = gm.get_submodule(str(node.target))
             # An opaque module may mutate its inputs or internal state. Keep
             # it in its original graph instead of moving partitions across it.
-            if (type(module) not in _MODULE_TYPES and not is_plain_rms_norm(module)) or getattr(module, "inplace", False):
+            if type(module) not in _MODULE_TYPES and not is_plain_module(module, torch.nn.RMSNorm, torch.nn.GELU):
+                return True
+            if getattr(module, "inplace", False):
                 return True
         elif node.op == "call_function":
             if _is_dtype_query(node):
@@ -164,9 +181,35 @@ def _has_unsafe_effects(gm: fx.GraphModule) -> bool:
 
 class _SupportedOperators(OperatorSupportBase):
     def __init__(self, placeholders=None):
-        self.placeholders = placeholders
+        self.placeholders = placeholders if placeholders is not None else {}
+
+    def view_input_reason(self, submodules, node):
+        source = transpose_view_input(node)
+        for operand in node.all_input_nodes:
+            value = example_value(operand, self.placeholders)
+            if source is not None and value is not None and not is_plain_tensor(value):
+                return "Matrix transpose views require a standard Torch tensor"
+            if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
+                continue
+            offset = value.storage_offset()
+            if type(offset) is not int:
+                return "Ascend graph inputs require a static storage offset"
+            if source is not None:
+                if (value.ndim != 2 or any(type(size) is not int or size <= 1 for size in value.shape)
+                        or offset or not (has_compact_strides(value) or is_dense_transpose(value))):
+                    return "Matrix transpose views require a non-degenerate zero-offset dense matrix"
+                continue
+            if offset and not accepts_offset_input(node, submodules):
+                return "Nonzero storage offset requires a read-only elementwise input"
+            if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
+                return "Dense 2D transpose inputs require add or out-of-place ReLU"
+        return None
 
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
+        if self.view_input_reason(submodules, node) is not None:
+            return False
+        if transpose_view_input(node) is not None:
+            return True
         name = str(node.target) if node.op == "call_method" else function_name(node.target)
         if name in GEMM_NAMES and not has_default_matmul_output(node):
             return False
@@ -195,7 +238,10 @@ class _SupportedOperators(OperatorSupportBase):
                 return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
             return node.target in _METHOD_NAMES
         if node.op == "call_module":
-            return type(submodules[node.target]) in _MODULE_TYPES
+            module = submodules[node.target]
+            if type(module) is torch.nn.GELU:
+                return is_plain_module(module, torch.nn.GELU) and gelu_partition_reason(node, self.placeholders, module) is None
+            return type(module) in _MODULE_TYPES
         if node.op != "call_function":
             return False
         if _is_dtype_query(node):
@@ -207,13 +253,22 @@ class _SupportedOperators(OperatorSupportBase):
         return name in FUNCTION_NAMES
 
 
-def _signature(args):
+def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
+    if transpose_views and not all(is_plain_tensor(value) for value in args):
+        # Unsupported tensor subclasses can override even shape/stride queries.
+        return ("unsupported matrix transpose operand", tuple(type(value) for value in args))
     result = [torch.is_grad_enabled()]
     for value in args:
         if isinstance(value, torch.Tensor):
-            result.append(
-                (tuple(value.shape), value.dtype, value.device, tuple(value.stride()), value.storage_offset(), value.requires_grad)
-            )
+            layout = value.layout
+            if layout == torch.strided:
+                # Kernels receive the logical data_ptr. Moving a slice within
+                # the same alignment class leaves its address arithmetic valid.
+                layout = (
+                    tuple(value.stride()), value.storage_offset() != 0, input_offset_alignment(value),
+                    _linear_storage_for_call(value, linear_storage_by_id),
+                )
+            result.append((tuple(value.shape), value.dtype, value.device, layout, value.is_neg(), value.requires_grad))
         else:
             result.append((type(value), repr(value)))
     return tuple(result)
@@ -225,17 +280,19 @@ class _CompiledPartition(torch.nn.Module):
         self.original = original
         self.config = config
         self.report = report
+        self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._signature = None
         self._runner = None
         self._compile_lock = threading.Lock()
 
     def _prepare(self, args):
         try:
-            validate_inputs(args)
+            validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config)
-            if self.config.partition_policy == "ordered" and baseline.kernel_count == 0:
-                raise UnsupportedGraphError("Ordered partition compiled to zero TileLang kernels")
+            baseline._check_device(args[0].device)
+            if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
+                raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
             # This region only constructs and compiles IR. Kernel execution,
             # including validation/profiling below, is outside this catch.
@@ -269,7 +326,9 @@ class _CompiledPartition(torch.nn.Module):
         return selected, None
 
     def forward(self, *args):
-        signature = _signature(args)
+        linear_storage_by_id = {}
+        signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
+        run_with_storage_formats = None
         with self._compile_lock:
             if signature != self._signature:
                 runner, fallback_reason = self._prepare(args)
@@ -283,19 +342,22 @@ class _CompiledPartition(torch.nn.Module):
                 self._signature = signature
             else:
                 runner = self._runner
+                run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
             if self.report.compiled:
                 self.report.compiled_calls += 1
             else:
                 self.report.fallback_calls += 1
+        if run_with_storage_formats is not None:
+            return run_with_storage_formats(args, linear_storage_by_id)
         return runner(*args)
 
 
-def _fallback(gm: fx.GraphModule, reason: str, report: GraphReport | None = None):
+def _fallback(original: Callable, reason: str, report: GraphReport | None = None):
     report = report if report is not None else GraphReport()
     report.fallback_reason = reason
 
     def run(*args):
-        return gm(*args)
+        return original(*args)
 
     run.graph_report = report
     return run
@@ -313,31 +375,50 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
         ordered = local_config.partition_policy == "ordered"
-        if ordered:
-            module_hooks = torch.nn.modules.module
-            unsafe = _has_forward_hooks(gm) or module_hooks._global_forward_hooks or module_hooks._global_forward_pre_hooks
-        else:
-            unsafe = _has_unsafe_effects(gm)
+        # Exported graphs retain their original compile ID. Only a graph from
+        # the active Dynamo callback has a synthetic root whose hooks we skip.
+        original = gm
+        active_compile_id = CompileContext.current_compile_id()
+        if active_compile_id is not None and gm.meta.get("dynamo_compile_id") is active_compile_id:
+            # The lazy forward calls gm(...) on its first execution.
+            _LazyGraphModule.force_recompile(gm)
+            original = gm.forward
+        unsafe = _has_forward_hooks(gm) if ordered else _has_unsafe_effects(gm, example_inputs)
         if unsafe:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph contains mutation, aliases, or opaque effects")
-            return _fallback(gm, "Graph contains mutation, aliases, or opaque effects")
+            return _fallback(original, "Graph contains mutation, aliases, or opaque effects")
         if not ordered and any(not isinstance(value, torch.Tensor) for value in example_inputs):
             if local_config.strict:
                 raise UnsupportedGraphError("Graph requires tensor-only static inputs")
-            return _fallback(gm, "Graph requires tensor-only static inputs")
+            return _fallback(original, "Graph requires tensor-only static inputs")
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
+        # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a
+        # transpose. NPU eager allocates canonical rows for both. Correct the
+        # planning facts so a later reduction can consume that fresh result.
+        submodules = dict(partitioned.named_modules())
+        for node in partitioned.graph.nodes:
+            source = transpose_view_input(node)
+            if source is not None:
+                matrix = example_value(source, placeholders)
+                if is_plain_tensor(matrix) and matrix.layout == torch.strided and matrix.ndim == 2:
+                    placeholders[node] = matrix.t()
+                continue
+            value = example_value(node, placeholders)
+            if (is_plain_tensor(value) and value.device.type == "npu" and is_dense_transpose(value)
+                    and accepts_transpose_input(node, submodules)):
+                placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
         support = _SupportedOperators(placeholders)
         report = GraphReport()
         if ordered:
             planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
-            partitions = partitioner.propose_partitions()
+            partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
             if partitions:
                 partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
             planned = {
@@ -347,7 +428,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if not planned:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")
-            return _fallback(gm, "Graph has no supported Ascend partitions", report)
+            return _fallback(original, "Graph has no supported Ascend partitions", report)
         for name, (node_names, targets) in planned.items():
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
                                      node_names=node_names, targets=targets)
@@ -355,6 +436,13 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status))
 
         def run(*args):
+            # A global hook can also be registered after this graph was cached.
+            if has_global_forward_hooks():
+                if local_config.strict:
+                    raise UnsupportedGraphError("Graph execution with global forward hooks requires Torch")
+                report.fallback_reason = "Graph contains global forward hooks"
+                return original(*args)
+            report.fallback_reason = None
             return partitioned(*args)
 
         run.graph_report = report

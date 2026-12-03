@@ -10,7 +10,11 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
-from .fx_ops import GEMM_NAMES, function_name, gemm_shape_reason, matmul_args, native_function_reason
+from .fx_ops import (
+    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason,
+    softmax_args, transpose_view_input,
+)
+from .layout import has_compact_strides, is_dense_transpose
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
@@ -34,10 +38,6 @@ def target_name(node: fx.Node) -> str:
     return f"{target.__module__}.{target.__qualname__}" if hasattr(target, "__qualname__") else str(target)
 
 
-def _metadata(node, placeholders):
-    return node.meta.get("example_value", node.meta.get("val", placeholders.get(node)))
-
-
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
     target = node.target
     if node.op == "call_function":
@@ -47,7 +47,11 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         name = function_name(target)
     elif node.op == "call_module":
         module = submodules[target]
-        name = "softmax" if type(module) is torch.nn.Softmax else "relu"
+        name = type(module).__name__.lower()
+        if type(module) is torch.nn.GELU:
+            reason = gelu_partition_reason(node, placeholders, module)
+            if reason is not None:
+                return reason
     else:
         name = str(target)
         if name.endswith("_") and not name.startswith("__"):
@@ -60,9 +64,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 or (node.op == "call_module" and getattr(submodules[target], "inplace", False))):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
-        return "native operator outside the TileLang capability set"
+        return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
+    view = transpose_view_input(node)
     if (
-        (not node.args and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "rms_norm"})
+        (not node.args and view is None and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"
@@ -72,21 +77,25 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return "unused result retained in original order"
 
     operands = matmul_args(node) if name in GEMM_NAMES else node.all_input_nodes
-    inputs = [_metadata(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
-    output = _metadata(node, placeholders)
+    inputs = [example_value(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
+    output = example_value(node, placeholders)
     if not inputs or not all(isinstance(value, torch.Tensor) for value in (*inputs, output)):
         return "missing static tensor signature or non-tensor operand"
     if any(type(dim) is not int for value in (*inputs, output) for dim in value.shape):
         return "symbolic tensor dimensions are outside the static capability set"
     try:
-        validate_inputs([*inputs, output])
+        validate_inputs([*inputs, output], allow_storage_offset=True, allow_transpose=True)
     except UnsupportedGraphError as error:
         return str(error)
 
+    if view is not None:
+        return None
+    if output.storage_offset() != 0:
+        return "TileLang kernels require fresh zero-offset outputs"
     if name in _CAST_METHODS and inputs[0].dtype == output.dtype:
         return "same-dtype conversion may return the input"
-    if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.promote_types(inputs[0].dtype, inputs[1].dtype):
-        return "native scalar-tensor dtype promotion differs from TileLang tensor promotion"
+    if name in _BINARY_ARITHMETIC and len(inputs) == 2 and output.dtype != torch.result_type(*inputs):
+        return "output dtype differs from Torch tensor promotion"
     if name in GEMM_NAMES:
         lhs, rhs = inputs
         batched = name == "bmm"
@@ -101,10 +110,11 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 return reason
     if name in _REDUCTIONS:
         x = inputs[0]
-        if name == "softmax" and len(node.args) > 2:
-            return "native softmax with additional positional arguments"
-        if node.op == "call_module":
-            dim = submodules[target].dim
+        if name == "softmax":
+            if len(node.args) > 2:
+                return "native softmax with additional positional arguments"
+            # Ordered regions admit only explicit dimensions.
+            dim = softmax_args(node, submodules[target] if node.op == "call_module" else None).dim
         else:
             dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
         if isinstance(dim, (tuple, list)) and len(dim) == 1:
@@ -119,11 +129,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
 
     # The runner allocates fresh dense outputs. Even contiguous singleton axes
     # may have observable noncanonical strides (e.g. from an input view).
-    stride = 1
-    for extent, actual in zip(reversed(output.shape), reversed(output.stride())):
-        if actual != stride:
-            return "output stride differs from TileLang's contiguous allocation"
-        stride *= extent
+    if not has_compact_strides(output) and not (is_dense_transpose(output) and any(is_dense_transpose(arg) for arg in inputs)):
+        return "output stride differs from TileLang's contiguous allocation"
     return None
 
 
@@ -146,9 +153,11 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
         if region:
             # An opaque operator's fake dtype may differ from its runtime
             # dtype. A cast-only region could then be an alias with no kernel.
-            if all(n.op == "call_method" and n.target in _CAST_METHODS for n in region):
-                for cast in region:
-                    report.native_nodes.append(NativeNodeReport(cast.name, target_name(cast), "standalone dtype conversions stay native"))
+            if all(transpose_view_input(n) is not None or (n.op == "call_method" and n.target in _CAST_METHODS) for n in region):
+                for n in region:
+                    boundary = ("standalone matrix views stay native" if transpose_view_input(n) is not None
+                                else "standalone dtype conversions stay native")
+                    report.native_nodes.append(NativeNodeReport(n.name, target_name(n), boundary))
             else:
                 regions.append(region)
             region = []

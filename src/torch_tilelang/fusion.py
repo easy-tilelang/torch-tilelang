@@ -21,6 +21,7 @@ from tvm import relax, tirx
 
 from .compat.profiler import measure as _measure
 from .errors import MeasurementUnavailableError
+from .layout import is_transpose_view_call
 
 
 class GraphValidationError(RuntimeError):
@@ -94,6 +95,8 @@ def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
                 for binding in block.bindings:
                     env[binding.var] = evaluate(binding.value)
             return evaluate(expr.body)
+        if is_transpose_view_call(expr):
+            return evaluate(expr.args[1])
         if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op) and expr.op.name == "relax.call_tir":
             dependencies, _ = _pytree.tree_flatten(evaluate(expr.args[1]))
             reduced = reductions.get(expr.args[0], False) or any(dependencies)
@@ -109,7 +112,14 @@ def _snapshot(value):
     return _pytree.tree_map(lambda leaf: leaf.detach().clone() if isinstance(leaf, torch.Tensor) else leaf, value)
 
 
-def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_reductions=None):
+def _storage_groups(inputs, outputs):
+    """Give tensors sharing storage the same index, including graph inputs."""
+    storages = {}
+    return tuple(storages.setdefault(value.untyped_storage(), len(storages))
+                 for value in _pytree.tree_leaves((inputs, outputs)) if isinstance(value, torch.Tensor))
+
+
+def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_reductions=None, expected_layouts=None):
     actual_leaves, actual_spec = _pytree.tree_flatten(actual)
     expected_leaves, expected_spec = _pytree.tree_flatten(expected)
     if actual_spec != expected_spec:
@@ -120,6 +130,8 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
         if isinstance(reference, torch.Tensor):
             if not isinstance(value, torch.Tensor):
                 raise GraphValidationError(f"Output {index} is not a Tensor")
+            if expected_layouts is not None and (value.stride(), value.storage_offset()) != expected_layouts[index]:
+                raise GraphValidationError(f"Compiled graph changed the strides or storage offset of output {index}")
             reduced = bool(output_reductions[index]) if output_reductions is not None else reduction
             tolerances = {
                 torch.float32: (1e-4, 1e-4 if reduced else 1e-5),
@@ -139,20 +151,32 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None) -> None:
+def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None, check_aliases: bool = False) -> None:
     """Check a pure inference runner on real inputs, before accepting it.
 
     Runtime/device errors intentionally escape. Only numerical or output-contract
     mismatches become GraphValidationError, which permits a safe eager fallback.
     """
     with torch.no_grad():
-        expected = _snapshot(reference(*inputs))
+        expected = reference(*inputs)
+        check_aliases = check_aliases or getattr(runner, "has_transpose_views", False)
+        aliases = _storage_groups(inputs, expected) if check_aliases else None
+        layouts = None
+        if check_aliases or getattr(runner, "has_transposed_inputs", False):
+            # Cloning for the numerical check can normalize a view. Capture
+            # its visible layout from eager before taking that snapshot.
+            layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
+                       for v in _pytree.tree_leaves(expected)]
+        expected = _snapshot(expected)
         actual = runner(*inputs)
+        if check_aliases and _storage_groups(inputs, actual) != aliases:
+            raise GraphValidationError("Compiled graph changed output storage aliasing")
         _assert_outputs_close(
             actual,
             expected,
             reduction=bool(getattr(runner, "has_reduction", False)),
             output_reductions=getattr(runner, "output_reductions", None),
+            expected_layouts=layouts,
         )
 
 
@@ -204,7 +228,7 @@ def select_fusion(
     reference = baseline if reference is None else reference
     validate_runner(baseline, reference, example_inputs, config=config)
     try:
-        validate_runner(candidate, reference, example_inputs, config=config)
+        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=getattr(baseline, "has_transpose_views", False))
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
 

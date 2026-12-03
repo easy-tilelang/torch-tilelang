@@ -12,9 +12,10 @@ import math
 from tilelang import tvm
 from tvm import s_tir, tirx
 
+from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-_SCALAR_INTRINSICS = tuple(tvm.ir.Op.get(name) for name in ("tirx.exp", "tirx.sqrt", "tirx.rsqrt"))
+_SCALAR_INTRINSICS = tuple(tvm.ir.Op.get(name) for name in ("tirx.exp", "tirx.sqrt", "tirx.rsqrt", "tirx.fabs"))
 
 
 class ElementwiseScheduleError(ValueError):
@@ -203,7 +204,8 @@ def _validate_unscheduled_structure(func: tirx.PrimFunc, output: tirx.Buffer) ->
         raise ElementwiseScheduleError("Expected exactly one complete output writer")
 
 
-def _inline_producers(func: tirx.PrimFunc, output: tirx.Buffer) -> tirx.PrimFunc:
+def _prepare_elementwise(func: tirx.PrimFunc, output: tirx.Buffer) -> tirx.PrimFunc:
+    """Inline the logical computation, then express accesses in physical axes."""
     blocks = _blocks(func)
     if not blocks:
         raise ElementwiseScheduleError("Expected unscheduled scalar TIR blocks")
@@ -214,11 +216,30 @@ def _inline_producers(func: tirx.PrimFunc, output: tirx.Buffer) -> tirx.PrimFunc
             raise ElementwiseScheduleError("Expected a pure scalar store in every injective block")
     schedule = s_tir.Schedule(func)
     for block in blocks:
-        if not block.body.buffer.same_as(output):
+        if block.body.buffer.same_as(output):
+            output_block = block.name_hint
+        else:
             try:
                 schedule.compute_inline(schedule.get_sblock(block.name_hint))
             except tvm.error.TVMError as error:
                 raise ElementwiseScheduleError(f"Cannot inline injective producer {block.name_hint}") from error
+    if func.attrs is not None and TIR_TRANSPOSE_ATTR in func.attrs:
+        # The runner passes a zero-copy (N, M) compact alias of a logical
+        # (M, N) transposed tensor. TransformLayout rewrites every access
+        # (i, j) -> (j, i) and the ABI shape together. The existing lane
+        # proof consequently sees the actual contiguous direction.
+        writer = schedule.get_sblock(output_block)
+        for index in sorted(set(map(int, func.attrs[TIR_TRANSPOSE_ATTR]))):
+            if not 0 <= index < len(func.params):
+                raise ElementwiseScheduleError("Transposed buffer index is outside the kernel ABI")
+            current = schedule.mod["main"]
+            buffer = current.buffer_map[current.params[index]]
+            if len(buffer.shape) != 2:
+                raise ElementwiseScheduleError("Only rank-two buffers can use the transpose layout")
+            try:
+                schedule.transform_layout(writer, buffer, lambda i, j: (j, i))
+            except (AssertionError, ValueError, tvm.error.TVMError) as error:
+                raise ElementwiseScheduleError(f"Cannot transpose the layout of {buffer.name}") from error
     return schedule.mod["main"]
 
 
@@ -318,7 +339,7 @@ def _validate_scalar(expression, coordinates, shape, inputs):
             or len(node.args) != 1
             or str(node.args[0].dtype) not in _FLOAT_DTYPES
         ):
-            errors.append("Only unary floating exp/sqrt/rsqrt intrinsics are supported")
+            errors.append("Only unary floating exp/sqrt/rsqrt/fabs intrinsics are supported")
             return
         if isinstance(node, tirx.Var) and node not in allowed_vars:
             # Buffer data Vars are visited through Buffer metadata, not through
@@ -355,7 +376,7 @@ def _vector_width(expression, coordinates, shape, tile_size, threads, config):
     """
     requested = int(getattr(config, "vector_width", 0))
     if requested not in (0, 1, 4):
-        raise ElementwiseScheduleError("vector_width must be 0 (automatic), 1, or 4")
+        raise ValueError("vector_width must be 0 (automatic), 1, or 4")
     if requested == 1 or not shape or shape[-1] % 4 or tile_size % (threads * 4):
         return 1
     analyzer = tvm.arith.Analyzer()
@@ -435,10 +456,10 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     for buffer in buffers:
         static_shape(buffer)
     output = buffers[-1]
-    shape = static_shape(output)
     _validate_unscheduled_structure(func, output)
-    inlined = _inline_producers(func, output)
+    inlined = _prepare_elementwise(func, output)
     output = inlined.buffer_map[inlined.params[-1]]
+    shape = static_shape(output)
     inputs = [inlined.buffer_map[param] for param in inlined.params[:-1]]
     coordinates, expression = _scalar_output(inlined, output)
     _validate_scalar(expression, coordinates, shape, inputs)
@@ -448,8 +469,10 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     threads = int(getattr(config, "threads", 128))
     num_cores = int(getattr(config, "num_cores", 32))
     if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ElementwiseScheduleError("Positive tile_size/num_cores and 1..1024 threads are required")
+        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
+    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:
+        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))
     size = math.prod(shape)
     num_tiles = (size + tile_size - 1) // tile_size
     grid = min(num_cores, num_tiles)

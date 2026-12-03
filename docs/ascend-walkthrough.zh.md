@@ -30,7 +30,7 @@
 `torch-tilelang` 是一个 **PyTorch `torch.compile` 第三方后端**：
 
 - 把 Dynamo 捕获的 FX 图转换为 TVM Relax/TIR；
-- 对纯、静态、连续的 Ascend 推理图套用 Ascend 专用调度（elementwise / reduction / GEMM）；
+- 对静态的纯推理分区应用 Ascend 逐元素、归约或矩阵乘调度，按算子检查输入布局。
 - 复用 TileLang 现有 AscendC（TVM-FFI）或 PTO（PTO adapter）编译、缓存与启动能力；
 - **中间张量与输出由 Torch 分配和持有**，不经过 TVM VM 的存储分配器。
 
@@ -223,14 +223,14 @@ backend = make_backend(GraphConfig(target="ascendc", partition_policy="ordered",
 decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgraph=True)
 ```
 
-`target="pto"` 使用同一分区策略。有序策略只组合原图中连续且签名受支持的纯计算。视图、原地写入和第三方算子保留在原来的执行位置。即使第三方算子的注册声明没有副作用，它也在原生端执行；首次校验与融合试跑只会执行选中的纯分区。只有类型转换的区域也保留在原生端，避免供应商算子的运行时 dtype 与捕获阶段推断不同而将恒等转换误计为内核。模型带有 forward hook 时继续使用保守保护。
+`target="pto"` 使用同一分区策略。有序策略只组合原图中连续且签名受支持的操作。受支持的二维转置视图可以与后续计算进入同一分区。其他视图、原地写入和第三方算子由 Torch 在原来的位置执行。即使第三方算子的注册声明没有副作用，它也在原生端执行。首次校验与融合试跑只会执行选中的纯分区。只有类型转换的区域也保留在原生端，避免供应商算子的运行时 dtype 与捕获阶段推断不同而将恒等转换误计为内核。模型带有 forward hook 时继续使用保守保护。
 
 在自定义 Dynamo 回调中保留 `runner = backend(gm, example_inputs)`，可通过 `runner.graph_report` 检查实际覆盖。`native_nodes` 记录计划留在原生端的节点和原因，`partitions` 记录每个 TileLang 分区的 `node_names`、`targets`、内核数及调用计数。设备同步完成后，比较预热前后或请求前后的 `compiled_calls` 和 `fallback_calls`。严格模式要求至少有一个可编译分区，并传播所选分区的构建或校验错误；允许计划中的原生调用。
 
 `backend.py:304-334`：
 
 1. **副作用判定** `_has_unsafe_effects`（`backend.py:106`）：
-   - 前向 hook；
+   - 模块的前向 hook，以及全局的前向 pre-hook 和 post-hook。直接将导出的 FX 模块传给 `make_backend()` 返回的后端时，回退会调用原模块，根模块的 hook 仍然生效。通过 Dynamo 编译模型时，请在首次捕获前注册需要观察用户模块的 hook。已内联的模块需要重新捕获才能观察后来新增的 hook。
    - `call_method` 中的变异方法、别名方法（`view/reshape/...`）、未知方法；
    - `call_module` 中非 `ReLU/Softmax` 或 inplace 模块；
    - `call_function` 的 mutable schema、返回别名、随机性 tag、`out=`、inplace、未知 Python 函数等。
@@ -252,22 +252,64 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 
 `compiled(x, bias)` 进入 `_CompiledPartition.forward`（`backend.py:261`）：
 
-1. 计算签名 `_signature`（`backend.py:202`）：grad 状态 + 每个参数 `(shape, dtype, device, stride, storage_offset, requires_grad)`。
-2. 加锁比较签名；首次 → `_prepare`；后续相同签名直接复用 runner（避免重复编译）。
+1. `_signature` 记录梯度状态以及各输入的形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、负视图标记与 `requires_grad`。只改变非零切片起点且对齐类别相同时，可以复用运行器。
+2. 加锁比较签名，首次调用进入 `_prepare`。命中缓存时，运行器复用本次签名检查得到的物理存储格式。下次调用会重新查询，即便输入是同一个张量对象。
 
 `_prepare`（`backend.py:224`）分四步。
 
 #### 4.5.1 输入契约校验
 
-`frontend.py:37 validate_inputs`：
+前端用 `validate_inputs` 检查以下条件。
 
 - 非空且全为 Tensor；
 - device 为 `npu`（图转换阶段允许 CPU，用 `require_npu=False`）；
 - 同一 device；
 - dtype ∈ {float16, bfloat16, float32}；
+- 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch；
 - 不需要梯度（`requires_grad and grad_enabled` 拒绝）；
-- contiguous 且 `storage_offset == 0`；
+- 无延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
 - 每一维为正的静态整数。
+
+<a id="readonly-slice-inputs"></a>
+
+**只读连续切片的传参。** 如果调用方传入连续切片，已支持的四则运算、非原位 ReLU 和 SiLU、BF16 精确模式 GELU、`exp`、`sqrt`、`rsqrt` 及平方运算均可直接读取。每个直接读取该切片的分区内算子都须符合准入条件。算子原有的 dtype、参数和重载限制仍适用。归约、Softmax、RMSNorm、矩阵乘和可能返回输入别名的类型转换，均未开放直接读取非零偏移输入。[算子准入](../src/torch_tilelang/fx_ops.py)
+
+例如，在通常按四个元素对齐的 Torch 分配上，`base[1:129] + base[8:136]` 的两个输入都是 128 个连续元素。第一个输入的有效地址偏移一个元素，内核使用标量访存。换成 `base[4:132] + base[8:136]`，两侧有效地址均为 `4 * element_size()` 字节的整数倍，形状也满足四路访存条件，可以使用四路向量。判断依据是切片首元素的 `data_ptr()`，存储偏移的单位是元素。两次加法各自产生独立输出。在 `ordered` 分区策略下，图内创建视图及原位写入由 Torch 按原顺序执行。[真机用例](../tests/ascend/test_backend.py)
+
+在物理 0 号卡上，将上述类型的重叠切片直接送入 AscendC/TVM-FFI 和 PTO，两个后端的 FP16、BF16、FP32 加法均与 CPU 结果逐元素一致。当前 Torch NPU 导出的 DLPack 张量以切片的有效地址作为 `data`，`byte_offset` 为零。PTO 直接读取 `tensor.data_ptr()`。因此两个适配器都可以接收原始视图，输出由 Torch 单独分配。
+
+<a id="readonly-matrix-transpose"></a>
+
+**只读二维转置。** 非原位 ReLU 和加法可以接收形状为 `(M, N)`、步幅为 `(1, M)`、存储偏移为 0 的输入，M 和 N 均须大于 1。同一分区的 NPU 输入须按逻辑轴顺序线性存储；例如 `FRACTAL_NZ` 的矩阵即使报告相同步幅，底层也按块排列，交给 Torch 处理。加法沿用原有的标量、广播及重载规则。以下示例先在 Torch 中创建视图，再传给编译后的加法。
+
+```python
+base = torch.arange(12, device="npu", dtype=torch.float32).reshape(4, 3)
+x = base.t()  # 形状 (3, 4)，步幅 (1, 3)
+bias = torch.arange(4, device="npu", dtype=x.dtype)
+add = torch.compile(torch.add, backend="tilelang", fullgraph=True, dynamic=False)
+y = add(x, bias)
+assert y[2, 1].item() == 6  # base[1, 2] + bias[1]
+assert y.stride() == (4, 1)
+```
+
+运行器向两个原生适配器传入与 `x` 共享指针的紧凑视图，其形状为 `(4, 3)`。TIR 将逻辑读取 `x[i, j]` 改写为该视图的 `[j, i]`。输入无需复制，计算结果使用独立存储。在当前 NPU 上，ReLU 和加法的二维结果为行主序。CPU 注入测试及 Meta 推断按对应 eager 规则确定步幅，例如交换两个布局不同的加数可能改变 CPU 结果的步幅。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)
+
+**在分区中返回共享视图。** 对两维均大于 1、零偏移的普通矩阵，`t()` 和交换两轴的 `transpose` 可以和后续计算一起进入分区。FX 导入器在 Relax 中标记 Torch 的视图语义，执行计划在原张量上创建视图。纯转置使用 `fx_to_relax` 和 `build_runner` 可执行零内核视图计划；在 `torch.compile` 中，只有视图的区域由 Torch 执行。下例的分区有一个 ReLU 计算内核，两个返回值分别与输入共享存储、拥有独立存储。[执行计划](../src/torch_tilelang/runtime.py) · [两种分区策略的真机测试](../tests/ascend/test_backend.py)
+
+```python
+@torch.compile(backend="tilelang", fullgraph=True, dynamic=False)
+def view_and_relu(x):
+    view = x.t()
+    return view, torch.relu(view)
+
+x = torch.arange(12, device="npu", dtype=torch.float32).reshape(4, 3)
+view, activated = view_and_relu(x)
+view[2, 1] = 99
+assert x[1, 2].item() == 99
+assert activated[2, 1].item() == 5
+```
+
+**在图外检查 NPU 结果的步幅。** 当前环境中，如果在被编译的函数内对这些 ReLU 或加法的结果调用 `stride()` 或 `is_contiguous()`，Dynamo 可能在捕获 FX 图时按 Meta 布局提前计算该值。直接执行原 FX 图的后端 `lambda gm, inputs: gm.forward` 也能复现这种差异。示例中的 `y.stride()` 在编译调用返回后执行，读取的是实际 NPU 张量的步幅。
 
 #### 4.5.2 FX → Relax
 
@@ -277,7 +319,7 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 2. 构造 `_AscendFXImporter`，重写 `create_convert_map`（`frontend.py:58`）：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
    - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
-   - `add/sub/mul/div`：含标量 opmath 与 dtype 提升；
+   - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，使用 CPU 张量的非严格分区回退到 eager，独立运行器会在执行内核前报错。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；
    - `to/float/half/bfloat16/type_as`：仅 dtype 转换，不做布局/设备变更。
 3. 对 Dynamo 产生的 `OpOverload` 建立 `custom_map`，按基础名映射转换器；
@@ -285,7 +327,7 @@ decode = torch.compile(model.main_decode, backend=backend, dynamic=False, fullgr
 5. `LegalizeOps` 对 add/sub/mul/div 使用 `_legalize_binary`（`frontend.py:25`）：**操作数含 0 标量常量时改用 `bb.call_te(topi.xxx)`**，防止 `x*0→0`、`x+0→x` 丢失 NaN/±0；
 6. `AnnotateTIROpPattern` + `DeadCodeElimination`。
 
-**本例结果**：生成 **3 个 `call_tir`**（add、relu/max、multiply），对应 `kernel_count = 3`。
+**本例结果**：生成 **3 个 `call_tir`**（add、relu、multiply），对应 `kernel_count = 3`。
 
 #### 4.5.3 调度
 
@@ -296,11 +338,11 @@ elementwise → reduction → gemm
 ```
 
 - **elementwise**（`elementwise.py:430`）适用于本例三个 injective 函数：
-  - 校验 buffer 静态/紧凑/零偏移、唯一完整输出 writer；
-  - 内联 injective producer；
+  - 校验 TIR buffer 为静态、紧凑、相对传入指针零偏移，并有唯一完整输出 writer。对于受支持的切片，传入指针已指向切片首元素；
+  - 内联 injective producer。对标准二维转置参数，`transform_layout` 同时交换物理参数形状和访问坐标。
   - 证明输出坐标所有权、输入读越界安全、标量表达式白名单；
   - 低精度算术提升为 fp32 运算再 cast（`_LegalizeScalarArithmetic`）；
-  - `relu` 用带 NaN 语义的 `max` 实现；
+  - `relu` 将小于等于零的输入写为正零，并保留 NaN；
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **reduction**（`operators.py:192`）：last-axis sum/max/mean，fp32 累加，max 显式处理 NaN 与全 `-inf`。
@@ -346,7 +388,7 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 
 更新 `PartitionReport`（kernel_count、compiled、backend、融合决策）后调用 `runner(*args)`（`runtime.py:230`）：
 
-1. 参数数量、类型、device、shape、dtype、contiguous、offset、梯度校验；
+1. 校验参数数量、类型、设备、形状、dtype、步幅、梯度和本执行计划允许的偏移与地址对齐条件。
 2. `torch.npu.device(device)` 上下文；
 3. 对输入 `record_stream`：自定义 FFI 启动绕过 Torch dispatcher，显式记录消费，防止外部输入被提前复用；
 4. 按执行计划依次：分配新输出 → 启动 kernel → 释放 last-use 槽位；
@@ -383,7 +425,7 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 
 ### 6.1 图与输入
 
-- 仅支持**纯推理**、**静态形状**、**连续且零偏移**的 NPU 张量；
+- 纯推理要求输入位于同一 NPU，形状静态。指定的逐元素算子可以读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置输入。
 - 仅 float16 / bfloat16 / float32；
 - 图内不允许变异、别名写、随机性、`out=`、inplace、未知副作用；
 - 不满足时：`strict=True` 报错，否则 eager fallback 并记录原因。
@@ -469,7 +511,7 @@ python examples/ascend/test_torch_compile.py --device npu:1 --dtype bfloat16 --s
 | `InvalidBackend` | 包未安装/entry point 未注册 | `pyproject.toml:21`、`pip install -e .` |
 | `Ascend graph compilation is unavailable...` | TileLang 未开启 Ascend | `compat/tilelang.py:26-27` |
 | `... requires native codegen ...` | 缺少对应 codegen | `compat/tilelang.py:43-46` |
-| `Ascend graph inputs must ...` | 非 NPU/非连续/非静态/需梯度 | `frontend.py:37` |
+| `Ascend graph inputs must ...` | 设备、布局、形状或梯度状态超出该算子的输入范围 | `frontend.py`、`layout.py` |
 | `No Ascend graph schedule applies` | 图形态不被调度支持 | `schedules/ascend/schedule.py:30` |
 | `Graph contains mutation...` | 图有副作用/别名 | `backend.py:106` |
 | 数值校验失败 | 语义差异/后端错误 | `fusion.py:112` |
@@ -522,4 +564,4 @@ python examples/ascend/test_torch_compile.py --device npu:1 --dtype bfloat16 --s
 
 ---
 
-*最后更新：2026-11-19。对应示例：`examples/ascend/test_torch_compile.py`。若代码行为发生变化，请同步更新本文的代码行号引用。*
+*最后更新：2026-12-02。对应示例：`examples/ascend/test_torch_compile.py`。若代码行为发生变化，请同步更新本文的代码行号引用。*

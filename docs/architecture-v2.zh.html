@@ -156,7 +156,7 @@
         <div class="breadcrumb"><a href="architecture.zh.html">项目架构导览</a><span aria-hidden="true">/</span>v2</div>
         <h1>功能开发现状</h1>
         <p class="hero-intro">静态 PyTorch 推理图已能分区、编译并在 AscendC 或 PTO 上执行。逐元素、归约和矩阵乘各有调度范围，训练反向与符号动态形状仍待实现。</p>
-        <p class="meta"><span>源码快照 <code>main_clear / bd75b49</code></span><time datetime="2026-11-26">2026-11-26</time></p>
+        <p class="meta"><span>开发分支 <code>main_clear</code></span><time datetime="2026-12-02">2026-12-02</time></p>
       </div>
       <figure class="trace">
         <figcaption><strong>有序分区</strong><small>本版新增 · 缓存更新示例</small></figcaption>
@@ -228,8 +228,10 @@
         <dl class="entries">
           <div>
             <dt>推理输入与布局</dt>
-            <dd>同一 NPU 上的 FP16、BF16、FP32 张量可进入分区。各维须为正静态整数，数据连续且存储偏移为零。整数、量化张量和任意跨步视图超出当前输入范围。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/frontend.py">输入校验</a><a href="../tests/unit/test_runtime.py">输入用例</a></dd>
+            <dd>同一 NPU 上的 FP16、BF16、FP32 张量各维须为正静态整数。四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、指数、平方根、平方根倒数及平方支持直接读取非零偏移的连续切片。分区内的连续操作数须采用标准步幅，包括长度为 1 的维度。多个只读输入可以共享存储，计算结果使用独立存储。</dd>
+            <dd>例如，在基址按四个元素对齐时，<code>x[1:129] + y[4:132]</code> 使用标量访存。换成 <code>x[4:132] + y[4:132]</code>，两个切片首元素的实际地址及末轴长度都满足四路向量访存条件。</dd>
+            <dd>非原位 ReLU 和加法也支持形状为 <code>(M,N)</code>、步幅为 <code>(1,M)</code>、偏移为零的转置输入，两维均须大于 1。内核通过共享存储的紧凑视图按 <code>[j,i]</code> 读取逻辑元素 <code>[i,j]</code>，在当前 NPU 上返回行主序结果。对于 <code>v = x.t()</code> 后返回 <code>(v, relu(v))</code> 的分区，运行器在原存储上创建视图，ReLU 使用独立输出。向返回的视图写入会更新输入。</dd>
+            <dd class="refs"><a href="../src/torch_tilelang/fx_ops.py">只读逐元素准入</a><a href="ascend-walkthrough.zh.md#readonly-slice-inputs">切片传参与对齐</a><a href="ascend-walkthrough.zh.md#readonly-matrix-transpose">转置传参与步幅查询</a><a href="../tests/ascend/test_backend.py">真机用例</a></dd>
           </div>
           <div>
             <dt>逐元素、广播与转换</dt>
@@ -238,7 +240,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 支持完整末轴及三维输入的中间轴，归约每块最多 16384 个元素。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 支持完整末轴及三维输入的中间轴，通用归约每块最多 16384 个元素。对于 BF16 输入和输出，<code>[B,M,128]</code> 末轴 Softmax 使用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -283,7 +285,7 @@
 
     <section id="operators" class="content-section" aria-labelledby="operators-title">
       <h2 id="operators-title">支持哪些算子？</h2>
-      <p class="section-intro">下表列出可编译的常见 PyTorch 调用。输入须为同一 NPU 上连续、零存储偏移的静态推理张量。除矩阵乘另有要求外，输入类型为 FP16、BF16 或 FP32。同名函数的参数和 ATen 重载也会影响分区。<a href="#operator-registry">如何维护这份清单？</a></p>
+      <p class="section-intro">下表列出可编译的常见 PyTorch 调用。输入须为同一 NPU 上的静态推理张量。各算子的类型、参数和 ATen 重载决定其准入范围。非零偏移切片及二维转置的适用条件见上方的输入布局说明。<a href="#operator-registry">如何维护这份清单？</a></p>
       <dl class="entries operator-list">
         <div>
           <dt>四则运算与广播</dt>
@@ -293,7 +295,8 @@
         <div>
           <dt>一元逐元素</dt>
           <dd><code>relu</code>（含非原位 <code>nn.ReLU</code>）、<code>exp</code>、<code>sqrt</code>、<code>rsqrt</code>、<code>square</code>。非原位 <code>F.silu(x)</code> 和 <code>aten.silu.default</code> 生成一个逐元素内核，使用 FP32 计算并返回输入 dtype。<code>pow(x, 2)</code> 或 <code>x ** 2</code> 展开为 <code>x * x</code>，只接受常量指数 2。</dd>
-          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a></dd>
+          <dd><code>F.gelu(x)</code>、<code>nn.GELU()</code> 和 <code>aten.gelu.default</code> 支持 BF16 的 <code>approximate="none"</code> 模式。输入至少一维，最多包含 2<sup>31</sup>−1 个元素。一个逐元素内核完成 FP32 中间计算并写回 BF16。以基准前馈层为例，<code>[128,1024]</code> 的 GELU 可与前后两次矩阵乘处于同一个编译分区。</dd>
+          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a><a href="../tests/ascend/test_gelu_backend.py">GELU 与前馈层测试</a></dd>
         </div>
         <div>
           <dt>浮点类型转换</dt>
@@ -302,7 +305,8 @@
         </div>
         <div>
           <dt>末轴、三维中间轴归约与 Softmax</dt>
-          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。Softmax 在相同的轴上展开为最大值、减法、指数、求和与除法。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 支持保留或移除归约轴。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
+          <dd>BF16 <code>[B,M,128]</code> 输入以 BF16 输出并沿末轴计算 Softmax 时，前端生成一个带有完整计算语义的 <code>call_tir</code>。调度器核对函数体后，使用一个内核完成逐行最大值、指数、求和及归一化，中间值使用 FP32。其他已支持的类型、宽度和轴继续使用分解计算。<a href="../src/torch_tilelang/softmax.py">前端计算定义</a> · <a href="../src/torch_tilelang/schedules/ascend/softmax.py">专用调度</a></dd>
           <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。含多个元素的切片全为 <code>-0.0</code> 时，FP32 累加可返回 <code>+0.0</code>，PyTorch NPU eager 在部分形状和类型下返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>
@@ -314,7 +318,7 @@
         </div>
       </dl>
       <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。<code>width</code> 必须等于输入的末轴长度，整个输入最多包含 2<sup>31</sup>−1 个元素。宽度为 32769 时，均方值的归约分三块计算，分母为 32769。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。两条后端的真机数值测试覆盖到宽度 32769，单行 2<sup>31</sup>−1 的带权模型已验证二进制编译。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
-      <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code>、<code>F.gelu</code> 在图中可交给 Torch 执行。有序分区也将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
+      <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code>、<code>sigmoid</code> 在图中可交给 Torch 执行。GELU 的 <code>approximate="tanh"</code> 模式及 FP16、FP32 输入也由 Torch 执行。有序分区将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/backend.py">FX 入口与原生边界</a></p>
     </section>
 
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">

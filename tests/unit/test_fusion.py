@@ -159,6 +159,45 @@ def test_validation_preserves_signed_zero():
         validate_runner(lambda x: -x, lambda x: x, [torch.zeros(8)])
 
 
+def test_validation_checks_eager_output_layout_for_transposed_inputs():
+    def wrong_layout(x):
+        return x.contiguous()
+
+    wrong_layout.has_transposed_inputs = True
+    view = torch.arange(24.0).reshape(4, 6).t()
+    with pytest.raises(GraphValidationError, match="strides or storage offset"):
+        validate_runner(wrong_layout, torch.relu, [view])
+
+
+@pytest.mark.parametrize("owner", ["input", "output"])
+def test_fusion_rejects_copied_transpose_with_identical_values_and_strides(owner):
+    def reference(x):
+        source = x if owner == "input" else torch.relu(x)
+        return source, source.t()
+
+    def candidate(x):
+        source, view = reference(x)
+        return source, view.clone(memory_format=torch.preserve_format)
+
+    # The candidate may lose layout metadata during fusion. The original
+    # partition still requires verification of its observable aliases.
+    reference.has_transpose_views = True
+    x = torch.arange(35.0).view(5, 7)
+    torch.testing.assert_close(candidate(x), reference(x), check_stride=True)
+    selected = select_fusion(reference, candidate, (x,), _options(), benchmark=lambda *_: pytest.fail("Copied view was benchmarked"))
+    assert selected.runner is reference
+    assert not selected.fusion_decision.accepted
+
+
+def test_transpose_view_inherits_reduction_tolerance_from_its_source():
+    def model(x):
+        reduced = x.sum(-1)
+        return reduced, reduced.t(), x
+
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), (torch.zeros(3, 5, 7),))
+    assert output_reduction_flags(mod) == (True, True, False)
+
+
 def test_reduction_tolerance_does_not_leak_to_an_independent_output():
     def model(x):
         return x.sum(-1), x + 1

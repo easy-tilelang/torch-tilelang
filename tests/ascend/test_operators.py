@@ -8,7 +8,7 @@ import tilelang.testing
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
-from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
+from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, schedule_primfunc
 from tvm import te, tirx
 
 from tests._ir import calls, nodes
@@ -388,6 +388,19 @@ def test_gemm_rejects_externally_visible_accumulator():
 def test_bad_schedule_configuration_is_diagnostic():
     with pytest.raises(ValueError, match="num_cores"):
         try_schedule_reduction(reduction_program(), SimpleNamespace(num_cores=0))
+
+
+@pytest.mark.parametrize("kind", ["elementwise", "reduction", "gemm"])
+def test_dispatch_preserves_configuration_error_from_matching_rule(kind):
+    if kind == "elementwise":
+        x = te.placeholder((16,), dtype="float32")
+        y = te.compute(x.shape, lambda i: x[i] + 1)
+        program = te.create_prim_func([x, y])
+    else:
+        program = reduction_program() if kind == "reduction" else gemm_program()
+    with pytest.raises(ValueError, match="1024") as error:
+        schedule_primfunc(program, GraphConfig(threads=1025))
+    assert not isinstance(error.value, UnsupportedScheduleError)
 
 
 @tilelang.testing.requires_ascend

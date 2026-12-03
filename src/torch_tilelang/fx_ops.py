@@ -3,8 +3,10 @@
 import inspect
 import math
 import operator
+from typing import NamedTuple
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 _BINARY = ("Tensor", "Scalar")
@@ -18,6 +20,7 @@ _ATEN_OVERLOADS = {
     "divide": _BINARY,
     "true_divide": _BINARY,
     "relu": ("default",),
+    "gelu": ("default",),
     "silu": ("default",),
     "rms_norm": ("default",),
     "sum": ("default", "dim_IntList"),
@@ -35,7 +38,58 @@ _ATEN_OVERLOADS = {
 }
 FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
 GEMM_NAMES = {"mm", "matmul", "bmm"}
+_FRESH_ELEMENTWISE = frozenset({
+    "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
+    "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
+})
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
+
+
+class SoftmaxArgs(NamedTuple):
+    input: torch.fx.Node
+    dim: int | torch.fx.Node | None
+    dtype: torch.dtype | torch.fx.Node | None
+    functional_default: bool = False
+
+    def effective_dim(self, rank: int):
+        # The deprecated implicit dimension in F.softmax depends on the rank.
+        if self.functional_default:
+            return 0 if rank in (0, 1, 3) else 1
+        return self.dim
+
+
+def softmax_args(node: torch.fx.Node, module: torch.nn.Softmax | None = None) -> SoftmaxArgs:
+    """Bind FX Softmax operands while retaining whether the caller supplied a dimension."""
+    tensor = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+    if module is not None:
+        return SoftmaxArgs(tensor, module.dim, None)
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    functional = node.target is torch.nn.functional.softmax
+    # F.softmax has an extra _stacklevel argument between dim and dtype.
+    dtype_index = 3 if functional else 2
+    dtype = node.args[dtype_index] if len(node.args) > dtype_index else node.kwargs.get("dtype")
+    return SoftmaxArgs(tensor, dim, dtype, functional and dim is None)
+
+
+def gelu_argument_reason(node, *, bf16, shape, module=None):
+    operand = "self" if node.target is torch.ops.aten.gelu.default else "input"
+    keywords = {operand} if module is not None else {operand, "approximate"}
+    if len(node.args) + (operand in node.kwargs) != 1 or not keywords.issuperset(node.kwargs):
+        return "GELU requires a single tensor operand and a keyword-only approximate mode"
+    approximate = module.approximate if module is not None else node.kwargs.get("approximate", "none")
+    if not isinstance(approximate, str) or approximate != "none":
+        return "GELU requires approximate='none'"
+    if not bf16:
+        return "GELU requires a bfloat16 input"
+    if not shape or any(type(dim) is not int or dim <= 0 for dim in shape) or math.prod(shape) > 2**31 - 1:
+        return "GELU requires a positive static non-scalar input within the signed 32-bit element limit"
+    return None
+
+
+def gelu_partition_reason(node, placeholders, module=None):
+    arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
+    value = example_value(arg, placeholders) if isinstance(arg, torch.fx.Node) else None
+    return gelu_argument_reason(node, bf16=getattr(value, "dtype", None) == torch.bfloat16, shape=getattr(value, "shape", ()), module=module)
 
 
 def matmul_args(node: torch.fx.Node):
@@ -87,14 +141,17 @@ def rms_norm_argument_reason(normalized_shape, eps, input_shape=None) -> str | N
     return None
 
 
-def is_plain_rms_norm(module) -> bool:
+def has_global_forward_hooks() -> bool:
     hooks = torch.nn.modules.module
+    return bool(hooks._global_forward_hooks or hooks._global_forward_pre_hooks)
+
+
+def is_plain_module(module, *module_types) -> bool:
     return (
-        type(module) is torch.nn.RMSNorm
+        type(module) in module_types
         and "forward" not in vars(module)
         and module._compiled_call_impl is None
-        and not hooks._global_forward_hooks
-        and not hooks._global_forward_pre_hooks
+        and not has_global_forward_hooks()
     )
 
 
@@ -102,10 +159,82 @@ def function_name(target) -> str:
     return getattr(target, "__name__", "").split(".", 1)[0]
 
 
+def example_value(node: torch.fx.Node, placeholders):
+    """Prefer concrete graph inputs over potentially stale traced layouts."""
+    return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
+
+
+def transpose_view_input(node: torch.fx.Node) -> torch.fx.Node | None:
+    """Bind the explicit Torch matrix transpose forms, including negative axes."""
+    if node.op == "call_method" and node.target in ("t", "transpose"):
+        names = ("self",) if node.target == "t" else ("self", "dim0", "dim1")
+    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
+        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
+        names = (arg,) if node.target in (torch.t, torch.ops.aten.t.default) else (arg, "dim0", "dim1")
+    else:
+        return None
+    supplied = dict(zip(names, node.args))
+    if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
+        return None
+    supplied.update(node.kwargs)
+    if supplied.keys() != set(names) or not isinstance(supplied[names[0]], torch.fx.Node):
+        return None
+    if len(names) == 3:
+        a, b = supplied["dim0"], supplied["dim1"]
+        if any(type(i) is not int or i not in (-2, -1, 0, 1) for i in (a, b)) or a % 2 == b % 2:
+            return None
+    return supplied[names[0]]
+
+
+def is_plain_tensor(value) -> bool:
+    """Only standard Torch tensors and their tracing stand-ins have known view dispatch."""
+    return type(value) in (torch.Tensor, torch.nn.Parameter, FakeTensor) and not {"t", "transpose"}.intersection(vars(value))
+
+
+def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:
+    """Admit slice reads only by known pointwise operators with fresh outputs."""
+    if node.op == "call_module":
+        module = submodules[node.target]
+        return is_plain_module(module, torch.nn.ReLU, torch.nn.SiLU, torch.nn.GELU) and not getattr(module, "inplace", False)
+    if node.kwargs.get("out") is not None:
+        return False
+    if node.op == "call_method":
+        return node.target in _FRESH_ELEMENTWISE
+    if node.op != "call_function" or function_name(node.target) not in _FRESH_ELEMENTWISE:
+        return False
+    if node.target is torch.nn.functional.relu:
+        inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
+        if inplace is not False:
+            return False
+    return native_function_reason(node) is None
+
+
+def accepts_transpose_input(node: torch.fx.Node, submodules) -> bool:
+    """Operators whose Torch output strides are known for dense 2D transposes."""
+    if node.op == "call_module":
+        return type(submodules[node.target]) is torch.nn.ReLU and accepts_offset_input(node, submodules)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    return name in {"add", "relu"} and accepts_offset_input(node, submodules)
+
+
+def has_known_dense_result(node: torch.fx.Node, submodules) -> bool:
+    """Match registered operators with known output layout on dense operands."""
+    if node.op == "call_module":
+        return accepts_offset_input(node, submodules) or is_plain_module(submodules[node.target], torch.nn.Softmax, torch.nn.RMSNorm)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name in _FRESH_ELEMENTWISE:
+        return accepts_offset_input(node, submodules)
+    if node.op == "call_method":
+        return name in FUNCTION_NAMES or name in {"to", "float", "half", "bfloat16", "type_as"}
+    return name in FUNCTION_NAMES and native_function_reason(node) is None
+
+
 def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None:
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
+    if transpose_view_input(node) is not None:
+        return None
     if isinstance(target, torch._ops.OpOverload):
         schema = target._schema
         if schema.is_mutable or any(result.alias_info is not None for result in schema.returns):
@@ -122,6 +251,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             return "native in-place SiLU"
     elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
         return "native external or opaque callable"
+    if name == "gelu" and placeholders is not None:
+        return gelu_partition_reason(node, placeholders)
     if name == "rms_norm":
         try:
             arg, shape, _, eps = rms_norm_args(node)
@@ -129,7 +260,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             return f"invalid RMSNorm arguments: {error}"
         input_shape = None
         if placeholders is not None and isinstance(arg, torch.fx.Node):
-            value = placeholders.get(arg, arg.meta.get("example_value", arg.meta.get("val")))
+            value = example_value(arg, placeholders)
             if isinstance(value, torch.Tensor) and all(type(dim) is int for dim in value.shape):
                 input_shape = value.shape
         return rms_norm_argument_reason(shape, eps, input_shape)

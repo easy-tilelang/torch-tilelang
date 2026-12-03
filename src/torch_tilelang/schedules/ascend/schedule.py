@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tvm import tirx
 
+from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
 
 
@@ -12,19 +13,23 @@ class UnsupportedScheduleError(ValueError):
 
 
 def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
-    """Select an Ascend schedule without falling through to GPU templates."""
+    """Try the next family only when a rule declines the input TIR.
+
+    Injective matching raises ElementwiseScheduleError on a mismatch. The
+    try_schedule rules return None. Errors from a matching rule propagate.
+    """
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:
+        if func.attrs is not None and (KERNEL_ALIGNMENT_ATTR in func.attrs or TIR_TRANSPOSE_ATTR in func.attrs):
+            raise UnsupportedScheduleError(f"View inputs require a read-only elementwise schedule: {error}") from error
         elementwise_error = error
 
     from .operators import try_schedule_gemm, try_schedule_reduction
+    from .softmax import try_schedule_softmax
 
-    for schedule in (try_schedule_reduction, try_schedule_gemm):
-        try:
-            scheduled = schedule(func, config)
-        except ValueError:
-            continue
+    for schedule in (try_schedule_softmax, try_schedule_reduction, try_schedule_gemm):
+        scheduled = schedule(func, config)
         if scheduled is not None:
             return scheduled
     raise UnsupportedScheduleError(f"No Ascend graph schedule applies: {elementwise_error}") from elementwise_error

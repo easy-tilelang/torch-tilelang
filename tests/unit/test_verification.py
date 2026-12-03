@@ -1,6 +1,7 @@
 """Acceptance reporting must not turn noisy or incomplete timing into a win."""
 
 import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -63,6 +64,35 @@ def test_command_acceptance_does_not_hide_hardware_skips(tmp_path, monkeypatch, 
     result = run_command(tmp_path, "probe", [sys.executable, "-c", "print('completed')"])
     assert result["exit_code"] == 0
     assert result["acceptance_passed"] is accepted
+
+
+@pytest.mark.parametrize(("selection", "device_count"), [("cpu or codegen", 0), ("cpu or device", 1)])
+def test_regression_requires_a_passing_runtime_case(tmp_path, monkeypatch, selection, device_count):
+    checkout = tmp_path / "checkout"
+    unit = checkout / "tests/unit"
+    ascend = checkout / "tests/ascend"
+    unit.mkdir(parents=True)
+    ascend.mkdir()
+    (checkout / "scripts").symlink_to(Path(verify_npu.__file__).resolve().parent)
+    (unit / "test_cpu.py").write_text("def test_cpu(): pass\n")
+    (ascend / "test_schedule.py").write_text(
+        "import pytest\ndef test_codegen(): pass\n@pytest.mark.ascend\ndef test_device(): pass\n"
+    )
+    output = tmp_path / "result"
+    monkeypatch.setattr(verify_npu, "ROOT", checkout)
+    monkeypatch.setattr(verify_npu, "environment", lambda *args: None)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", f'-k "{selection}"')
+    monkeypatch.setattr(sys, "argv", ["verify_npu.py", "--stage", "regression", "--physical-device", "2", "--output", str(output)])
+    with pytest.raises(SystemExit) as result:
+        verify_npu.main()
+    (command,) = json.loads((output / "regression-commands.json").read_text())
+    assert command["exit_code"] == 0 and command["pytest"]["passed"] == 2
+    assert command["pytest"]["runtime_passed"] == device_count
+    assert result.value.code == (0 if device_count else 1)
+    report = json.loads((output / "report.json").read_text())
+    assert report["backends"]["ascendc"]["correctness"] == ("passed" if device_count else "failed")
 
 
 def test_default_device_stays_in_allocation_and_skips_busy_cards(monkeypatch):

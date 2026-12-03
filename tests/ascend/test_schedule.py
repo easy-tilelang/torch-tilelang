@@ -71,6 +71,27 @@ def test_injective_producer_chain_has_no_gm_intermediate():
     assert thread_tags.count("threadIdx.x") == 1
 
 
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+def test_transposed_output_buffer_uses_physical_coordinates(target, execution_backend, transpose_rhs):
+    from torch_tilelang.layout import TIR_TRANSPOSE_ATTR
+
+    # This explicit TIR contract requests a column-major logical output.
+    shape = (12, 5)
+    transposed = (0, 1, 2) if transpose_rhs else (0, 2)
+    func = _injective(shape).with_attr(TIR_TRANSPOSE_ATTR, transposed)
+    program = schedule_elementwise(func)
+    assert int(program.attrs["tl.graph_vector_width"]) == (4 if transpose_rhs else 1)
+    run = _compile(program, target, execution_backend)
+    x = torch.arange(-25, 35, dtype=torch.float32, device="npu").view(5, 12).t()
+    physical_y = torch.arange(60, dtype=torch.float32, device="npu").remainder(13).view(shape[::-1] if transpose_rhs else shape)
+    y = physical_y.t() if transpose_rhs else physical_y
+    raw = run(x.t(), physical_y)
+    assert raw.is_contiguous() and raw.shape == shape[::-1]
+    torch.testing.assert_close(raw.t(), torch.relu(x + y))
+
+
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 @pytest.mark.parametrize("target", _TARGETS)
 def test_injective_schedule_source_codegen(dtype, target):
