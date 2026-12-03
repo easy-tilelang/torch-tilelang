@@ -591,6 +591,44 @@ def test_gemm_binds_keyword_and_repeated_operands(monkeypatch, policy):
     assert part.compiled_calls == 1 and part.fallback_calls == 0
 
 
+@pytest.mark.skipif(not hasattr(torch._C._autograd, "_get_data_attr"), reason="Requires Dynamo's Tensor.data accessor")
+@pytest.mark.parametrize("weight_source", ["parameter", "fake_placeholder", "intermediate"])
+def test_ordered_gemm_through_parameter_data(monkeypatch, weight_source):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    weight = graph.placeholder("weight")
+    activated = graph.call_function(torch.relu, (x,))
+    source = graph.call_function(torch.sin, (weight,)) if weight_source == "intermediate" else weight
+    data = graph.call_function(torch._C._autograd._get_data_attr, (source,))
+    product = graph.call_function(torch.mm, (activated, data))
+    graph.output(product)
+    gm = torch.fx.GraphModule({}, graph)
+
+    x_value = (torch.arange(256) % 7 - 3).half().reshape(16, 16)
+    weight_value = torch.nn.Parameter((torch.arange(256) % 5).half().reshape(16, 16))
+    with torch.enable_grad():
+        FakeTensorProp(gm).propagate(x_value, weight_value)
+        example_weight = weight.meta["val"] if weight_source == "fake_placeholder" else weight_value
+        backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))
+        run = backend(gm, (x_value, example_weight))
+        actual = run(x_value, weight_value)
+        torch.testing.assert_close(actual, gm(x_value, weight_value))
+        assert not actual.requires_grad
+
+    report = run.graph_report
+    selected = {name for part in report.partitions for name in part.node_names}
+    assert all(part.compiled_calls == 1 and part.fallback_calls == 0 for part in report.partitions)
+    if weight_source == "parameter":
+        # Tensor.data can be used in inference even when its source requires gradients.
+        assert selected == {activated.name, product.name}
+    else:
+        assert selected == {activated.name}
+        (native_product,) = [node for node in report.native_nodes if node.name == product.name]
+        assert "physical storage" in native_product.reason
+
+
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_bmm_binds_all_entry_points_and_repeated_operands(monkeypatch, policy, dtype):

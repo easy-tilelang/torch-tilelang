@@ -19,15 +19,19 @@ def _mm(x, weight):
 
 @pytest.fixture
 def matrix_inputs():
-    import torch_npu
-
     x = torch.eye(32, dtype=torch.float16, device="npu")
     weight = torch.arange(1024, dtype=x.dtype, device=x.device).reshape(32, 32)
+    return x, weight
+
+
+def _fractal_nz_weight(weight):
+    import torch_npu
+
     packed = torch_npu.npu_format_cast(weight, 29)
-    if torch_npu.get_npu_format(packed) == torch_npu.get_npu_format(weight):
+    if int(torch_npu.get_npu_format(packed)) != 29:
         pytest.skip("This device did not materialize FRACTAL_NZ storage")
     assert packed.stride() == weight.stride() and packed.storage_offset() == weight.storage_offset()
-    return x, weight, packed
+    return packed
 
 
 @tilelang.testing.requires_ascend
@@ -36,7 +40,8 @@ def matrix_inputs():
 def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target, execution_backend):
     import torch_npu
 
-    x, weight, packed = matrix_inputs
+    x, weight = matrix_inputs
+    packed = _fractal_nz_weight(weight)
     torch._dynamo.reset()
     backend, reports = _capture_backend(GraphConfig(target=target, execution_backend=execution_backend, partition_policy=policy))
     compiled = torch.compile(_mm, backend=backend, fullgraph=True, dynamic=False)
@@ -55,9 +60,47 @@ def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target, ex
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.skipif(not hasattr(torch._C._autograd, "_get_data_attr"), reason="Requires Dynamo's Tensor.data accessor")
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("packed_weight", [False, True], ids=["nd", "fractal_nz"])
+def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weight, target, execution_backend):
+    class Projection(torch.nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            self.weight = torch.nn.Parameter(weight, requires_grad=False)
+
+        def forward(self, x):
+            return torch.matmul(x + x, self.weight.data)
+
+    x, weight = matrix_inputs
+    model = Projection(_fractal_nz_weight(weight) if packed_weight else weight)
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+
+    for activation in (x, -x):
+        torch.testing.assert_close(compiled(activation), model(activation), rtol=0, atol=0)
+
+    (report,) = reports
+    assert report.fallback_reason is None
+    assert all(p.compiled and p.compiled_calls == 2 and p.fallback_calls == 0 for p in report.partitions)
+    selected = {target.rsplit(".", 1)[-1] for part in report.partitions for target in part.targets}
+    assert "add" in selected
+    native_matmuls = [node for node in report.native_nodes if node.target.endswith(".matmul")]
+    if packed_weight:
+        assert "matmul" not in selected
+        (native,) = native_matmuls
+        assert "linear NPU storage" in native.reason
+    else:
+        assert "matmul" in selected
+        assert not native_matmuls
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, target, execution_backend):
-    x, weight, packed = matrix_inputs
+    x, weight = matrix_inputs
+    packed = _fractal_nz_weight(weight)
     gm = torch.fx.symbolic_trace(_mm)
     with pytest.raises(UnsupportedGraphError, match="linear NPU storage"):
         fx_to_relax(gm, (x, packed))
