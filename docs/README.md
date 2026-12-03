@@ -1,12 +1,15 @@
 # torch-tilelang 文档
 
-本目录存放 `torch-tilelang` 的设计与使用文档。
+首次使用 `torch.compile(backend="tilelang")`，请先安装本包并验证 Dynamo 入口，再运行真机示例确认执行了所选后端的内核。[安装与验证](install.zh.md)
 
 | 文档 | 说明 |
 | --- | --- |
-| [功能开发现状（HTML · 架构导览 v2）](architecture-v2.zh.html) | 按已实现、有限支持、尚未实现筛选功能，查看有序分区示例、算子边界、源码和验证入口 |
-| [Ascend 功能完善计划](roadmap.zh.md) | 当前缺口、实施顺序、依赖和逐项验收标准 |
-| [Transformer 子图基准](benchmarks/transformer/README.zh.md) | 前馈层与注意力在 AscendC 和 PTO 上的分区、实测耗时、原始报告和复现命令 |
-| [项目架构导览（HTML）](architecture.zh.html) | 用浏览器打开，查看项目全景、编译流程和模块依赖，跟读 Ascend 推理示例 |
-| [安装手册](install.zh.md) | 环境前置条件、editable/wheel 安装、入口验证与常见问题（含 InvalidBackend 排障） |
-| [Ascend 后端编译流程走读](ascend-walkthrough.zh.md) | 以 `examples/ascend/test_torch_compile.py` 为例，说明 FX 捕获、分区、编译、执行全流程 |
+| [安装手册](install.zh.md) | 环境要求、editable 和 wheel 安装、Dynamo 注册、真机验证与 `InvalidBackend` 排障 |
+| [Ascend 后端编译流程走读](ascend-walkthrough.zh.md) | 从加法、ReLU 与乘法示例跟踪 FX 捕获、分区、首次编译、缓存调用与回退 |
+| [项目架构导览（HTML）](architecture.zh.html) | 浏览编译流程、模块依赖和 Ascend 推理示例 |
+| [功能开发现状（HTML）](architecture-v2.zh.html) | 按支持程度筛选算子、布局、分区和运行时能力，查找边界与验证入口 |
+| [Ascend 功能完善计划](roadmap.zh.md) | 查看已完成的里程碑、当前限制、后续优先级和验收标准 |
+| [Transformer 子图基准](benchmarks/transformer/README.zh.md) | 按测量版本查看前馈层与注意力在 AscendC、PTO 上的分区、耗时和配对测量数据 |
+| [Transformer 耗时归因](benchmarks/transformer/attribution.zh.md) | 查看转置加法、融合加法与 ReLU、前馈层的设备任务、主机探针及历史复现条件 |
+
+离线阅读两份 HTML 导览时，请从 Git 检出中打开页面，以便访问相邻的源码和文档。`8a8a84b` 的源码发行包（sdist）只收录了文档中的 Markdown 和基准 JSON，未收录这两份 HTML。[发行清单](../MANIFEST.in)

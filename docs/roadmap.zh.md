@@ -1,26 +1,38 @@
 # torch-tilelang 功能完善计划
 
-基线为 `main_clear` 的 `499a2cf`。本计划优先提高 Ascend 推理子图的正确性和原生算子覆盖率。训练和跨设备执行单独立项。优先级按现有实现的依赖排列，后续可用目标模型的执行报告调整。[当前功能清单](architecture-v2.zh.html#features)
+本文按 `main` 的 `8a8a84b` 核对 Ascend 推理能力。下表列出当前能力；归档提交、硬件采样与后续开发项在各节注明。[当前功能清单](architecture-v2.zh.html#features)
 
 ## 当前缺口
 
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
-| 算子入口与融合 | 非原位 SiLU、BF16 精确模式 GELU 和 BF16 `[B,M,128]` 末轴 Softmax 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | GELU 的其他类型及 `tanh` 模式。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
-| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16 输入、FP32 累加和 M/N/K 尾块 | 其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul` 和 FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
-| 输入与动态形状 | 同一 NPU 上各维为正静态整数的 FP16/BF16/FP32 输入。部分逐元素算子可直接读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置 | 其他跨步布局、归约与矩阵乘直接读取带偏移或转置的输入、含零长度维度的张量、整数与量化输入，以及单内核接受符号维度。[输入校验](../src/torch_tilelang/layout.py) · [算子准入](../src/torch_tilelang/fx_ops.py) |
+| 算子入口与融合 | 函数和已登记 ATen 重载的非原位 SiLU、BF16 精确模式 GELU，以及连续零偏移 BF16 `[B,M,128]` 的同 dtype 末轴 Softmax 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | 常用二元算子的关键字传参仍有覆盖缺口。GELU 的其他类型及 `tanh` 模式待开发。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
+| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16 输入、FP32 累加和 M/N/K 尾块 | 一维 `mean(-1)` 的标量输出、其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul` 和 FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
+| 输入与动态形状 | 同一 NPU 上各维为正静态整数、物理存储按逻辑轴线性排列的 FP16/BF16/FP32 输入。部分逐元素算子可直接读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置 | 其他跨步布局、归约与矩阵乘直接读取带偏移或转置的输入、含零长度维度的张量、整数与量化输入，以及单内核接受符号维度。[输入校验](../src/torch_tilelang/layout.py) · [算子准入](../src/torch_tilelang/fx_ops.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
 | 原位写入与别名 | 分区可创建并返回与源矩阵共享存储的二维转置。原位写入可由有序分区保留给 Torch | 其他视图操作，以及由 TileLang 内核原生写回输入。[有序分区](../src/torch_tilelang/ordered.py) · [共享存储用例](../tests/ascend/test_backend.py) |
 | 训练与设备 | 已有 AscendC + TVM-FFI、PTO + PTO 两条原生推理路径。CPU 可做 IR 转换和注入测试内核 | 反向图及梯度内核；CPU、CUDA 的原生图执行路径。见 [梯度检查](../src/torch_tilelang/frontend.py)、[目标解析](../src/torch_tilelang/compat/tilelang.py) |
 
-## 近期里程碑
+<a id="known-limits"></a>
+
+## 当前使用限制与复验方法
+
+| 场景 | `8a8a84b` 的实测行为 | 复验或使用建议 |
+| --- | --- | --- |
+| FP32 极小输入的平方根 | 在 Ascend 950PR 上，用两份独立的全 1 张量预热 `y / torch.sqrt(x)`，再以相同签名传入 `x=1e-40`、`y=1`。AscendC 与 PTO 均得到 `inf`，同卡 eager 约为 `1e20`。 | 若输入可能包含 FP32 次正规数，对照 eager 检查后续调用的值和有限性。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) |
+| 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 会令整个分区回退。 | 用 `signbit()` 检查零符号；分别测试 `keepdim=True/False` 和分区计数。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
+| FX 入口和调用参数 | 直接把含有同名 Python 函数的 FX 图传给 `fx_to_relax`，自定义 `neg(x)` 可能被当成取负。使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 在保守策略下整段回退，有序策略只编译 ReLU。 | 直接导入时先核对 FX 的调用目标。此加法用位置参数可编译两个内核。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
+| 已有 FX 图的运行器 | 通过 `make_backend` 为已有 FX 图构造运行器后，替换根模块 buffer 可能仍读到旧值；预热后新增的模块级 forward hook 也可能被跳过。 | 更新状态或注册局部 hook 后，基于更新后的 FX 模块重新构造运行器。[后端工厂](../src/torch_tilelang/backend.py) |
+| 签名复用与性能归因 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。当前归因脚本在缓存命中时捕获不到 runner，首项工作负载即中止。 | 分别记录分区准备次数和实际内核数。重现已发布的归因数据请使用文中指定的源码与脚本版本。[运行器缓存](../src/torch_tilelang/backend.py) · [归因复现说明](benchmarks/transformer/attribution.zh.md) |
+
+## 已交付的里程碑
 
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
-| P0　已完成：修正算子准入差异 | 两种分区策略和公开的 FX 转换入口共用[算子身份与重载检查](../src/torch_tilelang/fx_ops.py)。编译显式登记的 ATen 重载，同名外部算子调用原实现。 | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
+| P0　已完成：登记 ATen 重载并检查命名空间 | 两种分区策略会检查调用目标，外部算子可保留原实现。直接 FX 入口会拒绝未支持的 ATen 重载及已检查的同名目标，对其他 Python 函数的限制见上表。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
 | P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
-| P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、零的符号和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
-| P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时使用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
+| P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、部分零符号组合和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
+| P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时，三维 `bmm` 以及二维 FP16 矩阵乘用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 | P1d　已完成 BF16 末轴 Softmax 热点 | 五种 PyTorch 入口共用参数解析。连续、零偏移的 BF16 `[B,M,128]` 沿末轴计算并输出 BF16 时，在一个内核中完成 FP32 归约和归一化。 | 两条后端上，`[4,128,128]` 的独立 Softmax 从 7 次内核调用降至 1 次，完整注意力从 14 次降至 8 次，保留单分区、两次编译的 `bmm` 和零回退。[真机用例](../tests/ascend/test_softmax_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
 | P1e　已完成 BF16 精确模式 GELU | 函数、模块和 ATen 入口共用准入条件。`approximate="none"` 的 BF16 GELU 复用逐元素调度。 | AscendC 和 PTO 上，前馈层从两个编译分区和一个 Torch GELU 变为一个编译分区，两次矩阵乘和 GELU 都进入 TileLang，回退次数为零。[真机用例](../tests/ascend/test_gelu_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
 | P2a　已完成只读连续切片输入 | 已支持的四则运算、ReLU、SiLU、BF16 精确 GELU、`exp/sqrt/rsqrt` 及平方（`square` 或 `pow(x, 2)`）可直接读取非零偏移切片。两个输入可共享或重叠存储，计算结果使用独立存储。 | AscendC/TVM-FFI 与 PTO 均已实测 FP16、BF16、FP32。基址按四个元素对齐时，从偏移 1 开始的加法切片使用标量，从偏移 4 开始且其他输入与形状均满足条件时可使用四路向量。[图执行测试](../tests/ascend/test_backend.py) · [传参说明](ascend-walkthrough.zh.md#readonly-slice-inputs) |
@@ -28,19 +40,19 @@
 
 ## 16 项计划与第一个评审点
 
-P2a、P2b 的归档提交为 `331ddd7`。下表从这两个里程碑之后开始计数。
+只读切片和转置输入在 `331ddd7` 归档，共享转置视图在 `a89f5a6` 加入。下表保留原 16 项计划的编号。
 
 | 优先级 | 里程碑与状态 |
 | --- | --- |
 | 最高，已完成 | 1. 分区返回共享存储的二维转置。视图与 ReLU 可在同一分区执行；首次校验及融合验证检查输入、输出间的存储关系。[调用示例](ascend-walkthrough.zh.md#readonly-matrix-transpose) |
-| 最高，已完成 | 2. 转置加法、融合加法与 ReLU、完整前馈层的性能归因。在同一设备对照 eager，同时记录宿主探针、实际设备任务和同步端到端耗时。[性能报告](benchmarks/transformer/attribution.zh.md) · [逐轮数据](benchmarks/transformer/graph-attribution.json) |
+| 最高，已完成 | 2. 在 `331ddd7` 后端上完成转置加法、融合加法与 ReLU、完整前馈层的一轮性能归因。在同一设备对照 eager，同时记录宿主探针、实际设备任务和同步端到端耗时。[性能报告](benchmarks/transformer/attribution.zh.md) · [逐轮数据](benchmarks/transformer/graph-attribution.json) |
 | 高，待开发 | 3. 跨步、偏移输入的加法、归约与矩阵乘。4. 空张量与空归约。5. 动态 batch 和标量 ABI。6. 扩展 GELU，评估另一种末轴 Softmax 宽度。 |
 | 中，待开发 | 7. 更多归约轴与多轴归约。8. 整数索引输出和 `max(dim)`。9. 批次广播矩阵乘。10. FP32 输入 GEMM。11. 单次原位写入。12. `MatchCast` 和受限 `relax.If`。 |
 | 长期，单独立项 | 13. AOTAutograd 训练。14. INT8 量化推理。15. CPU 原生执行。16. CUDA 原生执行。 |
 
-首轮评审保留现有默认融合策略。物理 5 号卡上，转置加偏置与 ReLU 融合成单内核后，两个后端的设备任务仍需约 61–67 µs，eager 约为 16 µs。完整前馈层的八次内核提交也是可测量的开销，PTO 的预分配提交探针约为 60 µs。[配对测量与波动说明](benchmarks/transformer/attribution.zh.md)
+该次测量使用 `331ddd7` 和物理 5 号卡。转置加偏置与 ReLU 融合成单内核后，两个后端的设备任务仍需约 61–67 µs，eager 约为 16 µs。完整前馈层的八次内核提交也是可测量的开销，PTO 的预分配提交探针约为 60 µs。[配对测量与波动说明](benchmarks/transformer/attribution.zh.md)
 
-下一项先在转置加偏置上验证分块读取的设备耗时，再扩展布局覆盖。验收用例包括 `x[:, ::2] + bias`、连续偏移切片的末轴求和，以及 `A @ B.T`，分别核对寻址、复制情况、数值及输出步幅。
+布局优化计划先在转置加偏置上验证分块读取的设备耗时，再扩展覆盖。对当前实现做新一轮性能归因，需要先修正上述探针。验收用例包括 `x[:, ::2] + bias`、连续偏移切片的末轴求和，以及 `A @ B.T`，分别核对寻址、复制情况、数值及输出步幅。
 
 ## 运行时与长期里程碑
 
@@ -54,6 +66,7 @@ P2a、P2b 的归档提交为 `331ddd7`。下表从这两个里程碑之后开始
 
 ## 各里程碑的验收口径
 
-- 用同一输入对照 **PyTorch eager**，覆盖 dtype、形状边界、第二次调用的新数据及声明支持范围以外的用例。复用[单元测试](../tests/unit)和[真机测试](../tests/ascend)。
+- 用同一输入对照 **PyTorch eager**，覆盖 dtype、形状边界、首次校验通过后同签名的新数据，以及声明支持范围以外的用例。对除法、平方根和归约，显式检查有限性、NaN 和零的符号。复用[单元测试](../tests/unit)和[真机测试](../tests/ascend)。
 - 从 **`torch.compile` 入口**运行，分别验证 AscendC 和 PTO 的实际适配器、目标分区的 `kernel_count > 0`、`compiled_calls > 0` 和 `fallback_calls == 0`。在 `ordered` 下还要核对 `targets` 和 `native_nodes`，因为 `strict=True` 仍允许计划内的 Torch 节点。[现有端到端断言](../tests/ascend/test_backend.py)
 - 对声称有加速的优化，用相同的输入、目标和运行条件记录**设备耗时和端到端耗时**。融合候选沿用现有至少三轮配对测量及可配置阈值，同时报告被拒绝的候选。[测量实现](../src/torch_tilelang/fusion.py)
+- 使用 `scripts/verify_npu.py` 验收时，在运行前核对被测包的导入路径与待验提交。当前脚本单独记录 checkout 的 HEAD 和发行版版本，多个工作树共用 editable 环境时可能指向不同源码。使用普通 Python 解释模式运行；`-O` 或 `PYTHONOPTIMIZE=1` 会移除基准与 soak 校验中的 `assert`。[验收脚本](../scripts/verify_npu.py)

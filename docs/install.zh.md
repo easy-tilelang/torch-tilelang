@@ -13,16 +13,17 @@
 | 依赖 | 要求 | 说明 |
 | --- | --- | --- |
 | Python | ≥ 3.10 | 见 `pyproject.toml` 的 `requires-python` |
-| setuptools | ≥ 77 | 见 `pyproject.toml` 的 `build-system.requires` |
+| setuptools | ≥ 77 | 源码构建时需要，由 pip 的构建隔离环境或当前构建环境提供 |
 | torch | 与 `torch_npu` 匹配 | 本包只声明依赖，不锁定已验证版本范围 |
 | torch_npu | 与 torch 匹配 | NPU 执行必需 |
-| TileLang | 开启 `USE_ASCEND=ON` 的构建 | 必须使用其自带的 TVM/Relax |
+| TileLang | 开启 `USE_ASCEND=ON` 的构建 | 使用该构建自带的 TVM/Relax、`tirx` 和相应目标的 codegen |
 | CANN | 与设备/驱动匹配 | AscendC 需要 `bisheng`；PTO 另需 `PTODSL`、`ptoas` |
 
 注意：
 
 - 本包是 **纯 Python 包**，不包含 kernel 编译器；真正的编译、缓存与启动由已安装的 Ascend 版 TileLang 提供。
 - `pyproject.toml` 声明 `dependencies = ["torch", "tilelang"]`，安装时应使用 `--no-deps`，避免 pip 从 PyPI 拉取并覆盖本地带 Ascend 支持的 TileLang。
+- 本仓 `8a8a84b` 的 AscendC 和 PTO 示例已在 Ascend 950PR 上验证。该环境使用 Python 3.12、Torch `2.12.0+cpu`、NPU 插件 `torch-npu 2.12.0.post2`，实际导入的 TileLang 版本为 `0.1.16+git4b03a249`。核验其他环境时也应检查下节的模块路径和 codegen。
 
 ---
 
@@ -33,7 +34,7 @@
 ```bash
 python -V
 python -m pip -V
-python -m pip list | grep -Ei 'torch|tilelang|pytest'
+python -m pip show torch torch-npu tilelang
 ```
 
 确认 TileLang 具备 Ascend 能力：
@@ -58,7 +59,7 @@ which ptoas      # 仅 PTO 后端需要
 python -c "import ptodsl"   # 仅 PTO 后端需要
 ```
 
-若 `TargetIsAscend` 为 `False` 或缺少对应 codegen，需要重新构建/安装带 `USE_ASCEND=ON` 的 TileLang。
+输出应包含 target kind `ascend`，且 `TargetIsAscend` 和所选后端的 codegen 均为 `True`。如果不满足，先根据打印的 `tilelang.__file__` 确认加载位置，再安装或重建带 Ascend 支持的 TileLang。[后端解析](../src/torch_tilelang/compat/tilelang.py)
 
 ---
 
@@ -86,22 +87,46 @@ python -m pip install --no-deps .
 ### 3.3 构建并安装 wheel
 
 ```bash
-python -m pip wheel . --no-deps -w dist
-python -m pip install --no-deps dist/*.whl
+wheel_dir=$(mktemp -d)
+python -m pip wheel . --no-deps -w "$wheel_dir"
 ```
 
-wheel 安装到独立环境后，可使用仓库脚本做入口冒烟检查（需从源码目录之外运行）：
+在同一 shell 切换到已准备好上述 Torch、TileLang 依赖的独立验证环境，安装这个 wheel，并在源码目录外检查包路径和两个入口：
 
 ```bash
-python /path/to/torch-tilelang/scripts/check_installed.py
+python -m pip install --no-deps "$wheel_dir"/torch_tilelang-*.whl
+(
+  cd "$wheel_dir" || exit 1
+  python - <<'PY'
+from pathlib import Path
+import sys
+import torch
+from torch._dynamo.backends.registry import lookup_backend
+
+for name in ("tilelang", "torch_tilelang_ascend"):
+    assert lookup_backend(name).__module__ == "torch_tilelang.backend"
+
+import torch_tilelang
+package = Path(torch_tilelang.__file__).resolve()
+print("wheel package:", package)
+assert package.is_relative_to(Path(sys.prefix).resolve())
+
+def model(x):
+    return torch.relu(x + 1)
+
+x = torch.arange(-4., 4.)
+compiled = torch.compile(model, backend="tilelang", fullgraph=True)
+torch.testing.assert_close(compiled(x), model(x))
+PY
+)
 ```
 
-> `scripts/check_installed.py` 会断言 `torch_tilelang` 位于 `sys.prefix` 下，因此 **不适用于 editable 安装**。
+CPU 调用验证 Dynamo 注册及 eager 回退。NPU 内核验证见第 4.3 节。仓库的 `scripts/check_installed.py` 另外断言 `tilelang.graph` 和 `tilelang.ascend.graph` 均无法被 Python 发现。依赖目录残留同名命名空间时，脚本会在该断言处中止，此时仍可用上面的步骤核验安装。使用 editable 安装时请运行第 4.1 节。[wheel 检查脚本](../scripts/check_installed.py)
 
 ### 3.4 开发/测试依赖（可选）
 
 ```bash
-python -m pip install pytest ruff
+python -m pip install 'pytest>=8' ruff
 ```
 
 注意：`pip install --no-deps -e ".[test]"` 中的 extras 同样会被 `--no-deps` 跳过，建议单独安装。
@@ -116,26 +141,32 @@ python -m pip install pytest ruff
 
 ```bash
 python - <<'PY'
-import importlib.metadata as md
+from importlib.metadata import distribution
+from pathlib import Path
 from torch._dynamo.backends.registry import lookup_backend
 
-print("dist:", md.version("torch-tilelang"))
-print("entry points:", [(e.name, e.value) for e in md.entry_points(group="torch_dynamo_backends")])
-print("backend:", lookup_backend("tilelang"))
-print("alias:", lookup_backend("torch_tilelang_ascend"))
+dist = distribution("torch-tilelang")
+print("dist:", dist.version)
+for ep in dist.entry_points:
+    if ep.group == "torch_dynamo_backends":
+        print(ep.name, ep.value, lookup_backend(ep.name).__module__)
+import torch_tilelang
+print("loaded package:", Path(torch_tilelang.__file__).resolve())
 PY
 ```
 
 预期：
 
 - `entry points` 中包含 `tilelang` 与 `torch_tilelang_ascend`，值均为 `torch_tilelang.backend:tilelang_backend`；
-- `lookup_backend(...)` 返回 `torch_tilelang.backend` 中的函数，而不是抛出 `InvalidBackend`。
+- 最后一列均为 `torch_tilelang.backend`。使用 editable 安装时，`loaded package` 应指向要验证的 checkout 下的 `src/torch_tilelang/__init__.py`。多份 checkout 共用一个环境时，发行版版本号可能相同。
 
-### 4.2 无需 NPU 的冒烟测试
+### 4.2 CPU 单元测试与源码生成
+
+从仓库根目录运行。部分单元测试会构造 Ascend 后端上下文，`tests/ascend` 也会先检查 TileLang 的 Ascend 构建能力。可在有该构建的主机上验证转换和源码生成。检查 pytest 的通过、跳过和实际收集数量。
 
 ```bash
 # 单元测试：FX 转换、Relax 合法化、Torch 张量执行
-python -m pytest tests/unit -q -ra
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/unit -q -ra
 
 # Ascend 源码生成（不执行设备 kernel）
 python -m pytest tests/ascend -q -ra -m "not ascend and not pto"
@@ -147,17 +178,19 @@ python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 ### 4.3 NPU 端到端验证
 
 ```bash
-# 默认 AscendC（排除 PTO 用例）
-python examples/ascend/test_torch_compile.py -m "not pto"
+# 在可见设备中的第一张卡验证默认 AscendC
+TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/test_torch_compile.py -m "not pto" --device npu:0
 
-# 包含 PTO
-python examples/ascend/test_torch_compile.py
+# 验证显式 PTO，并指定 dtype 和随机种子
+python -m pytest -q -ra examples/ascend/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
 
-# 指定设备/dtype/seed
-python examples/ascend/test_torch_compile.py --device npu:1 --dtype bfloat16 --seed 0
+# 验证编译分区、实际内核数和适配器（AscendC 与 PTO）
+python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
 ```
 
-更完整的验收（回归、示例、soak、benchmark）见 `scripts/verify_npu.py`（`--help` 查看各 stage）。
+示例的 `--device` 接受可见设备的**逻辑编号**。验收脚本的 `--physical-device` 接受分配范围内的**物理卡号**，然后将该卡映射成子进程的 `npu:0`。省略卡号时，脚本在可见范围内选择健康的空闲卡。默认报告目录为 checkout 旁的 `torch-tilelang-artifacts/`，自定义 `--output` 须位于源码目录外。
+
+运行 `python scripts/verify_npu.py --stage regression` 执行 AscendC 回归。选择 `--stage pto` 可独立执行 PTO 的源码生成、运行时、缓存、soak 和基准检查。`--stage all --include-pto` 分别写入两套结果，总退出码按 AscendC 计算。需要以 PTO 结果作门禁时，使用独立的 `--stage pto`。验收前用第 4.1 节确认被测包路径，并使用普通 Python 模式运行脚本，`-O` 会移除其中的验收断言。[验收脚本](../scripts/verify_npu.py)
 
 ---
 
@@ -165,7 +198,7 @@ python examples/ascend/test_torch_compile.py --device npu:1 --dtype bfloat16 --s
 
 | 目标 | 配置 |
 | --- | --- |
-| AscendC（默认） | 不设置，或 `options={"target": "ascendc"}` |
+| AscendC（默认） | 保持 `TILELANG_DEFAULT_TARGET` 未设置，或显式传 `options={"target": "ascendc"}` |
 | PTO | `options={"target": "pto"}` 或 `TILELANG_DEFAULT_TARGET=pto` |
 
 - 显式 `target` 优先于 `TILELANG_DEFAULT_TARGET`；
@@ -176,7 +209,10 @@ python examples/ascend/test_torch_compile.py --device npu:1 --dtype bfloat16 --s
 ```python
 import torch
 
-compiled = torch.compile(model, backend="tilelang", fullgraph=True, options={"target": "pto"})
+x = torch.tensor([-1., 2.], device="npu:0")
+compiled = torch.compile(torch.relu, backend="tilelang", fullgraph=True,
+                         options={"target": "pto", "strict": True})
+torch.testing.assert_close(compiled(x), torch.relu(x))
 ```
 
 ---
@@ -262,10 +298,10 @@ PTO 执行额外要求：
 
 ### 6.7 融合计时的已知问题
 
-- **NPU 冷缓存计时。** 在 Ascend 950PR、x86 驱动 25.7.rc1、CANN 9.3.0 上，使用 `fusion="profile"` 和默认的 `benchmark_backend="event"` 时，驱动在计时前返回 `aclrtDeviceL2CacheFlush failed: 207000`。AscendC 和 PTO 的融合选择都会在这里中止。需要运行已编译的分区时，可使用默认的 `fusion="off"`。驱动支持条件与进展见 [TileLang #4432](https://github.com/tile-ai/tilelang/issues/4432)。
+- **NPU 冷缓存计时。** 较早的 Ascend 950PR 环境（x86 驱动 25.7.rc1、CANN 9.3.0）曾在 `fusion="profile"` 的 event 计时阶段返回 `aclrtDeviceL2CacheFlush failed: 207000`。实际处理取决于所安装的 TileLang 如何上报该错误。当它抛出 `ProfileUnavailableError` 时，融合选择器记录 `measurement unavailable` 并使用已编译的未融合版本。普通运行时错误继续抛出。默认 `fusion="off"` 会跳过候选计时。[计时适配](../src/torch_tilelang/compat/profiler.py) · [融合选择](../src/torch_tilelang/fusion.py)
 - **可选的 msprof 计时。** 当已安装的 TileLang 缺少 `tilelang.profiler.errors.ProfileUnavailableError` 时，选择 `benchmark_backend="msprof"` 会让融合选择器记录 `measurement unavailable` 并沿用已编译的未融合版本。CPU 测试会跳过依赖该异常类型的用例，另有兼容测试验证这个行为。
 
-在包含 [TileLang PR #4408](https://github.com/tile-ai/tilelang/pull/4408) 的构建上，上述环境的 `tests/ascend` 有 279 项通过，2 项因冷缓存计时失败。`tests/unit` 有 193 项通过，1 项因缺少可选接口跳过。可用以下命令复查这两个计时限制。
+用当前环境分别验证两种目标的融合选择和 profiler 异常适配。
 
 ```bash
 python -m pytest -q tests/ascend/test_backend.py::test_profiled_torch_compile_records_fusion_decision
@@ -297,4 +333,4 @@ editable 安装卸载后会移除 entry point；如需保留源码，仅需重�
 
 ---
 
-*本文更新于 2026-11-26。对应依赖声明见 `pyproject.toml`，后端解析见 `src/torch_tilelang/compat/tilelang.py`。*
+依赖与入口声明见 [pyproject.toml](../pyproject.toml)，默认配置见 [GraphConfig](../src/torch_tilelang/config.py)。
