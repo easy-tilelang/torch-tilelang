@@ -14,12 +14,13 @@ from .fx_ops import (
     GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason,
     softmax_args, transpose_view_input,
 )
-from .layout import has_compact_strides, is_dense_transpose
+from .layout import LINEAR_NPU_STORAGE_ERROR, has_compact_strides, has_linear_npu_storage, is_dense_transpose
 
 
 _CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
 _BINARY_ARITHMETIC = {"add", "sub", "subtract", "mul", "multiply", "div", "divide", "truediv", "true_divide"}
 _REDUCTIONS = {"sum", "mean", "amax", "softmax"}
+_GET_DATA_ATTR = getattr(torch._C._autograd, "_get_data_attr", None)
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,21 @@ def target_name(node: fx.Node) -> str:
     if isinstance(target, (str, torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
         return str(target)
     return f"{target.__module__}.{target.__qualname__}" if hasattr(target, "__qualname__") else str(target)
+
+
+def _data_alias_storage_reason(node, placeholders):
+    for operand in node.all_input_nodes:
+        if operand.op != "call_function" or operand.target is not _GET_DATA_ATTR:
+            continue
+        # Dynamo traces tensor.data with the alias's logical metadata, but
+        # only the concrete source can tell us its physical NPU format.
+        sources = operand.all_input_nodes
+        source = placeholders.get(sources[0]) if len(sources) == 1 and sources[0].op == "placeholder" else None
+        if type(source) not in (torch.Tensor, torch.nn.Parameter) or source.device.type == "meta":
+            return "Cannot determine physical storage for Tensor.data input"
+        if not has_linear_npu_storage(source):
+            return LINEAR_NPU_STORAGE_ERROR
+    return None
 
 
 def _native_reason(node, submodules, placeholders, support, validate_inputs):
@@ -76,6 +92,9 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     if not node.users:
         return "unused result retained in original order"
 
+    reason = _data_alias_storage_reason(node, placeholders)
+    if reason is not None:
+        return reason
     operands = matmul_args(node) if name in GEMM_NAMES else node.all_input_nodes
     inputs = [example_value(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
     output = example_value(node, placeholders)

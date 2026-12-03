@@ -15,6 +15,7 @@ TRANSPOSE_LAYOUT_ERROR_ATTR = "torch_tilelang.transpose_layout_error"
 TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
 TRANSPOSE_VIEWS_ATTR = "torch_tilelang.has_transpose_views"
 TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
+LINEAR_NPU_STORAGE_ERROR = "Ascend graph inputs require linear NPU storage"
 
 
 def is_transpose_view_call(expr) -> bool:
@@ -82,7 +83,7 @@ def input_layout_reason(
     if value.layout != torch.strided:
         return "Ascend graph inputs must be contiguous"
     if not _linear_storage_for_call(value, linear_storage_by_id):
-        return "Ascend graph inputs require linear NPU storage"
+        return LINEAR_NPU_STORAGE_ERROR
     if value.is_neg():
         return "Ascend graph inputs cannot have a lazy negative bit"
     if allow_transpose and is_dense_transpose(value):
