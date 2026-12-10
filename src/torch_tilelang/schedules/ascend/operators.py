@@ -466,7 +466,7 @@ def try_schedule_gemm(func, config=None):
     a, b, output = buffers[0], buffers[1], buffers[-1]
     a_shape, b_shape, out_shape = _shape(a), _shape(b), _shape(output)
     rank = len(out_shape)
-    if rank not in (2, 3) or len(a_shape) != rank or len(b_shape) != rank or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16"):
+    if rank not in (2, 3) or len(a_shape) != rank or len(b_shape) != rank or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16", "float32"):
         return None
     batched = rank == 3
     batch_shape = out_shape[:-2]

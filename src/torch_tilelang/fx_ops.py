@@ -32,6 +32,8 @@ _ATEN_OVERLOADS = {
     "matmul": ("default",),
     "mm": ("default",),
     "bmm": ("default",),
+    "linear": ("default",),
+    "addmm": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),
@@ -251,7 +253,9 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
         if inplace is not False:
             return "native in-place SiLU"
-    elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
+    elif target is not pow and target is not torch._C._nn.linear and not any(
+        target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)
+    ):
         return "native external or opaque callable"
     if name == "gelu" and placeholders is not None:
         return gelu_partition_reason(node, placeholders)

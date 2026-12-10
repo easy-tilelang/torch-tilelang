@@ -121,8 +121,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         reason = gemm_shape_reason(lhs.shape, rhs.shape, batched=batched)
         if reason is not None:
             return reason
-        if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype:
-            return "GEMM requires matching fp16/bf16 matrices"
+        if lhs.dtype not in (torch.float16, torch.bfloat16, torch.float32) or lhs.dtype != rhs.dtype:
+            return "GEMM requires matching fp16/bf16/fp32 matrices"
         if lhs.shape[-1] != 1 or (not batched and lhs.dtype != torch.float16):
             reason = gemm_dma_reason(lhs.shape, rhs.shape)
             if reason is not None:
