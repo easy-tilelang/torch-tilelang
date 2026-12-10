@@ -21,6 +21,7 @@ _ATEN_OVERLOADS = {
     "true_divide": _BINARY,
     "relu": ("default",),
     "sigmoid": ("default",),
+    "cat": ("default",),
     "gelu": ("default",),
     "silu": ("default",),
     "rms_norm": ("default",),

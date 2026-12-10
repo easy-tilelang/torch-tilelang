@@ -25,12 +25,14 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
             raise UnsupportedScheduleError(f"View inputs require a read-only elementwise schedule: {error}") from error
         elementwise_error = error
 
+    from .concat import try_schedule_concat
     from .operators import try_schedule_gemm, try_schedule_reduction
     from .reduction_epilogue import try_schedule_reduction_epilogue
     from .reduction_prologue import try_schedule_reduction_prologue
     from .softmax import try_schedule_softmax
 
     for schedule in (
+        try_schedule_concat,
         try_schedule_softmax,
         try_schedule_reduction,
         try_schedule_gemm,
