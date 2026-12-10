@@ -1,4 +1,12 @@
-"""Ascend schedules for products and weighted sums with broadcast inputs."""
+"""Ascend SIMT schedules for sums whose update term re-reads broadcast operands.
+
+Rather than recognizing a handful of graph shapes, this rule proves the block
+structure of one zero-seeded sum and then re-emits the graph's own update term
+at the flattened launch coordinates. Any proven operand order, dtype mix, rank
+and reduction axis is therefore supported without new pattern code, and the
+term's arithmetic tree is copied verbatim so the fused kernel rounds like the
+decomposed baseline.
+"""
 
 import math
 
@@ -6,162 +14,180 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import tirx
 
-from .operators import _equal, _finish, _nodes, _prepare, _settings, _shape
+from .elementwise import legalize_scalar_arithmetic
+from .operators import _accumulator_load, _coordinates, _finish, _indices_equal, _nodes, _prepare, _settings, _shape
+
+_TERM_DTYPES = ("float32", "float16", "bfloat16")
 
 
-def _product_term(buffers, batch, position, head, column):
-    weight, scale, activation, value = buffers[:-1]
-    first = tirx.Cast("float32", weight[head, column])
-    second = tirx.Cast("float32", scale[head, column])
-    return (activation[batch, position, head, column] * (first * second)) * value[batch, position, head, column]
-
-
-def _weighted_term(buffers, batch, singleton, column, index):
-    numerator, denominator, value = buffers[:-1]
-    zero = tirx.const(0, singleton.dtype)
-    return value[batch, index, column] * (numerator[batch, index, column] / denominator[batch, zero, column])
-
-
-def _match_buffers(buffers):
-    shapes = [_shape(buffer) for buffer in buffers]
-    if any(shape is None for shape in shapes):
+def _term(block, output, analyzer):
+    """Prove one complete zero-seeded sum and return its update term."""
+    store, initial = block.body, block.init
+    if not isinstance(store, tirx.BufferStore) or not store.buffer.same_as(output):
         return None
-    dtypes = [str(buffer.dtype) for buffer in buffers]
-    if len(buffers) == 5:
-        w, s, activation, value, out = shapes
-        if (
-            len(activation) == 4 and w == s == activation[2:] and value == activation and out == activation[:3]
-            and dtypes == ["bfloat16", "bfloat16", "float32", "float32", "float32"]
-        ):
-            return "fused_last_axis_product_sum", activation[-1], _product_term
-    if len(buffers) == 4:
-        numerator, denominator, value, out = shapes
-        if (
-            len(numerator) == 3 and value == numerator and denominator == out == (numerator[0], 1, numerator[2])
-            and all(dtype == "float32" for dtype in dtypes)
-        ):
-            return "fused_middle_axis_weighted_sum", numerator[1], _weighted_term
+    if not isinstance(initial, tirx.BufferStore) or not initial.buffer.same_as(output):
+        return None
+    if not tvm.ir.structural_equal(initial.value, tirx.const(0, str(output.dtype))):
+        return None
+    if not _indices_equal(initial.indices, store.indices, analyzer):
+        return None
+    if not isinstance(store.value, tirx.Add):
+        return None
+    if _accumulator_load(store.value.a, store.buffer, store.indices):
+        return store.value.b
+    if _accumulator_load(store.value.b, store.buffer, store.indices):
+        return store.value.a
     return None
 
 
-def _matches_sum(block, buffers, extent, make_term):
-    """Prove the complete row and summation indices before flattening the launch."""
-    output = buffers[-1]
-    store, initial = block.body, block.init
-    if not isinstance(initial, tirx.BufferStore) or not isinstance(store.value, tirx.Add):
-        return False
-    axes = list(block.iter_vars)
-    domains = [*_shape(output), extent]
-    if len(axes) != len(domains):
-        return False
-    for axis, size, kind in zip(axes, domains, [tirx.IterVar.DataPar] * 3 + [tirx.IterVar.CommReduce]):
-        if axis.iter_type != kind or not _equal(axis.dom.min, 0) or not _equal(axis.dom.extent, size):
-            return False
-    spatial = [axis.var for axis in axes[:-1]]
-    accumulator = output[tuple(spatial)]
-    term = make_term(buffers, *spatial, axes[-1].var)
-    # Exact structural comparison also preserves the FP32 multiplication order
-    # and the division preceding the middle-axis product.
-    return (
-        tvm.ir.structural_equal(initial, tirx.BufferStore(output, tirx.const(0, "float32"), spatial))
-        and tvm.ir.structural_equal(store, tirx.BufferStore(output, accumulator + term, spatial))
-    )
+def _rebind(kernel, func):
+    """Keep the caller ABI and bind the rebuilt body to the original buffers."""
+    inputs = list(func.params[:-1])
+    buffer_map = {param: func.buffer_map[param] for param in inputs}
+    for param, buffer in kernel.buffer_map.items():
+        buffer_map[param] = buffer
+    return tirx.PrimFunc([*inputs, *kernel.params], kernel.body, kernel.ret_type, buffer_map, kernel.attrs)
+
+
+def _stored(value, dtype):
+    return value if str(value.dtype) == dtype else tirx.Cast(dtype, value)
 
 
 def try_schedule_reduction_prologue(func, config=None):
-    """Recognize a single fully inlined, zero-initialized FP32 weighted sum."""
-    if len(func.params) not in (4, 5) or any(param not in func.buffer_map for param in func.params):
+    """Fuse one zero-seeded sum whose update term is a broadcast expression."""
+    if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         return None
-    output = func.buffer_map[func.params[-1]]
-    if len(output.shape) != 3 or str(output.dtype) != "float32":
-        return None
-    # compute_inline can erase a predicate on an intermediate store.
     if any(stmt.predicate is not None for stmt in _nodes(func.body, (tirx.BufferLoad, tirx.BufferStore))):
         return None
     prepared = _prepare(func)
     if prepared is None:
         return None
     normalized, blocks, reduction = prepared
-    buffers = _prologue_buffers(normalized, reduction)
-    if len(blocks) != 1 or (matched := _match_buffers(buffers)) is None:
+    if len(blocks) != 1:
         return None
-    rule, extent, make_term = matched
-    if not _matches_sum(reduction, buffers, extent, make_term):
+    buffers = [normalized.buffer_map[param] for param in normalized.params]
+    output = buffers[-1]
+    shape = _shape(output)
+    if shape is None:
         return None
-    output_shape = _shape(buffers[-1])
-    rows = math.prod(output_shape)
+    analyzer = tvm.arith.Analyzer()
+    term = _term(reduction, output, analyzer)
+    if term is None:
+        return None
+    spatial = [block_axis for block_axis in reduction.iter_vars if block_axis.iter_type == tirx.IterVar.DataPar]
+    reductions = [block_axis for block_axis in reduction.iter_vars if block_axis.iter_type == tirx.IterVar.CommReduce]
+    if len(reductions) != 1 or len(spatial) not in (len(shape), len(shape) - 1):
+        return None
+    if any(not analyzer.can_prove_equal(block_axis.dom.min, 0) for block_axis in spatial):
+        return None
+    if len(reduction.body.indices) != len(shape):
+        return None
+    # Bind every block variable to the output coordinate it really covers. A
+    # keep-dimensional reduction may either iterate the singleton axis or store
+    # a literal zero; both forms are accepted, and a proven value of zero is
+    # used for a singleton iteration variable that never reaches the store.
+    coverage = []
+    covered = []
+    for axis, index in enumerate(reduction.body.indices):
+        if isinstance(index, tirx.Var):
+            matched = next(
+                (block_axis for block_axis in spatial
+                 if index.same_as(block_axis.var) and not any(index.same_as(seen) for seen in covered)),
+                None,
+            )
+            if matched is None:
+                return None
+            covered.append(index)
+            coverage.append((index, axis))
+        elif not analyzer.can_prove_equal(index, 0) or shape[axis] != 1:
+            # A literal store index is only the singleton axis value.
+            return None
+    for block_axis in spatial:
+        if any(block_axis.var.same_as(seen) for seen in covered):
+            continue
+        if not analyzer.can_prove_equal(block_axis.dom.extent, 1):
+            return None
+        coverage.append((block_axis.var, None))
+    for variable, axis in coverage:
+        block_axis = next(candidate for candidate in spatial if candidate.var.same_as(variable))
+        if axis is not None and not analyzer.can_prove_equal(block_axis.dom.extent, shape[axis]):
+            return None
+    extent = reductions[0].dom.extent
+    if not isinstance(extent, tirx.IntImm) or int(extent) <= 0:
+        return None
+    if not analyzer.can_prove_equal(reductions[0].dom.min, 0):
+        return None
+    extent = int(extent)
+    loop_vars = [block_axis.var for block_axis in reduction.iter_vars]
+    # Re-emitting a term is only sound when the block variables are its whole
+    # free-variable set; a foreign symbol would become unbound in the new kernel.
+    if any(not any(variable.same_as(loop_var) for loop_var in loop_vars) for variable in _nodes(term, tirx.Var)):
+        return None
+    # The output buffer is written by this block, so a read of it would alias.
+    if any(not any(candidate.same_as(buffer) for buffer in buffers[:-1]) for candidate in _nodes(term, tirx.BufferLoad)):
+        return None
+    if str(term.dtype) not in _TERM_DTYPES:
+        return None
+    term = legalize_scalar_arithmetic(term)
+
+    rows = math.prod(shape)
     cores, threads = _settings(config, rows)
     threads = min(threads, 1 << (extent - 1).bit_length())
     tiles = (rows + cores - 1) // cores
     row_dtype = "uint32" if tiles * cores >= 2**31 else "int32"
-    chunk_size = min(extent, 16384)
-    chunks = (extent + chunk_size - 1) // chunk_size
-    col_dtype = "uint32" if chunks * chunk_size >= 2**31 else "int32"
-    singleton_middle = rule == "fused_middle_axis_weighted_sum" and extent == 1
+    chunk = min(extent, 16384)
+    chunks = (extent + chunk - 1) // chunk
+    column_dtype = "uint32" if chunks * chunk >= 2**31 else "int32"
+    out_dtype = str(output.dtype)
 
     def contribution(row, column):
-        batch = row // (output_shape[1] * output_shape[2])
-        middle = (row // output_shape[2]) % output_shape[1]
-        last = row % output_shape[2]
-        return make_term(buffers, batch, middle, last, column)
+        fused = {reductions[0].var: column}
+        values = _coordinates(shape, row)
+        for variable, axis in coverage:
+            fused[variable] = tirx.IntImm("int32", 0) if axis is None else values[axis]
+        value = tirx.stmt_functor.substitute(term, fused)
+        return value if str(value.dtype) == "float32" else tirx.Cast("float32", value)
+
+    if extent == 1:
+        # A singleton sum must not be re-seeded with +0: copying keeps the sign
+        # of zero and any subnormal value exactly as the producer wrote it.
+        @T.prim_func
+        def singleton(Y: T.Tensor(shape, out_dtype)):
+            with T.Kernel(cores) as bx:
+                y = T.Tensor((rows,), out_dtype, Y.data)
+                for tile in T.serial(tiles):
+                    row = T.Cast(row_dtype, tile) * cores + bx
+                    if row < rows:
+                        with T.SimtVF(threads=threads):
+                            for i in T.Parallel(1):
+                                y[row] = _stored(contribution(row, i), out_dtype)
+
+        return _finish(_rebind(singleton, normalized), func, "fused_row_prologue_sum")
 
     @T.prim_func
-    def weighted_sum(Y: T.Tensor(output_shape, "float32")):
+    def kernel(Y: T.Tensor(shape, out_dtype)):
         with T.Kernel(cores) as bx:
-            y = T.Tensor((rows,), "float32", Y.data)
+            y = T.Tensor((rows,), out_dtype, Y.data)
             for tile in T.serial(tiles):
                 row = T.Cast(row_dtype, tile) * cores + bx
                 if row < rows:
                     with T.SimtVF(threads=threads):
-                        if singleton_middle:
-                            # Match the existing middle-axis singleton sum,
-                            # which copies the value including its sign of zero.
+                        partial = T.alloc_reducer((1,), "float32", op="sum")
+                        result = T.alloc_fragment((1,), "float32")
+                        if chunks > 1:
                             for i in T.Parallel(1):
-                                y[row] = contribution(row, i)
-                        else:
-                            partial = T.alloc_reducer((1,), "float32", op="sum")
-                            result = T.alloc_fragment((1,), "float32")
+                                result[i] = T.float32(0)
+                        for part in T.serial(chunks):
                             if chunks > 1:
-                                for i in T.Parallel(1):
-                                    result[i] = T.float32(0)
-                            for chunk in T.serial(chunks):
-                                if chunks > 1:
-                                    T.reducer_init(partial, result[0])
-                                else:
-                                    T.reducer_init(partial)
-                                for lane in T.Parallel(chunk_size):
-                                    col = T.Cast(col_dtype, chunk) * chunk_size + lane
-                                    if col < extent:
-                                        T.reducer_update(partial[0], contribution(row, col))
-                                T.finalize_reducer(partial, result)
-                            for i in T.Parallel(1):
-                                y[row] = result[i]
+                                T.reducer_init(partial, result[0])
+                            else:
+                                T.reducer_init(partial)
+                            for lane in T.Parallel(chunk):
+                                column = T.Cast(column_dtype, part) * chunk + lane
+                                if column < extent:
+                                    T.reducer_update(partial[0], contribution(row, T.Cast("int32", column)))
+                            T.finalize_reducer(partial, result)
+                        for i in T.Parallel(1):
+                            y[row] = _stored(result[i], out_dtype)
 
-    # Expressions generated by make_term read the original input buffers.
-    # Keep those handles in their original call_tir positions.
-    inputs = list(normalized.params[:-1])
-    buffer_map = {param: normalized.buffer_map[param] for param in inputs}
-    buffer_map.update(weighted_sum.buffer_map)
-    kernel = tirx.PrimFunc(
-        [*inputs, *weighted_sum.params], weighted_sum.body, weighted_sum.ret_type, buffer_map, weighted_sum.attrs
-    )
-    return _finish(kernel, func, rule)
-
-
-def _prologue_buffers(func, block):
-    """Recover operand roles from the summed expression, independent of input ABI order."""
-    if not isinstance(block.body.value, tirx.Add):
-        return []
-    inputs = [func.buffer_map[param] for param in func.params[:-1]]
-    loads = [node.buffer for node in _nodes(block.body.value.b, tirx.BufferLoad)]
-    if len(loads) != len(inputs) or set(loads) != set(inputs):
-        return []
-    # The exact expression and all indices are subsequently proved in
-    # _matches_sum. These lists only identify candidate roles in expression order.
-    if len(loads) == 4:
-        activation, weight, scale, value = loads
-        roles = [weight, scale, activation, value]
-    else:
-        value, numerator, denominator = loads
-        roles = [numerator, denominator, value]
-    return [*roles, func.buffer_map[func.params[-1]]]
+    return _finish(_rebind(kernel, normalized), func, "fused_row_prologue_sum")
