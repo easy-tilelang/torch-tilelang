@@ -79,10 +79,10 @@ _INPLACE_OPERATORS = frozenset(
     }
 )
 _PURE_TORCH_BOUNDARIES = frozenset({
-    torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu,
+    torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu,
     torch.rms_norm, torch.nn.functional.rms_norm,
 })
-_PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh", "sigmoid"})
+_PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh"})
 
 
 def _is_dtype_query(node: fx.Node) -> bool:

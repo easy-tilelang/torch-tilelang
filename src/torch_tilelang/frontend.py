@@ -62,6 +62,20 @@ def _legalize_silu(bb, call):
     return bb.call_te(silu, call.args[0], primfunc_name_hint="silu")
 
 
+def _legalize_sigmoid(bb, call):
+    def sigmoid(x):
+        def compute(*indices):
+            # Express sigmoid via exp so the elementwise schedule's supported
+            # intrinsic whitelist (exp/sqrt/rsqrt/fabs) covers it, instead of
+            # emitting a tir.sigmoid intrinsic the Ascend codegen may not lower.
+            value = x[indices].astype("float32")
+            return (1.0 / (1.0 + tirx.exp(-value))).astype(x.dtype)
+
+        return te.compute(x.shape, compute, name="sigmoid")
+
+    return bb.call_te(sigmoid, call.args[0], primfunc_name_hint="sigmoid")
+
+
 def _legalize_binary(bb, call):
     lhs, rhs = call.args
     if lhs.same_as(rhs):
@@ -577,6 +591,7 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     legalizers = {f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}
     legalizers["relax.nn.relu"] = _legalize_relu
     legalizers["relax.nn.silu"] = _legalize_silu
+    legalizers["relax.sigmoid"] = _legalize_sigmoid
     mod = tvm.transform.Sequential(
         [
             relax.transform.LegalizeOps(legalizers),
