@@ -26,9 +26,17 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
         elementwise_error = error
 
     from .operators import try_schedule_gemm, try_schedule_reduction
+    from .reduction_epilogue import try_schedule_reduction_epilogue
+    from .reduction_prologue import try_schedule_reduction_prologue
     from .softmax import try_schedule_softmax
 
-    for schedule in (try_schedule_softmax, try_schedule_reduction, try_schedule_gemm):
+    for schedule in (
+        try_schedule_softmax,
+        try_schedule_reduction,
+        try_schedule_gemm,
+        try_schedule_reduction_epilogue,
+        try_schedule_reduction_prologue,
+    ):
         scheduled = schedule(func, config)
         if scheduled is not None:
             return scheduled

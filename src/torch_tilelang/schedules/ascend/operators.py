@@ -31,6 +31,27 @@ def _equal(a, b):
     return tvm.arith.Analyzer().can_prove_equal(a, b)
 
 
+def _indices_equal(actual, expected, analyzer):
+    """Prove every index expression without materializing a second analyzer."""
+    return len(actual) == len(expected) and all(analyzer.can_prove_equal(a, b) for a, b in zip(actual, expected))
+
+
+def _coordinates(shape, position):
+    """Mixed-radix coordinates of a compact layout at one flat position.
+
+    Fused schedules relaunch an already-flattened iteration space, so every
+    proven buffer read has to be re-addressed from an output position. Keeping
+    this in one place lets the reduction prologue and epilogue share the same
+    addressing rule as the existing schedules.
+    """
+    coordinates = []
+    stride = 1
+    for extent in reversed(shape):
+        coordinates.append((position // stride) % extent)
+        stride *= extent
+    return list(reversed(coordinates))
+
+
 def _shape(buffer):
     if buffer.scope() != "global" or str(buffer.dtype) not in _FLOAT_DTYPES:
         return None
