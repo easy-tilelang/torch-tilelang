@@ -103,14 +103,17 @@ def validate_inputs(
         raise UnsupportedGraphError("Matrix transpose views require standard Torch tensor inputs")
     if not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
         raise UnsupportedGraphError("Ascend graph inputs must be tensors")
-    device = inputs[0].device
+    float_inputs = [value for value in inputs if value.dtype not in (torch.int32, torch.int64)]
+    device = float_inputs[0].device if float_inputs else inputs[0].device
     if require_npu and device.type != "npu":
         raise UnsupportedGraphError("Ascend graph compilation requires NPU tensors")
     for value in inputs:
-        if value.device != device:
-            raise UnsupportedGraphError("Ascend graph inputs must use the same device")
         if value.dtype not in (*_FLOAT_DTYPES, torch.int32, torch.int64):
             raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, float32, int32, and int64")
+        # Integer index/offset tensors may live on the host and are moved onto the
+        # device by the runner; floating tensors must share the compute device.
+        if value.device != device and value.dtype not in (torch.int32, torch.int64):
+            raise UnsupportedGraphError("Ascend graph inputs must use the same device")
         if value.requires_grad and torch.is_grad_enabled():
             raise UnsupportedGraphError("Ascend graph compilation currently supports inference tensors only")
         layout_reason = input_layout_reason(value, allow_storage_offset=allow_storage_offset, allow_transpose=allow_transpose)
@@ -221,6 +224,33 @@ class _AscendFXImporter(TorchFXImporter):
             return te.compute((batch, dim), compute, name="embedding_bag")
 
         return self.block_builder.emit_te(emb_bag, indices, weight, primfunc_name_hint="embedding_bag")
+
+    def _getitem(self, node):
+        index = node.args[1] if len(node.args) > 1 else None
+        advanced = (
+            isinstance(index, tuple) and len(index) == 3
+            and isinstance(index[0], slice) and index[0].start is None and index[0].stop is None and index[0].step is None
+            and isinstance(index[1], torch.fx.Node) and isinstance(index[2], torch.fx.Node)
+        )
+        if advanced:
+            base = self.env[node.args[0]]
+            first = self.env[index[1]]
+            second = self.env[index[2]]
+            z_shape = [int(dim) for dim in base.struct_info.shape.values]
+            first_shape = [int(dim) for dim in first.struct_info.shape.values]
+            second_shape = [int(dim) for dim in second.struct_info.shape.values]
+            if len(z_shape) == 3 and len(first_shape) == 1 and first_shape == second_shape:
+                batch = z_shape[0]
+                count = first_shape[0]
+
+                def gather(z, ii, jj):
+                    def compute(b, t):
+                        return z[b, ii[t], jj[t]]
+
+                    return te.compute((batch, count), compute, name="getitem")
+
+                return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
+        return super()._getitem(node)
 
     def _transpose_contiguous(self, node):
         value = self.env[node.args[0]]

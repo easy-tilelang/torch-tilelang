@@ -411,7 +411,18 @@ class TorchGraphRunner:
             raise ValueError("Transpose views require graph inputs with standard tensor dispatch")
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
-        device = args[0].device
+        float_args = [
+            value for value in args
+            if isinstance(value, torch.Tensor) and value.dtype not in (torch.int32, torch.int64)
+        ]
+        device = float_args[0].device if float_args else args[0].device
+        # Host-side integer index/offset constants are staged onto the device.
+        args = tuple(
+            value.to(device)
+            if isinstance(value, torch.Tensor) and value.dtype in (torch.int32, torch.int64) and value.device != device
+            else value
+            for value in args
+        )
         self._check_device(device)
         for value, spec, layout in zip(args, self.input_specs, self._input_layouts):
             if (

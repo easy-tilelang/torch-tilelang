@@ -42,7 +42,22 @@ _ATEN_OVERLOADS = {
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous", "getitem"}
+
+
+def getitem_reason(node):
+    """Admit only ``x[:, i, j]`` with two tensor indices and a full leading slice."""
+    if node.op != "call_function" or len(node.args) < 2:
+        return "native getitem"
+    index = node.args[1]
+    if not (isinstance(index, tuple) and len(index) == 3):
+        return "getitem requires a three-part index"
+    head, first, second = index
+    if not (isinstance(head, slice) and head.start is None and head.stop is None and head.step is None):
+        return "getitem supports a full leading slice only"
+    if not isinstance(first, torch.fx.Node) or not isinstance(second, torch.fx.Node):
+        return "getitem requires two tensor index operands"
+    return None
 
 
 def transpose_contiguous(x):
