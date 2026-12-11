@@ -31,12 +31,14 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     from .operators import try_schedule_gemm, try_schedule_reduction
     from .reduction_epilogue import try_schedule_reduction_epilogue
     from .reduction_prologue import try_schedule_reduction_prologue
+    from .reshape import try_schedule_reshape
     from .softmax import try_schedule_softmax
 
     for schedule in (
         try_schedule_concat,
         try_schedule_embedding_bag,
         try_schedule_getitem,
+        try_schedule_reshape,
         try_schedule_softmax,
         try_schedule_reduction,
         try_schedule_gemm,

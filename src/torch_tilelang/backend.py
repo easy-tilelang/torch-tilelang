@@ -22,7 +22,7 @@ from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, va
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
+    rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
@@ -429,6 +429,45 @@ def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
         gm.recompile()
 
 
+def _materialize_views(gm: fx.GraphModule) -> None:
+    """Rewrite a static ``view``/``reshape`` into a compilable reshape copy.
+
+    Torch reshapes are zero-copy views, which the backend leaves native and thus
+    split partitions.  Lowering them through a contiguous copy marker keeps the
+    reshape inside the surrounding partition while preserving values.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        if node.op != "call_method" or node.target not in ("view", "reshape"):
+            continue
+        source = node.args[0] if node.args else None
+        if not isinstance(source, fx.Node):
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        source_value = source.meta.get("example_value", source.meta.get("val"))
+        if value is None or source_value is None:
+            continue
+        try:
+            shape = tuple(int(dim) for dim in value.shape)
+            same_numel = source_value.numel() == value.numel()
+        except Exception:
+            continue
+        if not same_numel:
+            continue
+        with graph.inserting_before(node):
+            fused = graph.call_function(reshape_contiguous, (source, shape))
+        fused.meta = dict(node.meta)
+        fused.meta["val"] = value
+        fused.meta["example_value"] = value
+        node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
 def make_backend(config: GraphConfig | None = None) -> Callable:
     """Create a Dynamo backend with an immutable compilation configuration."""
     def backend(gm: fx.GraphModule, example_inputs, **kwargs):
@@ -462,6 +501,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _materialize_matmul_transposes(partitioned)
+        _materialize_views(partitioned)
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a

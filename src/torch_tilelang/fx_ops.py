@@ -42,7 +42,17 @@ _ATEN_OVERLOADS = {
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous", "getitem"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous", "getitem", "reshape_contiguous"}
+
+
+def reshape_contiguous(x, shape):
+    """Reshape a contiguous tensor, materialized as a dense copy when compiled.
+
+    Inserted by the backend for a static ``view``/``reshape`` so the reshape
+    does not act as a native partition boundary. The eager body keeps validation
+    and fallback identical to Torch's zero-copy reshape.
+    """
+    return x.reshape(tuple(shape))
 
 
 def getitem_reason(node):
@@ -280,8 +290,12 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
         if inplace is not False:
             return "native in-place SiLU"
-    elif target is not pow and target is not torch._C._nn.linear and target is not transpose_contiguous and not any(
-        target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)
+    elif (
+        target is not pow
+        and target is not torch._C._nn.linear
+        and target is not transpose_contiguous
+        and target is not reshape_contiguous
+        and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
     ):
         return "native external or opaque callable"
     if name == "gelu" and placeholders is not None:

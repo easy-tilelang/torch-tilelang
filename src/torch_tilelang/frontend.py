@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import math
+
 import torch
 
 from tilelang import tvm
@@ -169,6 +171,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "transpose_contiguous": self._transpose_contiguous,
                 "embedding_bag": self._embedding_bag,
                 "_embedding_bag": self._embedding_bag,
+                "reshape_contiguous": self._reshape_contiguous,
             }
         )
         return mapping
@@ -251,6 +254,40 @@ class _AscendFXImporter(TorchFXImporter):
 
                 return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
         return super()._getitem(node)
+
+    def _reshape_contiguous(self, node):
+        value = self.env[node.args[0]]
+        shape = tuple(int(dim) for dim in node.args[1])
+        input_shape = [int(dim) for dim in value.struct_info.shape.values]
+        if math.prod(input_shape) != math.prod(shape):
+            raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
+
+        def strides_of(dims):
+            acc = 1
+            result = []
+            for dim in reversed(dims):
+                result.append(acc)
+                acc *= dim
+            return list(reversed(result))
+
+        in_strides = strides_of(input_shape)
+        out_strides = strides_of(shape)
+
+        def reshape_copy(source):
+            def compute(*out_index):
+                flat = out_index[0] * out_strides[0] if out_index else None
+                for coord, stride in zip(out_index[1:], out_strides[1:]):
+                    flat = flat + coord * stride
+                remaining = flat
+                in_index = []
+                for dim, stride in zip(input_shape, in_strides):
+                    in_index.append(remaining // stride)
+                    remaining = remaining % stride
+                return source[tuple(in_index)]
+
+            return te.compute(shape, compute, name="reshape_copy")
+
+        return self.block_builder.emit_te(reshape_copy, value, primfunc_name_hint="reshape_copy")
 
     def _transpose_contiguous(self, node):
         value = self.env[node.args[0]]
