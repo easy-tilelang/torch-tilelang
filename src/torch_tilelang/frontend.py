@@ -163,6 +163,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "to": self._to,
                 "t": self._matrix_transpose,
                 "transpose": self._matrix_transpose,
+                "transpose_contiguous": self._transpose_contiguous,
             }
         )
         return mapping
@@ -182,6 +183,22 @@ class _AscendFXImporter(TorchFXImporter):
         self.transpose_views[node] = source
         info = relax.TensorStructInfo(list(reversed(shape)), value.struct_info.dtype)
         return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
+
+    def _transpose_contiguous(self, node):
+        value = self.env[node.args[0]]
+        shape = [int(dim) for dim in value.struct_info.shape.values]
+        if len(shape) != 3:
+            raise UnsupportedGraphError("transpose_contiguous requires a rank-3 tensor")
+        out_shape = (shape[0], shape[2], shape[1])
+
+        def copy(a):
+            def compute(b, i, j):
+                # Materialize out[b, i, j] = a[b, j, i] into a dense buffer.
+                return a[b, j, i]
+
+            return te.compute(out_shape, compute, name="transpose_copy")
+
+        return self.block_builder.emit_te(copy, value, primfunc_name_hint="transpose_copy")
 
     def _rms_norm(self, node):
         if node.op == "call_module":

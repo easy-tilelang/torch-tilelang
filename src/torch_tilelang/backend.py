@@ -22,7 +22,7 @@ from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, va
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    rms_norm_argument_reason, transpose_view_input,
+    rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
@@ -363,6 +363,72 @@ def _fallback(original: Callable, reason: str, report: GraphReport | None = None
     return run
 
 
+def _is_last_two_axis_transpose(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    target = node.target
+    transpose = (
+        target is torch.transpose
+        or target is torch.Tensor.transpose
+        or (isinstance(target, torch._ops.OpOverload) and target.__name__ == "transpose")
+    )
+    if not transpose or len(node.args) < 3:
+        return False
+    dim0, dim1 = node.args[1], node.args[2]
+    if not (isinstance(dim0, int) and isinstance(dim1, int)):
+        return False
+    return {dim0, dim1} in ({1, 2}, {-2, -1})
+
+
+def _is_matmul_consumer(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    target = node.target
+    return (
+        target is torch.bmm
+        or target is torch.matmul
+        or (isinstance(target, torch._ops.OpOverload) and target.__name__ in ("bmm", "matmul", "mm"))
+    )
+
+
+def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
+    """Replace a rank-3 ``transpose(x, 1, 2)`` feeding matmul with a dense copy.
+
+    The GEMM schedule consumes dense buffers; a transposed view is rejected by
+    the layout contract.  Materializing the transpose into a contiguous copy
+    (compiled by the elementwise family) lets the following matmul compile as a
+    regular GEMM instead of falling back to eager.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        if not _is_last_two_axis_transpose(node):
+            continue
+        if not any(_is_matmul_consumer(user) for user in node.users):
+            continue
+        source = node.args[0]
+        if not isinstance(source, fx.Node):
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if value is None or getattr(value, "ndim", None) != 3:
+            continue
+        try:
+            dense = value.contiguous()
+        except Exception:
+            continue
+        with graph.inserting_before(node):
+            fused = graph.call_function(transpose_contiguous, (source,))
+        fused.meta = dict(node.meta)
+        fused.meta["val"] = dense
+        fused.meta["example_value"] = dense
+        node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
 def make_backend(config: GraphConfig | None = None) -> Callable:
     """Create a Dynamo backend with an immutable compilation configuration."""
     def backend(gm: fx.GraphModule, example_inputs, **kwargs):
@@ -395,6 +461,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
+        _materialize_matmul_transposes(partitioned)
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a

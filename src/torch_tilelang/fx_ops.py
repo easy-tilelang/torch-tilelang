@@ -40,7 +40,17 @@ _ATEN_OVERLOADS = {
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous"}
+
+
+def transpose_contiguous(x):
+    """Materialize a contiguous last-two-axis transpose of a rank-3 tensor.
+
+    Inserted by the backend so a rank-3 ``transpose(x, 1, 2)`` feeding a matmul
+    becomes a dense operand. The importer lowers it to a copy kernel; the eager
+    body here keeps validation and fallback numerically identical.
+    """
+    return x.transpose(1, 2).contiguous()
 GEMM_NAMES = {"mm", "matmul", "bmm"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
@@ -253,7 +263,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
         if inplace is not False:
             return "native in-place SiLU"
-    elif target is not pow and target is not torch._C._nn.linear and not any(
+    elif target is not pow and target is not torch._C._nn.linear and target is not transpose_contiguous and not any(
         target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)
     ):
         return "native external or opaque callable"
