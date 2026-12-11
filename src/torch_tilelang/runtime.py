@@ -42,7 +42,10 @@ def _shape(shape) -> tuple[int, ...]:
 
 
 def _torch_dtype(dtype: str) -> torch.dtype:
-    dtype_map = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
+    dtype_map = {
+        "float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32,
+        "int32": torch.int32, "int64": torch.int64,
+    }
     if dtype not in dtype_map:
         raise UnsupportedGraphError(f"Unsupported graph tensor dtype {dtype}")
     return dtype_map[dtype]

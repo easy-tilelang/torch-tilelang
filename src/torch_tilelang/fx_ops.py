@@ -34,6 +34,8 @@ _ATEN_OVERLOADS = {
     "bmm": ("default",),
     "linear": ("default",),
     "addmm": ("default",),
+    "embedding_bag": ("default",),
+    "_embedding_bag": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),

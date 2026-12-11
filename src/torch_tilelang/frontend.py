@@ -109,8 +109,8 @@ def validate_inputs(
     for value in inputs:
         if value.device != device:
             raise UnsupportedGraphError("Ascend graph inputs must use the same device")
-        if value.dtype not in _FLOAT_DTYPES:
-            raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, and float32")
+        if value.dtype not in (*_FLOAT_DTYPES, torch.int32, torch.int64):
+            raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, float32, int32, and int64")
         if value.requires_grad and torch.is_grad_enabled():
             raise UnsupportedGraphError("Ascend graph compilation currently supports inference tensors only")
         layout_reason = input_layout_reason(value, allow_storage_offset=allow_storage_offset, allow_transpose=allow_transpose)
@@ -164,6 +164,8 @@ class _AscendFXImporter(TorchFXImporter):
                 "t": self._matrix_transpose,
                 "transpose": self._matrix_transpose,
                 "transpose_contiguous": self._transpose_contiguous,
+                "embedding_bag": self._embedding_bag,
+                "_embedding_bag": self._embedding_bag,
             }
         )
         return mapping
@@ -183,6 +185,42 @@ class _AscendFXImporter(TorchFXImporter):
         self.transpose_views[node] = source
         info = relax.TensorStructInfo(list(reversed(shape)), value.struct_info.dtype)
         return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
+
+    def _embedding_bag(self, node):
+        def arg(index, name, default=None):
+            if len(node.args) > index:
+                return node.args[index]
+            return node.kwargs.get(name, default)
+
+        mode = arg(6, "mode", "sum")
+        per_sample = arg(8, "per_sample_weights", None)
+        include_last = arg(9, "include_last_offset", False)
+        if mode != "sum" or per_sample is not None:
+            raise UnsupportedGraphError("embedding_bag supports mode='sum' without per_sample_weights")
+        indices = self.env[arg(0, "input")]
+        weight = self.env[arg(1, "weight")]
+        offsets = self.env[arg(2, "offsets")]
+        ind_shape = [int(dim) for dim in indices.struct_info.shape.values]
+        off_shape = [int(dim) for dim in offsets.struct_info.shape.values]
+        w_shape = [int(dim) for dim in weight.struct_info.shape.values]
+        if len(ind_shape) != 1 or len(off_shape) != 1 or len(w_shape) != 2:
+            raise UnsupportedGraphError("embedding_bag requires flat indices, offsets and a 2-D table")
+        total = ind_shape[0]
+        batch = off_shape[0] - (1 if include_last else 0)
+        if batch <= 0 or total % batch != 0:
+            raise UnsupportedGraphError("embedding_bag requires a fixed number of indices per bag")
+        bag = total // batch
+        dim = w_shape[-1]
+
+        def emb_bag(idx, table):
+            k = te.reduce_axis((0, bag), "k")
+
+            def compute(b, d):
+                return te.sum(table[idx[b * bag + k], d], axis=k)
+
+            return te.compute((batch, dim), compute, name="embedding_bag")
+
+        return self.block_builder.emit_te(emb_bag, indices, weight, primfunc_name_hint="embedding_bag")
 
     def _transpose_contiguous(self, node):
         value = self.env[node.args[0]]
