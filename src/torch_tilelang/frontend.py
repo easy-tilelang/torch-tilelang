@@ -248,8 +248,8 @@ class _AscendFXImporter(TorchFXImporter):
             reason = gemm_shape_reason(lhs_shape, rhs_shape, batched=batched)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
-        if batched and output_dtype not in ("float16", "bfloat16"):
-            raise UnsupportedGraphError("bmm requires matching fp16/bf16 matrices")
+        if batched and output_dtype not in ("float16", "bfloat16", "float32"):
+            raise UnsupportedGraphError("bmm requires matching fp16/bf16/fp32 matrices")
         if (batched or (matrices and output_dtype == "float16")) and lhs_shape[-1] == 1:
             # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
             # product. Initializing a Cube accumulator to zero can lose -0.
