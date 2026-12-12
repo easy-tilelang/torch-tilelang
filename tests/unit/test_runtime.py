@@ -2319,3 +2319,69 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
     assert set(part.node_names) == {n.name for n in gm.graph.nodes if n.target in ("half", torch.relu)}
     assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
     assert [n.name for n in run.graph_report.native_nodes] == [n.name for n in gm.graph.nodes if n.target in (op, "float", torch.sin)]
+
+
+def test_reshape_view_shares_storage_without_kernel():
+    from torch_tilelang.backend import _materialize_views
+
+    x = torch.arange(48.0).view(2, 24)
+    gm = _trace_ordered(lambda t: t.view(2, 3, 8), x)
+    _materialize_views(gm)
+    mod = fx_to_relax(gm, [x])
+    runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+    result = runner(x)
+    assert runner.kernel_count == 0
+    assert result.data_ptr() == x.data_ptr()
+    assert result.shape == (2, 3, 8)
+    result[0, 1, 0] = -5
+    assert x[0, 8] == -5
+
+
+def test_reshape_does_not_reinterpret_noncontiguous_input():
+    from torch_tilelang.backend import _materialize_views
+    from torch_tilelang.fx_ops import reshape_contiguous
+
+    x = torch.randn(3, 4).t()
+    # make_fx decomposes a copying reshape into clone + a legal view.
+    gm = torch.fx.symbolic_trace(lambda t: t.reshape(-1))
+    source, reshape, _ = gm.graph.nodes
+    source.meta["val"] = x
+    reshape.meta["val"] = x.reshape(-1)
+    _materialize_views(gm)
+    assert all(n.target is not reshape_contiguous for n in gm.graph.nodes)
+    torch.testing.assert_close(gm(x), x.reshape(-1))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_bmm_fold_only_single_use_rhs(shared):
+    from torch_tilelang.backend import _fold_bmm_transposes
+    from torch_tilelang.fx_ops import bmm_nt
+
+    def f(x, y):
+        rhs = y.transpose(-2, -1)
+        out = torch.bmm(x, rhs)
+        return (rhs, out) if shared else out
+
+    x, y = torch.randn(2, 4, 16), torch.randn(2, 7, 16)
+    gm = _trace_ordered(f, x, y)
+    _fold_bmm_transposes(gm)
+    assert sum(n.target is bmm_nt for n in gm.graph.nodes) == int(not shared)
+    torch.testing.assert_close(gm(x, y), f(x, y))
+    if shared:
+        assert gm(x, y)[0].data_ptr() == y.data_ptr()
+
+
+def test_reshape_view_before_native_write_preserves_alias(monkeypatch):
+    def step(x):
+        flat = x.view(-1)
+        flat.add_(2)
+        return x, flat, x.square()
+
+    x = torch.randn(3, 4)
+    ref = x.clone()
+    gm = _trace_ordered(step, x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, [x])
+    actual = run(x)
+    torch.testing.assert_close(actual, step(ref))
+    assert actual[1].data_ptr() == x.data_ptr()
+    assert run.graph_report.partitions[0].kernel_count == 1

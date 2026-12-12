@@ -44,6 +44,7 @@ _ATEN_OVERLOADS = {
 }
 FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
     "truediv",
+    "bmm_nt",
     "transpose_contiguous",
     "getitem",
     "reshape_contiguous",
@@ -52,12 +53,7 @@ FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
 
 
 def reshape_contiguous(x, shape):
-    """Reshape a contiguous tensor, materialized as a dense copy when compiled.
-
-    Inserted by the backend for a static ``view``/``reshape`` so the reshape
-    does not act as a native partition boundary. The eager body keeps validation
-    and fallback identical to Torch's zero-copy reshape.
-    """
+    """Static, storage-sharing reshape of a contiguous input."""
     return x.reshape(tuple(shape))
 
 
@@ -82,6 +78,11 @@ def getitem_reason(node):
     return None
 
 
+def bmm_nt(lhs, rhs):
+    """Dense batched product with a logically transposed right operand."""
+    return torch.bmm(lhs, rhs.transpose(1, 2))
+
+
 def transpose_contiguous(x):
     """Materialize a contiguous last-two-axis transpose of a rank-3 tensor.
 
@@ -104,7 +105,7 @@ def embedding_bag_sum(indices, weight, offsets, include_last_offset=False):
     return torch.nn.functional.embedding_bag(
         indices, weight, offsets, mode="sum", include_last_offset=bool(include_last_offset)
     )
-GEMM_NAMES = {"mm", "matmul", "bmm"}
+GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
     "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
@@ -319,6 +320,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     elif (
         target is not pow
         and target is not torch._C._nn.linear
+        and target is not bmm_nt
         and target is not transpose_contiguous
         and target is not reshape_contiguous
         and target is not embedding_bag_sum

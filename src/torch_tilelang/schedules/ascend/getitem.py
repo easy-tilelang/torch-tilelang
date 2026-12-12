@@ -97,3 +97,41 @@ def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     from .operators import _finish
 
     return _finish(scheduled, func, "getitem")
+
+
+def schedule_indexed_dot(func, config):
+    """Compute only the requested FP32 dot products, without a [B,M,N] temporary."""
+    from .operators import _finish
+
+    x, y, ii, jj, output = [func.buffer_map[p] for p in func.params]
+    batch, count = _static_shape(output)
+    _, rows, width = _static_shape(x)
+    _, cols, _ = _static_shape(y)
+    threads = int(getattr(config, "threads", 128))
+    grid = min(int(getattr(config, "num_cores", 32)), math.ceil(batch * count / threads))
+    if not 0 < threads <= 1024 or grid < 1:
+        raise ValueError("Invalid indexed dot launch shape")
+    core = tirx.Var("core", "int32")
+    lane = tirx.Var("lane", "int32")
+    step = tirx.Var("step", "int32")
+    linear = (tirx.Cast("int64", step) * grid + core) * threads + lane
+    b, t = linear // count, linear % count
+
+    def wrap(index, extent):
+        v = tirx.BufferLoad(index, [t])
+        return tirx.Select(v < 0, v + extent, v)
+
+    i, j = wrap(ii, rows), wrap(jj, cols)
+    acc = tirx.decl_buffer((1,), "float32", name="dot_acc", scope="local")
+    k = tirx.Var("k", "int32")
+    product = tirx.BufferLoad(x, [b, i, k]) * tirx.BufferLoad(y, [b, j, k])
+    body = tirx.SeqStmt([
+        tirx.BufferStore(acc, tirx.const(0, "float32"), [0]),
+        tirx.For(k, 0, width, tirx.ForKind.UNROLLED,
+                 tirx.BufferStore(acc, tirx.BufferLoad(acc, [0]) + product, [0])),
+        tirx.BufferStore(output, tirx.BufferLoad(acc, [0]), [b, t]),
+    ])
+    loop = tirx.For(step, 0, math.ceil(batch * count / (threads * grid)), tirx.ForKind.SERIAL,
+                    tirx.IfThenElse(linear < batch * count, body, None))
+    scheduled = make_simt_kernel(func, loop, core_var=core, thread_var=lane, grid=grid, threads=threads, allocations=[acc])
+    return _finish(scheduled, func, "indexed_dot")

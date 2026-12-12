@@ -13,14 +13,14 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .fx_ops import (
-    FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, function_name, gelu_argument_reason, gemm_shape_reason,
+    FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, function_name, gelu_argument_reason, gemm_shape_reason,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
 )
 from .gelu import gelu_exact_bf16
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
+    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
     has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
@@ -133,6 +133,9 @@ class _AscendFXImporter(TorchFXImporter):
         super().__init__()
         self.matrix_matmul_only = matrix_matmul_only
         self.transpose_views = {}
+        self.fuse_bags = False
+        self.fuse_gather = False
+        self.grouped_bags = {}
         self.requires_ascend_scalar_rounding = False
 
     def create_convert_map(self):
@@ -142,6 +145,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "matmul": self._matmul,
                 "mm": self._matmul,
                 "bmm": self._matmul,
+                "bmm_nt": self._bmm_nt,
                 "sum": self._sum,
                 "mean": self._mean,
                 "amax": self._amax,
@@ -193,7 +197,7 @@ class _AscendFXImporter(TorchFXImporter):
         info = relax.TensorStructInfo(list(reversed(shape)), value.struct_info.dtype)
         return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
 
-    def _embedding_bag(self, node):
+    def _embedding_args(self, node):
         def arg(index, name, default=None):
             if len(node.args) > index:
                 return node.args[index]
@@ -226,7 +230,37 @@ class _AscendFXImporter(TorchFXImporter):
             raise UnsupportedGraphError("embedding_bag supports mode='sum' without per_sample_weights")
         if not padding_ok:
             raise UnsupportedGraphError("embedding_bag does not support padding_idx")
-        return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
+        return indices, offsets, weight, bool(include_last)
+
+    def _embedding_bag(self, node):
+        if node in self.grouped_bags:
+            return self.grouped_bags[node]
+        if self.fuse_bags and node.target is torch.nn.functional.embedding_bag:
+            # Only hoist independent consecutive calls with already available inputs.
+            group = [node]
+            for _ in range(3):
+                nxt = group[-1].next
+                if nxt.target is not node.target or any(x not in self.env for x in nxt.all_input_nodes):
+                    break
+                group.append(nxt)
+            if len(group) == 4:
+                args = [self._embedding_args(n) for n in group]
+                if all(
+                    not last and w.struct_info.dtype == "float32"
+                    and all(t.struct_info.dtype in ("int32", "int64") for t in (idx, off))
+                    for idx, off, w, last in args
+                ):
+                    def four_bags(*operands):
+                        return [self._bag_te(*operands[i:i + 3], False) for i in range(0, 12, 3)]
+
+                    packed = self.block_builder.emit_te(
+                        four_bags, *(v for entry in args for v in entry[:3]),
+                        primfunc_name_hint="embedding_bag4", primfunc_attrs={"tl.bag_group": 4},
+                    )
+                    for i, op in enumerate(group):
+                        self.grouped_bags[op] = self.block_builder.emit(relax.TupleGetItem(packed, i))
+                    return self.grouped_bags[node]
+        return self._lower_embedding_bag(*self._embedding_args(node))
 
     def _embedding_bag_sum(self, node):
         indices = self.env[node.args[0]]
@@ -236,9 +270,16 @@ class _AscendFXImporter(TorchFXImporter):
         return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
 
     def _lower_embedding_bag(self, indices, offsets, weight, include_last):
-        ind_shape = [int(dim) for dim in indices.struct_info.shape.values]
-        off_shape = [int(dim) for dim in offsets.struct_info.shape.values]
-        w_shape = [int(dim) for dim in weight.struct_info.shape.values]
+        def emb_bag(idx, off, table):
+            return self._bag_te(idx, off, table, include_last)
+
+        return self.block_builder.emit_te(emb_bag, indices, offsets, weight, primfunc_name_hint="embedding_bag")
+
+    @staticmethod
+    def _bag_te(idx, off, table, include_last):
+        ind_shape = [int(dim) for dim in idx.shape]
+        off_shape = [int(dim) for dim in off.shape]
+        w_shape = [int(dim) for dim in table.shape]
         if len(ind_shape) != 1 or len(off_shape) != 1 or len(w_shape) != 2:
             raise UnsupportedGraphError("embedding_bag requires flat indices, offsets and a 2-D table")
         total = ind_shape[0]
@@ -246,31 +287,28 @@ class _AscendFXImporter(TorchFXImporter):
         if batch <= 0 or total <= 0:
             raise UnsupportedGraphError("embedding_bag requires at least one bag and one index")
         dim = w_shape[-1]
-        offset_dtype = str(offsets.struct_info.dtype)
-        table_dtype = str(weight.struct_info.dtype)
+        offset_dtype = str(off.dtype)
+        table_dtype = str(table.dtype)
 
-        def emb_bag(idx, off, table):
-            # Lengths are read from offsets at runtime, so the reduction uses a
-            # static upper bound plus a per-row mask. The dedicated schedule
-            # rebuilds this as a dynamic-length serial loop.
-            k = te.reduce_axis((0, total), "k")
+        # Lengths are read from offsets at runtime, so the reduction uses a
+        # static upper bound plus a per-row mask. The dedicated schedule
+        # rebuilds this as a dynamic-length serial loop.
+        k = te.reduce_axis((0, total), "k")
 
-            def bag_end(b):
-                if include_last:
-                    return off[b + 1]
-                next_start = off[tirx.min(b + 1, batch - 1)]
-                return tirx.Select(b + 1 < batch, next_start, tirx.const(total, offset_dtype))
+        def bag_end(b):
+            if include_last:
+                return off[b + 1]
+            next_start = off[tirx.min(b + 1, batch - 1)]
+            return tirx.Select(b + 1 < batch, next_start, tirx.const(total, offset_dtype))
 
-            def compute(b, d):
-                start = off[b]
-                length = tirx.Cast("int32", bag_end(b) - start)
-                position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
-                value = table[idx[position], d]
-                return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
+        def compute(b, d):
+            start = off[b]
+            length = tirx.Cast("int32", bag_end(b) - start)
+            position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
+            value = table[idx[position], d]
+            return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
 
-            return te.compute((batch, dim), compute, name="embedding_bag")
-
-        return self.block_builder.emit_te(emb_bag, indices, offsets, weight, primfunc_name_hint="embedding_bag")
+        return te.compute((batch, dim), compute, name="embedding_bag")
 
     def _getitem(self, node):
         index = node.args[1] if len(node.args) > 1 else None
@@ -299,6 +337,30 @@ class _AscendFXImporter(TorchFXImporter):
                 batch = z_shape[0]
                 count = first_shape[0]
 
+                producer = node.args[0]
+                if (
+                    self.fuse_gather and producer.target is bmm_nt and len(producer.users) == 1
+                    and base.struct_info.dtype == "float32"
+                    and all(v.struct_info.dtype in ("int32", "int64") for v in (first, second))
+                ):
+                    x, y = (self.env[arg] for arg in producer.args)
+                    width = int(x.struct_info.shape.values[-1])
+                    if width <= 32 and count <= z_shape[1] * z_shape[2]:
+                        def indexed_dot(a, b, ii, jj):
+                            k = te.reduce_axis((0, width), "k")
+
+                            def compute(row, t):
+                                i = tirx.floormod(ii[t], z_shape[1])
+                                j = tirx.floormod(jj[t], z_shape[2])
+                                return te.sum(a[row, i, k] * b[row, j, k], axis=k)
+
+                            return te.compute((batch, count), compute, name="indexed_dot")
+
+                        return self.block_builder.emit_te(
+                            indexed_dot, x, y, first, second, primfunc_name_hint="indexed_dot",
+                            primfunc_attrs={"tl.indexed_dot": 1},
+                        )
+
                 def gather(z, ii, jj):
                     def compute(b, t):
                         return z[b, ii[t], jj[t]]
@@ -315,32 +377,32 @@ class _AscendFXImporter(TorchFXImporter):
         if math.prod(input_shape) != math.prod(shape):
             raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
 
-        def strides_of(dims):
-            acc = 1
-            result = []
-            for dim in reversed(dims):
-                result.append(acc)
-                acc *= dim
-            return list(reversed(result))
+        info = relax.TensorStructInfo(shape, value.struct_info.dtype)
+        return self.block_builder.emit(relax.op.call_pure_packed(RESHAPE_VIEW_SYMBOL, value, sinfo_args=info))
 
-        in_strides = strides_of(input_shape)
-        out_strides = strides_of(shape)
+    def _bmm_nt(self, node):
+        lhs, rhs = (self.env[arg] for arg in node.args)
+        a, b = lhs.struct_info, rhs.struct_info
+        if a.ndim != 3 or b.ndim != 3 or a.dtype != b.dtype or a.dtype not in ("float16", "bfloat16", "float32"):
+            raise UnsupportedGraphError("bmm_nt requires matching rank-3 floating point inputs")
+        batch, m, k = map(int, a.shape.values)
+        batch_b, n, k_b = map(int, b.shape.values)
+        reason = gemm_shape_reason((batch, m, k), (batch_b, k_b, n), batched=True)
+        if reason or k == 1:
+            raise UnsupportedGraphError(reason or "single-product bmm requires signed-zero preservation")
 
-        def reshape_copy(source):
-            def compute(*out_index):
-                flat = out_index[0] * out_strides[0] if out_index else None
-                for coord, stride in zip(out_index[1:], out_strides[1:]):
-                    flat = flat + coord * stride
-                remaining = flat
-                in_index = []
-                for dim, stride in zip(input_shape, in_strides):
-                    in_index.append(remaining // stride)
-                    remaining = remaining % stride
-                return source[tuple(in_index)]
+        def bmm_nt(x, y):
+            axis = te.reduce_axis((0, k), name="k")
+            product = te.compute(
+                (batch, m, n),
+                lambda z, i, j: te.sum(x[z, i, axis].astype("float32") * y[z, j, axis].astype("float32"), axis=axis),
+                name="matmul",
+            )
+            if x.dtype == "float32":
+                return product
+            return te.compute((batch, m, n), lambda z, i, j: product[z, i, j].astype(x.dtype), name="cast")
 
-            return te.compute(shape, compute, name="reshape_copy")
-
-        return self.block_builder.emit_te(reshape_copy, value, primfunc_name_hint="reshape_copy")
+        return self.block_builder.emit_te(bmm_nt, lhs, rhs, primfunc_name_hint="bmm_nt")
 
     def _transpose_contiguous(self, node):
         value = self.env[node.args[0]]
@@ -405,6 +467,34 @@ class _AscendFXImporter(TorchFXImporter):
         if reason is not None:
             raise UnsupportedGraphError(reason)
         return self.block_builder.emit_te(gelu_exact_bf16, value, primfunc_name_hint="gelu")
+
+    def _linear(self, node):
+        # Keep live weights in Torch's [N, K] layout. The Ascend GEMM schedule
+        # recognizes W[j, k] and can add a row bias in the same kernel.
+        def arg(index, name):
+            value = node.args[index] if index < len(node.args) else node.kwargs.get(name)
+            return self.env[value] if value is not None else None
+
+        x, weight, bias = arg(0, "input"), arg(1, "weight"), arg(2, "bias")
+        if (x.struct_info.ndim != 2 or weight.struct_info.ndim != 2
+                or x.struct_info.dtype != "float32" or weight.struct_info.dtype != "float32"
+                or (bias is not None and (bias.struct_info.ndim != 1 or bias.struct_info.dtype != "float32"))):
+            return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+
+        m, k = map(int, x.struct_info.shape.values)
+        n, weight_k = map(int, weight.struct_info.shape.values)
+        if k != weight_k or (bias is not None and int(bias.struct_info.shape.values[0]) != n):
+            return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+
+        def linear_nt(a, w, b=None):
+            axis = te.reduce_axis((0, k), name="k")
+            product = te.compute((m, n), lambda i, j: te.sum(a[i, axis] * w[j, axis], axis=axis), name="matmul")
+            if b is None:
+                return product
+            return te.compute((m, n), lambda i, j: product[i, j] + b[j], name="add")
+
+        operands = (x, weight) if bias is None else (x, weight, bias)
+        return self.block_builder.emit_te(linear_nt, *operands, primfunc_name_hint="linear_nt")
 
     def _matmul(self, node):
         if not has_default_matmul_output(node):
@@ -703,7 +793,10 @@ def _transpose_output_attrs(gm, inputs, importer):
     return attrs
 
 
-def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False) -> tvm.IRModule:
+def fx_to_relax(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False,
+    fuse_bags: bool = False, fuse_gather: bool = False,
+) -> tvm.IRModule:
     """Convert one pure FX partition to unscheduled ``relax.call_tir`` IR.
 
     Tensor values are not executed by conversion. Device validation belongs to
@@ -719,6 +812,8 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only)
+    importer.fuse_bags = fuse_bags
+    importer.fuse_gather = fuse_gather
     # TVM indexes its FX converters by __name__, which omits the dispatcher
     # namespace. Check identities here too: fx_to_relax is a public entry point.
     custom_map = {}

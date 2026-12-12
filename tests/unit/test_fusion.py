@@ -9,6 +9,7 @@ from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import (
     GraphValidationError,
     kernel_count,
+    linear_relu_candidate,
     make_fusion_candidate,
     output_reduction_flags,
     select_fusion,
@@ -212,3 +213,67 @@ def test_reduction_tolerance_does_not_leak_to_an_independent_output():
     runner.output_reductions = (True, False)
     with pytest.raises(GraphValidationError, match="output 1"):
         validate_runner(runner, lambda x: (x.sum(-1), x), [torch.zeros(7, 65, dtype=torch.float16)])
+
+
+def test_linear_relu_fusion_keeps_other_ops_and_baseline():
+    def mlp(x, w, b, v, c, final, d):
+        first = torch.relu(torch.nn.functional.linear(x, w, b))
+        second = torch.relu(torch.nn.functional.linear(first, v, c))
+        return torch.sigmoid(torch.nn.functional.linear(second, final, d))
+
+    inputs = [torch.randn(*s) for s in ((4, 13), (64, 13), (64,), (32, 64), (32,), (1, 32), (1,))]
+    mod = fx_to_relax(torch.fx.symbolic_trace(mlp), inputs)
+    fused = linear_relu_candidate(mod)
+    assert kernel_count(mod) == 6
+    assert kernel_count(fused) == 4
+    assert "sigmoid" in fused
+
+
+def test_linear_relu_fusion_requires_direct_consumer():
+    def model(x, w, b):
+        return torch.relu(torch.sigmoid(torch.nn.functional.linear(x, w, b)))
+
+    inputs = [torch.randn(4, 13), torch.randn(64, 13), torch.randn(64)]
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), inputs)
+    assert linear_relu_candidate(mod) is None
+
+
+@pytest.mark.parametrize("ratios,accepted", [
+    ((0.85, 0.86, 0.84), True),
+    ((0.85, 1.01, 0.84), False),
+    ((0.99, 0.85, 0.84), False),
+    ((0.96, 0.96, 0.84), False),
+])
+def test_kernel_decision_uses_paired_improvements(ratios, accepted):
+    from torch_tilelang import GraphConfig
+    from torch_tilelang.fusion import _kernel_decision
+
+    config = GraphConfig()
+    assert config.benchmark_backend == "kernel"
+    base = (1.0, 1.12, 0.89)
+    candidate = tuple(t * ratio for t, ratio in zip(base, ratios))
+    decision = _kernel_decision(base, candidate, config)
+    assert decision.accepted is accepted
+    assert decision.candidate_device_ms == candidate
+    assert not decision.candidate_wall_ms and not decision.baseline_wall_ms
+
+
+def test_kernel_mode_injected_measurement_does_not_time_host():
+    from torch_tilelang import GraphConfig
+
+    def baseline(x):
+        return x + 1
+
+    def candidate(x):
+        return x + 1
+
+    order = []
+
+    def measure(runner, inputs, device, backend):
+        assert backend == "kernel"
+        order.append(runner)
+        return 1.0 if runner is baseline else 0.8
+
+    selected = select_fusion(baseline, candidate, [torch.ones(8)], GraphConfig(), benchmark=measure)
+    assert selected.runner is candidate
+    assert order == [baseline, candidate, candidate, baseline, baseline, candidate]

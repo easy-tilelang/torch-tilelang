@@ -1065,3 +1065,126 @@ def test_ordered_decode_steps_share_mutated_cache(target, execution_backend, mon
     assert len(report.partitions) == 3
     assert all(p.compiled and p.kernel_count > 0 and p.compiled_calls == 2 and p.fallback_calls == 0 for p in report.partitions)
     _assert_kernel_backends(kernels, execution_backend)
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_linear_nt_single_call(bias):
+    def linear(x, w, b):
+        return torch.nn.functional.linear(input=x, weight=w, bias=b if bias else None)
+
+    args = [torch.randn(4, 13), torch.randn(64, 13), torch.randn(64)]
+    mod = fx_to_relax(torch.fx.symbolic_trace(linear), args)
+    assert kernel_count(mod) == 1
+    assert "linear_nt" in mod
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("width,bias", [(64, True), (64, False), (1, True)])
+def test_linear_nt_live_weights(width, bias):
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    layer = torch.nn.Linear(13, width, bias=bias, device="npu").eval()
+    x = torch.randn(4, 13, device="npu")
+    compiled = torch.compile(layer, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        torch.testing.assert_close(compiled(x), layer(x))
+        layer.weight.neg_()
+        if bias:
+            layer.bias.add_(1)
+        torch.testing.assert_close(compiled(x), layer(x))
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
+    import torch_tilelang.fusion as fusion
+
+    def reject_full_fusion(mod):
+        raise RuntimeError("unsupported adjacent group")
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(fusion, "make_fusion_candidate", reject_full_fusion)
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", fusion="profile", partition_policy="ordered"))
+    model = torch.nn.Sequential(torch.nn.Linear(13, 64), torch.nn.ReLU()).eval().to("npu")
+    x = torch.randn(4, 13, device="npu")
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        torch.testing.assert_close(compiled(x), model(x))
+    (part,) = reports[-1].partitions
+    assert part.compiled and not part.fallback_calls
+    decision = part.fusion_decision
+    assert "Linear + ReLU retry" in decision.reason and "unsupported adjacent group" in decision.reason
+    assert decision.candidate_device_ms
+    assert part.kernel_count == (1 if decision.accepted else 2)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("same_input", [True, False])
+def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input):
+    def interaction(x, y):
+        lhs = x.view(4, 5, 16)
+        rhs = lhs if same_input else y
+        return lhs, torch.bmm(lhs, rhs.transpose(1, 2))
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    compiled = torch.compile(interaction, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.randn(4, 80, device="npu")
+    y = torch.randn(4, 7, 16, device="npu")
+    with torch.inference_mode():
+        for _ in range(2):
+            actual = compiled(x, y)
+            torch.testing.assert_close(actual, interaction(x, y), rtol=1e-4, atol=1e-5)
+            assert actual[0].data_ptr() == x.data_ptr()
+            x.neg_()
+    (report,) = reports
+    assert not report.native_nodes
+    (part,) = report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+def test_four_bags_live_offsets_and_tables():
+    def model(a, b, c, d, i, j, k, l, oa, ob, oc, od):
+        return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum")
+                     for w, idx, off in zip((a, b, c, d), (i, j, k, l), (oa, ob, oc, od)))
+
+    tables = [torch.randn(size, 16, device="npu") for size in (1000, 1200, 800, 2000)]
+    indices = [torch.randint(0, 700, (20,), device="npu") for _ in tables]
+    offsets = [torch.arange(4, device="npu") * 5 for _ in tables]
+    inputs = tables + indices + offsets
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), inputs, fuse_bags=True)
+    runner = build_runner(mod, _config("ascend", "tvm_ffi"))
+    assert runner.kernel_count == 1
+    for step in range(2):
+        torch.testing.assert_close(runner(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)
+        for i, table in enumerate(tables):
+            table.add_(0.1)
+            indices[i].fill_(i + 1)
+            offsets[i].copy_(torch.tensor([0, i, i, 15 + i], device="npu"))
+
+
+@tilelang.testing.requires_ascend
+def test_indexed_dot_live_repeated_and_negative_indices():
+    import operator
+    from torch_tilelang.fx_ops import bmm_nt
+
+    graph = torch.fx.Graph()
+    x, y, i, j = [graph.placeholder(name) for name in ("lhs", "rhs", "i", "j")]
+    scores = graph.call_function(bmm_nt, (x, y))
+    graph.output(graph.call_function(operator.getitem, (scores, (slice(None), i, j))))
+    gm = torch.fx.GraphModule({}, graph)
+    x = torch.randn(4, 5, 16, device="npu")
+    y = torch.randn(4, 5, 16, device="npu")
+    i, j = torch.tril_indices(5, 5, offset=-1, device="npu")
+    # Match independent index buffers. The second row of tril_indices has a storage offset.
+    i, j = i.clone(), j.clone()
+    mod = fx_to_relax(gm, (x, y, i, j), fuse_gather=True)
+    runner = build_runner(mod, _config("ascend", "tvm_ffi"))
+    assert runner.kernel_count == 1
+    torch.testing.assert_close(runner(x, y, i, j), gm(x, y, i, j), rtol=1e-4, atol=1e-5)
+    i.fill_(-1)
+    j.fill_(0)
+    torch.testing.assert_close(runner(x, y, i, j), gm(x, y, i, j), rtol=1e-4, atol=1e-5)

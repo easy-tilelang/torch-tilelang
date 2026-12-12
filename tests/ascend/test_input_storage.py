@@ -117,7 +117,7 @@ def test_cache_hit_queries_physical_format_once_per_tensor(target, execution_bac
     import torch_npu
 
     # Select the validated one-kernel candidate deterministically on both devices.
-    monkeypatch.setattr("torch_tilelang.fusion._measure", lambda runner, *_: float(runner.kernel_count))
+    monkeypatch.setattr("torch_tilelang.fusion.measure_kernel_pair", lambda *_: ((2.0,) * 3, (1.0,) * 3))
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)

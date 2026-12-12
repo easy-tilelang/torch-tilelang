@@ -29,7 +29,7 @@ class GraphConfig:
     min_speedup: float = 0.05
     max_regression: float = 0.02
     benchmark_repeats: int = 3
-    benchmark_backend: str = "event"
+    benchmark_backend: str = "kernel"
     strict: bool = False
     partition_policy: str = "conservative"
 
@@ -46,8 +46,8 @@ class GraphConfig:
             raise ValueError("vector_width must be 0 (automatic), 1, or 4")
         if self.fusion not in ("off", "profile"):
             raise ValueError("fusion must be 'off' or 'profile'")
-        if self.benchmark_backend not in ("event", "msprof"):
-            raise ValueError("benchmark_backend must be 'event' or 'msprof'; graph wall time is measured separately")
+        if self.benchmark_backend not in ("kernel", "event", "msprof"):
+            raise ValueError("benchmark_backend must be 'kernel', 'event' or 'msprof'")
         if self.benchmark_repeats < 3:
             raise ValueError("benchmark_repeats must be at least 3")
         for name in ("min_speedup", "max_regression"):

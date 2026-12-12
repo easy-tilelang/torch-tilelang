@@ -131,9 +131,9 @@ def backend(gm, example_inputs, **kwargs):
 | `vector_width` | 0 | 0 自动 / 1 / 4 |
 | `fusion` | `off` | `off/profile` |
 | `min_speedup` | 0.05 | 融合接受阈值 |
-| `max_regression` | 0.02 | 稳定性/端到端回退阈值 |
+| `max_regression` | 0.02 | 默认模式下单轮降幅相对最低目标的允许偏差 |
 | `benchmark_repeats` | 3 | ≥3 |
-| `benchmark_backend` | `event` | `event/msprof` |
+| `benchmark_backend` | `kernel` | `kernel` 累计设备内核时长，也可显式选用原有的 `event` 或 `msprof` |
 | `strict` | `False` | 为 `True` 时传播整图拒绝和基线分区编译、校验错误 |
 | `partition_policy` | `conservative` | `conservative` 使用能力分区器，`ordered` 按 FX 执行顺序选择连续区域 |
 
@@ -298,6 +298,8 @@ assert activated[2, 1].item() == 5
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
+   - 对 `torch.bmm(x, y.transpose(1, 2))`，若连续的三维右操作数只在紧随其后的 BMM 中使用该转置，且收缩维度大于 1，后端可将最后两维的转置折入 `bmm_nt`。该内核直接读取 `y[b, j, k]`，无需转置拷贝。分区报告保留被折叠的 FX 节点。
+   - 静态连续的 `view/reshape` 在输入存储偏移为零、类型及元素数不变时由运行器共享存储，只更新形状。只有视图操作的有序区域留在 PyTorch。非连续输入需要拷贝时保留原始语义。
    - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
    - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，CPU 注入的参考运行器会在执行内核前拒绝这类图，原生后端只执行 NPU 输入。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；
@@ -354,7 +356,16 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 - `_assert_outputs_close` 校验输出结构、dtype 容差、NaN、±0 符号位；
 - 对含转置视图的图还检查输入与输出之间的存储共享关系，对转置输入或视图检查输出步幅与偏移。数值或输出契约不符时抛 `GraphValidationError`，默认配置让该分区执行 eager，`strict=True` 会传播错误。
 
-**融合分支**：仅当 `fusion="profile"` 时，额外 `make_fusion_candidate`（FuseOps + FuseTIR）编译候选，并由 `select_fusion` 按“正确性 + 可重复设备加速 + 端到端不回退”选择 baseline 或 candidate。本例 `fusion="off"`，**不融合**。
+**融合分支**仅在 `fusion="profile"` 时启用。整分区候选编译失败后，框架会尝试局部融合 Linear 和 ReLU。本例使用 `fusion="off"`。
+
+对于有序分区中的稀疏特征计算，`fusion="profile"` 还会在已有方案基础上尝试以下两项优化。候选通过数值检查且相对当前方案实测更快时才会采用。额外的编译和采样会增加首次调用耗时。
+
+- `embedding_bag4` 将四个连续、互不依赖的 FP32 求和型函数调用分配给不同的核组。每张表保留独立的索引、偏移和输出。当前支持一维索引且 `include_last_offset=False`。
+- `indexed_dot` 适用于 `bmm_nt(x,y)[:, i, j]`。当 FP32 乘积没有其他消费者、收缩维度不超过 32、两个整数索引向量等长且选取数量不超过矩阵元素数时，直接计算指定的行向量点积，避免写回完整矩阵。
+
+默认的 `benchmark_backend="kernel"` 在数值校验后预热两版各 10 次，再用同一条 NPU Profiler 时间线采集至少三轮。每轮交替安排基线与候选的先后顺序，每版执行 64 次。每次调用的设备时间取所有计算内核的时长之和，再按轮求平均。主机耗时、提交间隔和同步事件不参与判定。首次调用会增加采集和解析时间。
+
+每轮降幅为 `1 - 候选时间 / 基线时间`。每轮都必须更快，降幅中位数至少为 `min_speedup`（默认 5%），最小降幅至少为 `min_speedup - max_regression`（默认 3%）。内核数量、执行顺序或单流归属无法核实时，框架保留基线。显式选择 `event` 或 `msprof` 时仍使用原有的设备和主机双重判定。
 
 ### 4.6 阶段 5：执行
 
@@ -508,3 +519,15 @@ python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --s
 | tvm_ffi / pto | 两种 kernel 执行适配后端 |
 | epilogue | GEMM 输出后处理（bias/relu/cast） |
 | fallback | 编译失败时回到 PyTorch eager |
+
+## 附录 C：DLRM 待验证的融合优化
+
+当前基线为 Ascend950DT、FP32、Batch Size 4，原始 DLRM 每批执行 11 个计算内核。交替测量 10 轮，每轮 30 批，每批设备内核累计耗时的轮次中位数为 16.091 μs。
+
+| 优先级 | 待验证的优化 | 预期减少的中间读写 | 理论累计内核数 |
+|---|---|---|---|
+| 1 | EmbeddingBag4 + Cat | 将四张表的求和结果与稠密特征直接写入拼接输出 | 11 → 10 |
+| 2 | Indexed Dot + Cat | 将选定点积和稠密特征直接写入 Top MLP 的输入 | 10 → 9 |
+| 3 | Linear + Sigmoid Epilogue | 在最后一层 GEMM 加偏置后直接计算 Sigmoid | 9 → 8 |
+
+三项均未实现。理论数量假设按顺序启用，每项消除一个独立内核。保持原始网络不变，逐项及组合验证精度、实际内核数量和每批设备内核累计耗时，并用多个独立进程检查融合选择的稳定性。

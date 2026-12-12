@@ -104,3 +104,39 @@ def test_graph_does_not_fall_back_to_tvm_ffi_when_pto_adapter_is_unavailable(mon
     with pytest.raises(ValueError) as result:
         graph_tilelang.resolve_graph_context(GraphConfig(target="pto"))
     assert result.value is failure
+
+
+def _paired_trace():
+    events = [{"name": "process_name", "pid": 1, "args": {"name": "Ascend Hardware"}}]
+    for order in ("AB", "BA", "AB"):
+        for variant in order:
+            for _ in range(2):
+                for name, duration in ([("mm", 5), ("relu", 3)] if variant == "A" else [("fused", 6)]):
+                    events.append(dict(name=name, dur=duration, ts=len(events) * 1000, tid=2, pid=1, ph="X",
+                                       args={"Task Type": "KERNEL_AICORE"}))
+    return events
+
+
+def test_kernel_time_uses_hardware_duration_not_stream_gaps():
+    events = _paired_trace()
+    events += [dict(events[1], pid=2), dict(events[1], args={"Task Type": "EVENT RECORD"})]
+    base, fused = profiler._kernel_samples(events[::-1], (2, 1), 3, 2)
+    assert base == pytest.approx([0.008] * 3)
+    assert fused == pytest.approx([0.006] * 3)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "extra", "other_stream", "wrong_sequence", "nan"])
+def test_kernel_time_requires_complete_trace(invalid):
+    events = _paired_trace()
+    if invalid == "missing":
+        events.pop()
+    elif invalid == "extra":
+        events.append(events[1])
+    elif invalid == "other_stream":
+        events[-1]["tid"] = 3
+    elif invalid == "wrong_sequence":
+        events[-1]["name"] = "different"
+    else:
+        events[-1]["dur"] = float("nan")
+    with pytest.raises(MeasurementUnavailableError):
+        profiler._kernel_samples(events, (2, 1), 3, 2)

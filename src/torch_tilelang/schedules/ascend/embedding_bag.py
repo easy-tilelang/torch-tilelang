@@ -72,7 +72,6 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     total = math.prod(index_shape)
     if total <= 0:
         return None
-    offset_dtype = str(offsets.dtype)
 
     tile_size = int(getattr(config, "tile_size", 1024))
     threads = int(getattr(config, "threads", 128))
@@ -97,6 +96,21 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     row = linear // dim
     column = linear % dim
 
+    body_stmt, acc = _bag_body(indices, offsets, weight, output, row, column, include_last)
+    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), body_stmt, None)
+    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
+    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
+    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=[acc])
+
+    from .operators import _finish
+
+    return _finish(scheduled, func, "embedding_bag")
+
+
+def _bag_body(indices, offsets, weight, output, row, column, include_last):
+    batch = int(output.shape[0])
+    total = int(indices.shape[0])
+    offset_dtype = str(offsets.dtype)
     start = tirx.BufferLoad(offsets, [row])
     if include_last:
         end = tirx.BufferLoad(offsets, [row + 1])
@@ -120,11 +134,36 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
         accumulate,
         tirx.BufferStore(output, tirx.BufferLoad(acc, [0]), [row, column]),
     ])
-    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), body_stmt, None)
-    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=[acc])
+    return body_stmt, acc
 
+
+def schedule_four_bags(func, config):
+    """Distribute independent tables over disjoint sets of cores in a single launch."""
     from .operators import _finish
 
-    return _finish(scheduled, func, "embedding_bag")
+    buffers = [func.buffer_map[p] for p in func.params]
+    if len(buffers) != 16 or any(_static_shape(b) is None for b in buffers):
+        raise ValueError("Four sum bags require 12 dense inputs and four dense outputs")
+    threads = int(getattr(config, "threads", 128))
+    cores = int(getattr(config, "num_cores", 32))
+    if cores < 4 or not 0 < threads <= 1024:
+        raise ValueError("Four sum bags need at least four cores and 1..1024 threads")
+    core = tirx.Var("core", "int32")
+    thread = tirx.Var("thread", "int32")
+    sizes = [math.prod(_static_shape(b)) for b in buffers[12:]]
+    per_table = min(cores // 4, math.ceil(max(sizes) / threads))
+    branches, allocations = [], []
+    for i, size in enumerate(sizes):
+        indices, offsets, weight = buffers[3 * i:3 * i + 3]
+        output = buffers[12 + i]
+        dim = int(output.shape[1])
+        step = tirx.Var(f"step_{i}", "int32")
+        linear = (tirx.Cast("int64", step) * per_table + core % per_table) * threads + thread
+        store, acc = _bag_body(indices, offsets, weight, output, linear // dim, linear % dim, False)
+        allocations.append(acc)
+        loop = tirx.For(step, 0, math.ceil(size / (threads * per_table)), tirx.ForKind.SERIAL,
+                        tirx.IfThenElse(linear < size, store, None))
+        branches.append(tirx.IfThenElse(core // per_table == i, loop, None))
+    scheduled = make_simt_kernel(func, tirx.SeqStmt(branches), core_var=core, thread_var=thread,
+                                 grid=4 * per_table, threads=threads, allocations=allocations)
+    return _finish(scheduled, func, "embedding_bag4")

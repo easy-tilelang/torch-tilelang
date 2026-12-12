@@ -6,6 +6,7 @@ storage allocator or convert live NPU tensors through TVM's DeviceAPI.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -20,8 +21,8 @@ from .fx_ops import is_plain_tensor
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, input_layout_reason, input_offset_alignment,
-    is_dense_transpose, is_transpose_view_call,
+    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, input_layout_reason, input_offset_alignment,
+    is_dense_transpose, is_reshape_view_call, is_transpose_view_call,
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
@@ -173,6 +174,7 @@ class TorchGraphRunner:
         transposed = _layout_indices(attrs, TRANSPOSE_INPUTS_ATTR, len(self.input_specs))
         self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
         self.has_transposed_inputs = bool(transposed)
+        self.has_reshape_views = False
         self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
         self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
         self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
@@ -190,6 +192,13 @@ class TorchGraphRunner:
 
         def check(expr):
             if isinstance(expr, relax.Call):
+                if is_reshape_view_call(expr):
+                    self.has_reshape_views = True
+                    source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
+                    result = _TensorSpec.from_struct_info(expr.struct_info)
+                    if source.dtype != result.dtype or math.prod(source.shape) != math.prod(result.shape):
+                        raise UnsupportedGraphError("Reshape view requires matching element count and dtype")
+                    return
                 if is_transpose_view_call(expr):
                     if not self.has_transpose_views:
                         raise UnsupportedGraphError("Transpose view instruction requires graph layout metadata")
@@ -220,7 +229,7 @@ class TorchGraphRunner:
                     if func.attrs is None or "global_symbol" not in func.attrs:
                         func = func.with_attr("global_symbol", name)
                     pending_kernels[name] = func
-            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol == TRANSPOSE_VIEW_SYMBOL:
+            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol in (TRANSPOSE_VIEW_SYMBOL, RESHAPE_VIEW_SYMBOL):
                 pass  # Validated together with its call.
             elif isinstance(expr, relax.Constant):
                 _TensorSpec.from_struct_info(expr.struct_info)
@@ -351,6 +360,16 @@ class TorchGraphRunner:
                         slot_layouts[slot] = layout
                 return slot
             if isinstance(expr, relax.Call):
+                if is_reshape_view_call(expr):
+                    source = compile_expr(expr.args[1])
+                    if slot_layouts.get(source, _DENSE) != _DENSE:
+                        raise UnsupportedGraphError("Reshape view requires a dense contiguous input")
+                    shape = _TensorSpec.from_struct_info(expr.struct_info).shape
+
+                    def reshape(values, device):
+                        return values[source].view(shape)
+
+                    return emit((source,), reshape)
                 if is_transpose_view_call(expr):
                     source = compile_expr(expr.args[1])
                     layout = slot_layouts.get(source, _DENSE)

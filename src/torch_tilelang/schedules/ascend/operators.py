@@ -426,7 +426,8 @@ class _Epilogue(tirx.PyStmtExprMutator):
         self.m, self.n = m, n
         self.analyzer = tvm.arith.Analyzer()
         for axis, extent in zip((m, n), out_shape):
-            self.analyzer.bind(axis, tvm.ir.Range(0, extent))
+            # Singleton ranges simplify to their minimum, which must retain the index dtype.
+            self.analyzer.bind(axis, tvm.ir.Range(tirx.const(0, axis.dtype), tirx.const(extent, axis.dtype)))
         self.value = tirx.Var("graph_accumulator", "float32")
 
     def visit_buffer_load_(self, node):
@@ -440,7 +441,7 @@ class _Epilogue(tirx.PyStmtExprMutator):
         if not shape or len(shape) > 2:
             raise ValueError("GEMM epilogue supports only static row-major bias tensors")
         expected = [self.n] if len(shape) == 1 else [self.m, self.n]
-        expected = [0 if extent == 1 else index for extent, index in zip(shape, expected)]
+        expected = [tirx.const(0, index.dtype) if extent == 1 else index for extent, index in zip(shape, expected)]
         if len(node.indices) != len(expected) or not all(self.analyzer.can_prove_equal(a, b) for a, b in zip(node.indices, expected)):
             raise ValueError("GEMM epilogue bias uses a non-broadcast index map")
         if not all(self.analyzer.can_prove(index < extent) for index, extent in zip(node.indices, shape)):

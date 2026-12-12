@@ -14,19 +14,28 @@ CPU_TRANSPOSE_OUTPUTS_ATTR = "torch_tilelang.cpu_transposed_outputs"
 TRANSPOSE_LAYOUT_ERROR_ATTR = "torch_tilelang.transpose_layout_error"
 TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
 TRANSPOSE_VIEWS_ATTR = "torch_tilelang.has_transpose_views"
+RESHAPE_VIEW_SYMBOL = "torch_tilelang.reshape_view"
 TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
 LINEAR_NPU_STORAGE_ERROR = "Ascend graph inputs require linear NPU storage"
 
 
-def is_transpose_view_call(expr) -> bool:
+def _is_view_call(expr, symbol) -> bool:
     """Identify the graph executor's explicit storage-sharing instruction."""
     from tvm import relax
 
     return (
         isinstance(expr, relax.Call) and getattr(expr.op, "name", None) == "relax.call_pure_packed"
         and len(expr.args) == 2 and isinstance(expr.args[0], relax.ExternFunc)
-        and expr.args[0].global_symbol == TRANSPOSE_VIEW_SYMBOL
+        and expr.args[0].global_symbol == symbol
     )
+
+
+def is_transpose_view_call(expr) -> bool:
+    return _is_view_call(expr, TRANSPOSE_VIEW_SYMBOL)
+
+
+def is_reshape_view_call(expr) -> bool:
+    return _is_view_call(expr, RESHAPE_VIEW_SYMBOL)
 
 
 def is_dense_transpose(value: torch.Tensor) -> bool:

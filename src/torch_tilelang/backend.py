@@ -20,8 +20,9 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, embedding_bag_sum, example_value, function_name, gelu_partition_reason,
-    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum, example_value,
+    function_name, gelu_partition_reason,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, matmul_args, native_function_reason,
     rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
@@ -274,6 +275,21 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
     return tuple(result)
 
 
+def _build_fusion_runner(mod, config):
+    from .fusion import linear_relu_candidate, make_fusion_candidate
+
+    try:
+        return build_runner(make_fusion_candidate(mod), config), None
+    except Exception as error:
+        # A different producer (e.g. a reduction) can block whole-partition
+        # fusion even though all the GEMM epilogues are schedulable.
+        logger.debug("Full fusion failed, checking Linear + ReLU pairs", exc_info=True)
+        targeted = linear_relu_candidate(mod)
+        if targeted is None:
+            raise
+        return build_runner(targeted, config), f"{type(error).__name__}: {error}"
+
+
 class _CompiledPartition(torch.nn.Module):
     def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport):
         super().__init__()
@@ -311,11 +327,10 @@ class _CompiledPartition(torch.nn.Module):
             return self.original.forward, str(error)
         selected = baseline
         if self.config.fusion == "profile":
-            from .fusion import FusionDecision, SelectedRunner, make_fusion_candidate, select_fusion
+            from .fusion import FusionDecision, SelectedRunner, select_fusion
 
             try:
-                fused_mod = make_fusion_candidate(mod)
-                candidate = build_runner(fused_mod, self.config)
+                candidate, full_failure = _build_fusion_runner(mod, self.config)
             except Exception as error:
                 logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
                 selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
@@ -323,7 +338,61 @@ class _CompiledPartition(torch.nn.Module):
                 # Device execution errors deliberately propagate from the
                 # selector. A numerical candidate rejection returns baseline.
                 selected = select_fusion(baseline, candidate, args, self.config, reference=self.original)
+                if full_failure:
+                    decision = selected.fusion_decision
+                    selected.fusion_decision = replace(
+                        decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
+                    )
+            selected = self._profile_sparse(selected, args)
         return selected, None
+
+    def _profile_sparse(self, selected, args):
+        from .fusion import kernel_count, linear_relu_candidate, select_fusion
+
+        nodes = list(self.original.graph.nodes)
+        bags = sum(n.target is torch.nn.functional.embedding_bag for n in nodes) >= 4
+        gather = any(
+            n.target is bmm_nt and len(n.users) == 1 and next(iter(n.users)).target is operator.getitem
+            for n in nodes
+        )
+        if not (bags or gather):
+            return selected
+        try:
+            # FX partitioning can interleave placeholders with their first
+            # consumers. Make all graph inputs available before grouping bags.
+            graph = deepcopy(self.original.graph)
+            first = next(n for n in graph.nodes if n.op != "placeholder")
+            for node in list(graph.nodes):
+                if node.op == "placeholder":
+                    first.prepend(node)
+            gm = fx.GraphModule(self.original, graph)
+            mod = fx_to_relax(gm, args, matrix_matmul_only=True, fuse_bags=bags, fuse_gather=gather)
+            # Apply the existing epilogue pass to the same candidate, so
+            # grouping sparse operators need not lose previously fused ReLUs.
+            targeted = linear_relu_candidate(mod)
+            if targeted is not None:
+                mod = targeted
+            if kernel_count(mod) >= selected.kernel_count:
+                return selected
+            applied = [op for op in ("embedding_bag4", "indexed_dot") if op in mod]
+            if not applied:
+                return selected
+            candidate = build_runner(mod, self.config)
+        except Exception as error:
+            logger.debug("Sparse fusion compilation failed", exc_info=True)
+            decision = selected.fusion_decision
+            selected.fusion_decision = replace(decision, reason=f"{decision.reason}, sparse compilation failed: {error}")
+            return selected
+        # Profile against the best validated runner so far, including any
+        # accepted Linear + ReLU fusion, rather than the unfused baseline.
+        result = select_fusion(selected.runner, candidate, args, self.config, reference=self.original)
+        label = " + ".join(applied)
+        if result.fusion_decision.accepted:
+            result.fusion_decision = replace(result.fusion_decision, reason=f"{label}: {result.fusion_decision.reason}")
+            return result
+        decision = selected.fusion_decision
+        selected.fusion_decision = replace(decision, reason=f"{decision.reason}, {label} rejected: {result.fusion_decision.reason}")
+        return selected
 
     def forward(self, *args):
         linear_storage_by_id = {}
@@ -361,6 +430,49 @@ def _fallback(original: Callable, reason: str, report: GraphReport | None = None
 
     run.graph_report = report
     return run
+
+
+def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
+    """Fold a single-use RHS swap without changing any observable transpose alias."""
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        method = node.op == "call_method" and node.target == "transpose"
+        function = node.op == "call_function" and node.target in (
+            torch.transpose, torch.Tensor.transpose, torch.ops.aten.transpose.int,
+        )
+        if not (method or function) or len(node.users) != 1 or len(node.args) != 3:
+            continue
+        source, a, b = node.args
+        if not isinstance(source, fx.Node) or type(a) is not int or type(b) is not int:
+            continue
+        if min(a, b) < -3 or max(a, b) >= 3 or {a % 3, b % 3} != {1, 2}:
+            continue
+        user = next(iter(node.users))
+        if not (
+            (user.op == "call_method" and user.target == "bmm")
+            or (user.op == "call_function" and user.target in (torch.bmm, torch.ops.aten.bmm.default))
+        ):
+            continue
+        lhs, rhs = matmul_args(user)
+        if rhs is not node or lhs is node or not isinstance(lhs, fx.Node) or not has_default_matmul_output(user):
+            continue
+        value = example_value(source, {})
+        if not isinstance(value, torch.Tensor) or value.ndim != 3 or not value.is_contiguous():
+            continue
+        if (any(type(dim) is not int for dim in value.shape) or value.shape[-1] <= 1
+                or value.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+            continue
+        # Do not move a view across another operation that could mutate its source.
+        if node.next is not user:
+            continue
+        user.meta["folded_transpose"] = node.name
+        user.op, user.target, user.args, user.kwargs = "call_function", bmm_nt, (lhs, source), {}
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
 
 
 def _is_last_two_axis_transpose(node: fx.Node) -> bool:
@@ -404,7 +516,7 @@ def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
     for node in list(graph.nodes):
         if not _is_last_two_axis_transpose(node):
             continue
-        if not any(_is_matmul_consumer(user) for user in node.users):
+        if len(node.users) != 1 or not _is_matmul_consumer(next(iter(node.users))):
             continue
         source = node.args[0]
         if not isinstance(source, fx.Node):
@@ -430,12 +542,7 @@ def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
 
 
 def _materialize_views(gm: fx.GraphModule) -> None:
-    """Rewrite a static ``view``/``reshape`` into a compilable reshape copy.
-
-    Torch reshapes are zero-copy views, which the backend leaves native and thus
-    split partitions.  Lowering them through a contiguous copy marker keeps the
-    reshape inside the surrounding partition while preserving values.
-    """
+    """Keep static contiguous reshapes in the partition as metadata-only views."""
     graph = gm.graph
     changed = False
     for node in list(graph.nodes):
@@ -460,22 +567,18 @@ def _materialize_views(gm: fx.GraphModule) -> None:
             continue
         value = node.meta.get("example_value", node.meta.get("val"))
         source_value = source.meta.get("example_value", source.meta.get("val"))
-        if value is None or source_value is None:
+        if not isinstance(value, torch.Tensor) or not isinstance(source_value, torch.Tensor):
             continue
-        try:
-            shape = tuple(int(dim) for dim in value.shape)
-            same_numel = source_value.numel() == value.numel()
-        except Exception:
+        if any(type(dim) is not int for dim in (*source_value.shape, *value.shape)):
             continue
-        if not same_numel:
+        shape = tuple(value.shape)
+        if (
+            source_value.numel() != value.numel() or source_value.dtype != value.dtype
+            or not source_value.is_contiguous() or not value.is_contiguous() or source_value.storage_offset() != 0
+        ):
             continue
-        with graph.inserting_before(node):
-            fused = graph.call_function(reshape_contiguous, (source, shape))
-        fused.meta = dict(node.meta)
-        fused.meta["val"] = value
-        fused.meta["example_value"] = value
-        node.replace_all_uses_with(fused)
-        graph.erase_node(node)
+        node.op, node.target = "call_function", reshape_contiguous
+        node.args, node.kwargs = (source, shape), {}
         changed = True
     if changed:
         graph.lint()
@@ -569,6 +672,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
+        _fold_bmm_transposes(partitioned)
         _materialize_matmul_transposes(partitioned)
         _materialize_views(partitioned)
         _materialize_embedding_bag_outputs(partitioned)

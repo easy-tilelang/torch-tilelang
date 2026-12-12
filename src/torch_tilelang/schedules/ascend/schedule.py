@@ -18,6 +18,12 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     Injective matching raises ElementwiseScheduleError on a mismatch. The
     try_schedule rules return None. Errors from a matching rule propagate.
     """
+    if func.attrs is not None and func.attrs.get("tl.bag_group"):
+        from .embedding_bag import schedule_four_bags
+        return schedule_four_bags(func, config)
+    if func.attrs is not None and func.attrs.get("tl.indexed_dot"):
+        from .getitem import schedule_indexed_dot
+        return schedule_indexed_dot(func, config)
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:
