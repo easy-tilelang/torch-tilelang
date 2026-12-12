@@ -17,6 +17,11 @@ class GraphConfig:
     Pass these fields through ``torch.compile(backend="tilelang", options=...)``
     or construct a backend with :func:`torch_tilelang.make_backend`. An omitted
     target uses TILELANG_DEFAULT_TARGET, defaulting to AscendC on dav-3510.
+
+    The "fusion" partition policy follows FX order and leaves isolated
+    operators native. With fusion="profile", additional candidates compete
+    against the original Torch region. Rejected native regions stay native
+    for the lifetime of that Dynamo graph.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
@@ -56,5 +61,5 @@ class GraphConfig:
                 raise ValueError(f"{name} must be finite and in [0, 1)")
         if not isinstance(self.strict, bool):
             raise ValueError("strict must be a bool")
-        if self.partition_policy not in ("conservative", "ordered"):
-            raise ValueError("partition_policy must be 'conservative' or 'ordered'")
+        if self.partition_policy not in ("conservative", "ordered", "fusion"):
+            raise ValueError("partition_policy must be 'conservative', 'ordered' or 'fusion'")

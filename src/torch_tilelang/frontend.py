@@ -153,6 +153,34 @@ class _AscendFXImporter(TorchFXImporter):
         )
         return mapping
 
+    def _linear(self, node):
+        # Preserve the physical [N, K] weight. No transposed temporary or
+        # low-precision rounding between accumulation and the bias add.
+        if node.target is not torch.nn.functional.linear or node.kwargs or len(node.args) not in (2, 3):
+            return super()._linear(node)
+        x, weight, *rest = self.retrieve_args(node)
+        bias = rest[0] if rest else None
+        if x.struct_info.ndim != 2 or weight.struct_info.ndim != 2:
+            return super()._linear(node)
+        dtype = x.struct_info.dtype
+        if dtype != weight.struct_info.dtype or (bias is not None and bias.struct_info.dtype != dtype):
+            raise UnsupportedGraphError("Linear expects matching floating point dtypes")
+
+        def dense(a, w):
+            k = te.reduce_axis((0, a.shape[1]), name="k")
+            return te.compute(
+                (a.shape[0], w.shape[0]),
+                lambda i, j: te.sum(a[i, k].astype("float32") * w[j, k].astype("float32"), axis=k),
+                name="matmul",
+            )
+
+        if int(x.struct_info.shape.values[1]) != int(weight.struct_info.shape.values[1]):
+            raise UnsupportedGraphError("Linear input and weight reduction dimensions must match")
+        acc = self.block_builder.emit_te(dense, x, weight)
+        if bias is not None:
+            acc = self.block_builder.emit(relax.op.add(acc, self._cast_value(bias, "float32")))
+        return self._cast_value(acc, dtype)
+
     def _matrix_transpose(self, node):
         source = transpose_view_input(node)
         value = self.env[source] if source is not None else None

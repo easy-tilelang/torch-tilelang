@@ -25,7 +25,10 @@ from .fx_ops import (
     rms_norm_argument_reason, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
-from .ordered import NativeNodeReport, partition_in_order
+from .ordered import NativeNodeReport, PartitionPlan, partition_in_order
+from .horizontal import horizontal_regions
+from .linear import linear_regions
+from .sampled import sampled_regions
 from .runtime import _resolve_graph_context, _resolved_config, build_runner
 
 logger = logging.getLogger(__name__)
@@ -275,8 +278,9 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
 
 
 class _CompiledPartition(torch.nn.Module):
-    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport):
+    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, build_candidate=None):
         super().__init__()
+        self.build_candidate = build_candidate
         self.original = original
         self.config = config
         self.report = report
@@ -284,14 +288,28 @@ class _CompiledPartition(torch.nn.Module):
         self._signature = None
         self._runner = None
         self._compile_lock = threading.Lock()
+        self._native_only = False
 
     def _prepare(self, args):
+        if self.build_candidate is not None:
+            from .fusion import select_fusion
+
+            try:
+                candidate = self.build_candidate(self.original, args, self.config)
+            except Exception as error:
+                if self.config.strict:
+                    raise
+                return self.original.forward, f"{type(error).__name__}: {error}"
+            selected = select_fusion(self.original.forward, candidate, args, self.config)
+            decision = selected.fusion_decision
+            return selected, None if decision.accepted else decision.reason
+
         try:
             validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config)
             baseline._check_device(args[0].device)
-            if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
+            if baseline.kernel_count == 0 and (self.config.partition_policy != "conservative" or self._has_transpose_views):
                 raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
             # This region only constructs and compiles IR. Kernel execution,
@@ -326,6 +344,12 @@ class _CompiledPartition(torch.nn.Module):
         return selected, None
 
     def forward(self, *args):
+        # The native callable has no specialization assumptions. A measured
+        # rejection in a fusion-only graph lasts for this Dynamo graph's life.
+        # Compiled runners still need a layout check on every call.
+        if self._native_only:
+            self.report.fallback_calls += 1
+            return self.original.forward(*args)
         linear_storage_by_id = {}
         signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
         run_with_storage_formats = None
@@ -340,6 +364,9 @@ class _CompiledPartition(torch.nn.Module):
                 self.report.execution_backend = getattr(runner, "execution_backend", None) or self.report.execution_backend
                 self._runner = runner
                 self._signature = signature
+                if (self.config.partition_policy == "fusion" and self.build_candidate is not None
+                        and self.report.fusion_decision is not None and not self.report.compiled):
+                    self._native_only = True
             else:
                 runner = self._runner
                 run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
@@ -374,7 +401,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         local_config = GraphConfig(**options) if config is None else replace(config, **options)
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
-        ordered = local_config.partition_policy == "ordered"
+        ordered = local_config.partition_policy in ("ordered", "fusion")
         # Exported graphs retain their original compile ID. Only a graph from
         # the active Dynamo callback has a synthetic root whose hooks we skip.
         original = gm
@@ -415,25 +442,32 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         support = _SupportedOperators(placeholders)
         report = GraphReport()
         if ordered:
-            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
+            candidates = ()
+            if local_config.fusion == "profile" and context.module.name == "ascend":
+                candidates = (horizontal_regions, linear_regions, sampled_regions)
+            planned = partition_in_order(
+                partitioned, placeholders, support, validate_inputs, report,
+                candidates=candidates,
+                fusion_only=local_config.partition_policy == "fusion",
+            )
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
             partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
             if partitions:
                 partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
             planned = {
-                str(node.target): ((), ()) for node in partitioned.graph.nodes
+                str(node.target): PartitionPlan() for node in partitioned.graph.nodes
                 if node.op == "call_module" and str(node.target).startswith("tilelang_partition_")
             } if partitions else {}
         if not planned:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")
             return _fallback(original, "Graph has no supported Ascend partitions", report)
-        for name, (node_names, targets) in planned.items():
+        for name, plan in planned.items():
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
-                                     node_names=node_names, targets=targets)
+                                     node_names=plan.names, targets=plan.targets)
             report.partitions.append(status)
-            partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status))
+            partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status, plan.build))
 
         def run(*args):
             # A global hook can also be registered after this graph was cached.
