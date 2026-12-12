@@ -450,6 +450,7 @@ def _materialize_views(gm: fx.GraphModule) -> None:
             and (
                 node.target.name().startswith("aten::reshape")
                 or node.target.name().startswith("aten::view")
+                or node.target.name().startswith("aten::_unsafe_view")
             )
         )
         if not (is_method or is_torch_reshape or is_aten_view):

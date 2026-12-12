@@ -667,6 +667,7 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
         ("torch", None),
         ("aten_view", None),
         ("aten_reshape", None),
+        ("aten_unsafe_view", None),
     ],
 )
 def test_static_view_reshape_materialization(target, args):
@@ -682,10 +683,16 @@ def test_static_view_reshape_materialization(target, args):
         value = graph.call_function(torch.ops.aten.view.default, (x, (2, -1)))
         graph.output(value)
         gm = torch.fx.GraphModule({}, graph)
-    else:
+    elif target == "aten_reshape":
         graph = torch.fx.Graph()
         x = graph.placeholder("x")
         value = graph.call_function(torch.ops.aten.reshape.default, (x, (2, -1)))
+        graph.output(value)
+        gm = torch.fx.GraphModule({}, graph)
+    else:
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        value = graph.call_function(torch.ops.aten._unsafe_view.default, (x, (2, -1)))
         graph.output(value)
         gm = torch.fx.GraphModule({}, graph)
 
