@@ -171,6 +171,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "transpose_contiguous": self._transpose_contiguous,
                 "embedding_bag": self._embedding_bag,
                 "_embedding_bag": self._embedding_bag,
+                "embedding_bag_sum": self._embedding_bag_sum,
                 "reshape_contiguous": self._reshape_contiguous,
             }
         )
@@ -198,14 +199,43 @@ class _AscendFXImporter(TorchFXImporter):
                 return node.args[index]
             return node.kwargs.get(name, default)
 
-        mode = arg(6, "mode", "sum")
-        per_sample = arg(8, "per_sample_weights", None)
-        include_last = arg(9, "include_last_offset", False)
-        if mode != "sum" or per_sample is not None:
+        aten = isinstance(node.target, torch._ops.OpOverload)
+        if aten:
+            weight = self.env[arg(0, "weight")]
+            indices = self.env[arg(1, "indices")]
+            offsets = self.env[arg(2, "offsets")]
+            mode = arg(4, "mode", 0)
+            per_sample = arg(6, "per_sample_weights", None)
+            include_last = arg(7, "include_last_offset", False)
+            padding_idx = arg(8, "padding_idx", -1)
+            mode_ok = mode == 0
+            padding_ok = padding_idx in (-1, None)
+        else:
+            indices = self.env[arg(0, "input")]
+            weight = self.env[arg(1, "weight")]
+            offsets = self.env[arg(2, "offsets")]
+            mode = arg(6, "mode", "sum")
+            per_sample = arg(8, "per_sample_weights", None)
+            include_last = arg(9, "include_last_offset", False)
+            padding_idx = arg(10, "padding_idx", None)
+            mode_ok = mode == "sum"
+            padding_ok = padding_idx in (-1, None)
+        # ``sparse`` only affects gradients, so it does not change the forward
+        # bag sum (DLRM constructs its EmbeddingBags with sparse=True).
+        if not mode_ok or per_sample is not None:
             raise UnsupportedGraphError("embedding_bag supports mode='sum' without per_sample_weights")
-        indices = self.env[arg(0, "input")]
-        weight = self.env[arg(1, "weight")]
-        offsets = self.env[arg(2, "offsets")]
+        if not padding_ok:
+            raise UnsupportedGraphError("embedding_bag does not support padding_idx")
+        return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
+
+    def _embedding_bag_sum(self, node):
+        indices = self.env[node.args[0]]
+        weight = self.env[node.args[1]]
+        offsets = self.env[node.args[2]]
+        include_last = node.args[3] if len(node.args) > 3 else node.kwargs.get("include_last_offset", False)
+        return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
+
+    def _lower_embedding_bag(self, indices, offsets, weight, include_last):
         ind_shape = [int(dim) for dim in indices.struct_info.shape.values]
         off_shape = [int(dim) for dim in offsets.struct_info.shape.values]
         w_shape = [int(dim) for dim in weight.struct_info.shape.values]
@@ -213,30 +243,53 @@ class _AscendFXImporter(TorchFXImporter):
             raise UnsupportedGraphError("embedding_bag requires flat indices, offsets and a 2-D table")
         total = ind_shape[0]
         batch = off_shape[0] - (1 if include_last else 0)
-        if batch <= 0 or total % batch != 0:
-            raise UnsupportedGraphError("embedding_bag requires a fixed number of indices per bag")
-        bag = total // batch
+        if batch <= 0 or total <= 0:
+            raise UnsupportedGraphError("embedding_bag requires at least one bag and one index")
         dim = w_shape[-1]
+        offset_dtype = str(offsets.struct_info.dtype)
+        table_dtype = str(weight.struct_info.dtype)
 
-        def emb_bag(idx, table):
-            k = te.reduce_axis((0, bag), "k")
+        def emb_bag(idx, off, table):
+            # Lengths are read from offsets at runtime, so the reduction uses a
+            # static upper bound plus a per-row mask. The dedicated schedule
+            # rebuilds this as a dynamic-length serial loop.
+            k = te.reduce_axis((0, total), "k")
+
+            def bag_end(b):
+                if include_last:
+                    return off[b + 1]
+                next_start = off[tirx.min(b + 1, batch - 1)]
+                return tirx.Select(b + 1 < batch, next_start, tirx.const(total, offset_dtype))
 
             def compute(b, d):
-                return te.sum(table[idx[b * bag + k], d], axis=k)
+                start = off[b]
+                length = tirx.Cast("int32", bag_end(b) - start)
+                position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
+                value = table[idx[position], d]
+                return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
 
             return te.compute((batch, dim), compute, name="embedding_bag")
 
-        return self.block_builder.emit_te(emb_bag, indices, weight, primfunc_name_hint="embedding_bag")
+        return self.block_builder.emit_te(emb_bag, indices, offsets, weight, primfunc_name_hint="embedding_bag")
 
     def _getitem(self, node):
         index = node.args[1] if len(node.args) > 1 else None
+        base = self.env[node.args[0]]
+        if isinstance(index, int) and not isinstance(index, bool):
+            if isinstance(base, (list, tuple)):
+                return base[index]
+            if isinstance(base, relax.Expr) and isinstance(node.args[0], torch.fx.Node):
+                produced = node.args[0].meta.get("example_value", node.args[0].meta.get("val"))
+                if isinstance(produced, (tuple, list)):
+                    if index == 0:
+                        return base
+                    raise UnsupportedGraphError("only the primary output of a multi-output operator is supported")
         advanced = (
             isinstance(index, tuple) and len(index) == 3
             and isinstance(index[0], slice) and index[0].start is None and index[0].stop is None and index[0].step is None
             and isinstance(index[1], torch.fx.Node) and isinstance(index[2], torch.fx.Node)
         )
         if advanced:
-            base = self.env[node.args[0]]
             first = self.env[index[1]]
             second = self.env[index[2]]
             z_shape = [int(dim) for dim in base.struct_info.shape.values]

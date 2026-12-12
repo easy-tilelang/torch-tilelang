@@ -1,20 +1,22 @@
-"""Ascend graph schedule for a fixed-length ``embedding_bag`` (mode=sum).
+"""Ascend graph schedule for a variable-length ``embedding_bag`` (mode=sum).
 
-The FX importer lowers ``F.embedding_bag`` (fixed indices-per-bag) to a
-gather+reduction PrimFunc ``out[b, d] = sum_k weight[idx[b*K + k], d]``.  This
-family rebuilds that computation as a SIMT kernel: batch rows map to cores,
-``dim`` lanes are vector-friendly and contiguous, and the K-term sum is unrolled
-with indirect row indexing into the (possibly huge) weight table.
+The FX importer lowers ``F.embedding_bag`` and the primary output of ATen
+``embedding_bag`` to a gather+reduction PrimFunc
+``out[b, d] = sum_{k < offsets[b+1]-offsets[b]} weight[idx[offsets[b] + k], d]``.
+This family rebuilds that computation as a SIMT kernel: batch rows map to
+cores, ``dim`` lanes are vector-friendly and contiguous, and each bag's
+length is read from ``offsets`` at runtime with indirect row indexing into the
+(possibly huge) weight table.
 
 Only the ``embedding_bag`` op produces this buffer signature, so the schedule
-derives K from the static shapes rather than pattern-matching the reduction.
+derives the bag layout from the static shapes rather than pattern-matching the
+reduction.
 """
 
 from __future__ import annotations
 
 import math
 
-from tilelang import tvm
 from tvm import tirx
 
 from .elementwise import make_simt_kernel
@@ -48,26 +50,29 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     inputs = buffers[:-1]
     index_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _INT_DTYPES]
     weight_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _FLOAT_DTYPES]
-    if len(index_buffers) != 1 or len(weight_buffers) != 1:
+    if len(index_buffers) != 2 or len(weight_buffers) != 1:
         return None
-    indices, weight = index_buffers[0], weight_buffers[0]
+    indices, offsets = index_buffers
+    weight = weight_buffers[0]
 
     out_shape = _static_shape(output)
     weight_shape = _static_shape(weight)
     index_shape = _static_shape(indices)
-    if out_shape is None or weight_shape is None or index_shape is None:
+    offsets_shape = _static_shape(offsets)
+    if out_shape is None or weight_shape is None or index_shape is None or offsets_shape is None:
         return None
     if len(out_shape) != 2 or len(weight_shape) != 2:
         return None
     batch, dim = out_shape
     if weight_shape[-1] != dim:
         return None
+    if offsets_shape not in ((batch,), (batch + 1,)):
+        return None
+    include_last = offsets_shape == (batch + 1,)
     total = math.prod(index_shape)
-    if total % batch != 0:
+    if total <= 0:
         return None
-    bag = total // batch
-    if bag <= 0:
-        return None
+    offset_dtype = str(offsets.dtype)
 
     tile_size = int(getattr(config, "tile_size", 1024))
     threads = int(getattr(config, "threads", 128))
@@ -92,17 +97,33 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     row = linear // dim
     column = linear % dim
 
-    value = None
-    for k in range(bag):
-        source_row = tirx.BufferLoad(indices, [row * bag + k])
-        term = tirx.BufferLoad(weight, [source_row, column])
-        value = term if value is None else tirx.Add(value, term)
+    start = tirx.BufferLoad(offsets, [row])
+    if include_last:
+        end = tirx.BufferLoad(offsets, [row + 1])
+    else:
+        next_start = tirx.BufferLoad(offsets, [tirx.min(row + 1, batch - 1)])
+        end = tirx.Select(row + 1 < batch, next_start, tirx.const(total, offset_dtype))
+    length = tirx.Cast("int32", end - start)
 
-    store = tirx.BufferStore(output, value, [row, column])
-    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
+    bag = tirx.Var("eb_k", "int32")
+    position = tirx.min(start + tirx.Cast(offset_dtype, bag), tirx.const(total - 1, offset_dtype))
+    source_row = tirx.BufferLoad(indices, [position])
+    term = tirx.BufferLoad(weight, [source_row, column])
+
+    acc = tirx.decl_buffer((1,), output.dtype, name="eb_acc", scope="local")
+    accumulate = tirx.For(
+        bag, 0, length, tirx.ForKind.SERIAL,
+        tirx.BufferStore(acc, tirx.Add(tirx.BufferLoad(acc, [0]), term), [0]),
+    )
+    body_stmt = tirx.SeqStmt([
+        tirx.BufferStore(acc, tirx.const(0, output.dtype), [0]),
+        accumulate,
+        tirx.BufferStore(output, tirx.BufferLoad(acc, [0]), [row, column]),
+    ])
+    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), body_stmt, None)
     body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
     body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads)
+    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=[acc])
 
     from .operators import _finish
 

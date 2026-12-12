@@ -42,7 +42,13 @@ _ATEN_OVERLOADS = {
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv", "transpose_contiguous", "getitem", "reshape_contiguous"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
+    "truediv",
+    "transpose_contiguous",
+    "getitem",
+    "reshape_contiguous",
+    "embedding_bag_sum",
+}
 
 
 def reshape_contiguous(x, shape):
@@ -56,10 +62,16 @@ def reshape_contiguous(x, shape):
 
 
 def getitem_reason(node):
-    """Admit only ``x[:, i, j]`` with two tensor indices and a full leading slice."""
+    """Admit ``x[:, i, j]`` and the primary output of a multi-output producer."""
     if node.op != "call_function" or len(node.args) < 2:
         return "native getitem"
     index = node.args[1]
+    if isinstance(index, int) and not isinstance(index, bool):
+        base = node.args[0]
+        value = base.meta.get("example_value", base.meta.get("val")) if isinstance(base, torch.fx.Node) else None
+        if isinstance(value, (tuple, list)):
+            return None if index == 0 else "secondary multi-output getitem is native"
+        return "getitem index requires a full slice"
     if not (isinstance(index, tuple) and len(index) == 3):
         return "getitem requires a three-part index"
     head, first, second = index
@@ -78,6 +90,20 @@ def transpose_contiguous(x):
     body here keeps validation and fallback numerically identical.
     """
     return x.transpose(1, 2).contiguous()
+
+
+def embedding_bag_sum(indices, weight, offsets, include_last_offset=False):
+    """Primary-output marker for a multi-output ATen ``embedding_bag``.
+
+    ATen ``embedding_bag`` returns four tensors, which the graph partitioner
+    cannot place in a partition. The backend rewrites a primary-output
+    ``getitem(op, 0)`` into this single-output marker (functional, input-first
+    order) so the bag-sum result can be compiled. The eager body keeps fallback
+    numerically identical to the selected ATen output.
+    """
+    return torch.nn.functional.embedding_bag(
+        indices, weight, offsets, mode="sum", include_last_offset=bool(include_last_offset)
+    )
 GEMM_NAMES = {"mm", "matmul", "bmm"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
@@ -295,6 +321,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         and target is not torch._C._nn.linear
         and target is not transpose_contiguous
         and target is not reshape_contiguous
+        and target is not embedding_bag_sum
         and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
     ):
         return "native external or opaque callable"

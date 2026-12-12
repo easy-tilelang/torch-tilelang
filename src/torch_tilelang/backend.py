@@ -20,7 +20,7 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, embedding_bag_sum, example_value, function_name, gelu_partition_reason,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
@@ -439,7 +439,20 @@ def _materialize_views(gm: fx.GraphModule) -> None:
     graph = gm.graph
     changed = False
     for node in list(graph.nodes):
-        if node.op != "call_method" or node.target not in ("view", "reshape"):
+        is_method = node.op == "call_method" and node.target in ("view", "reshape")
+        is_torch_reshape = (
+            node.op == "call_function"
+            and node.target in (torch.reshape, torch.Tensor.reshape)
+        )
+        is_aten_view = (
+            node.op == "call_function"
+            and isinstance(node.target, torch._ops.OpOverload)
+            and (
+                node.target.name().startswith("aten::reshape")
+                or node.target.name().startswith("aten::view")
+            )
+        )
+        if not (is_method or is_torch_reshape or is_aten_view):
             continue
         source = node.args[0] if node.args else None
         if not isinstance(source, fx.Node):
@@ -461,6 +474,61 @@ def _materialize_views(gm: fx.GraphModule) -> None:
         fused.meta["val"] = value
         fused.meta["example_value"] = value
         node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
+_EMBEDDING_BAG_ATEN_NAMES = frozenset({"embedding_bag", "_embedding_bag", "_embedding_bag_forward_only"})
+
+
+def _materialize_embedding_bag_outputs(gm: fx.GraphModule) -> None:
+    """Lower a multi-output ATen ``embedding_bag`` primary output to a marker.
+
+    ATen ``embedding_bag`` returns four tensors, so it cannot join a partition
+    and the partitioner leaves it native. When every consumer selects output 0,
+    replace those ``getitem(op, 0)`` nodes with a single-output
+    ``embedding_bag_sum`` marker carrying the functional operand order. The
+    marker keeps eager fallback returning exactly the selected tensor.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+            continue
+        if function_name(node.target) not in _EMBEDDING_BAG_ATEN_NAMES:
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if not isinstance(value, (tuple, list)) or not value:
+            continue
+        users = list(node.users)
+        if not users or not all(
+            user.op == "call_function"
+            and user.target is operator.getitem
+            and len(user.args) == 2
+            and user.args[1] == 0
+            for user in users
+        ):
+            continue
+        args = node.args
+        if len(args) < 3:
+            continue
+        weight, indices, offsets = args[0], args[1], args[2]
+        mode = args[4] if len(args) > 4 else 0
+        per_sample = args[6] if len(args) > 6 else None
+        include_last = args[7] if len(args) > 7 else False
+        if mode != 0 or per_sample is not None:
+            continue
+        with graph.inserting_before(node):
+            primary = graph.call_function(embedding_bag_sum, (indices, weight, offsets, include_last))
+        primary.meta = dict(node.meta)
+        primary.meta["example_value"] = value[0]
+        primary.meta["val"] = value[0]
+        for user in users:
+            user.replace_all_uses_with(primary)
+            graph.erase_node(user)
         graph.erase_node(node)
         changed = True
     if changed:
@@ -502,6 +570,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _materialize_matmul_transposes(partitioned)
         _materialize_views(partitioned)
+        _materialize_embedding_bag_outputs(partitioned)
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a
