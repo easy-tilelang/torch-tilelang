@@ -648,7 +648,7 @@ def test_bmm_binds_all_entry_points_and_repeated_operands(monkeypatch, policy, d
     assert not run.graph_report.native_nodes
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     x, y = (torch.empty(shape, dtype=dtype) for shape in ((1, 17, 33), (1, 33, 19)))
     gm = torch.fx.symbolic_trace(lambda a, b: a.bmm(b))
@@ -658,6 +658,105 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     assert info.dtype == str(dtype).removeprefix("torch.")
     (gemm,) = [func for symbol, func in mod.functions.items() if symbol.name_hint.startswith("matmul")]
     assert gemm.buffer_map[gemm.params[-1]].dtype == "float32"
+
+
+@pytest.mark.parametrize(
+    ("target", "args"),
+    [
+        ("method", None),
+        ("torch", None),
+        ("aten_view", None),
+        ("aten_reshape", None),
+        ("aten_unsafe_view", None),
+    ],
+)
+def test_static_view_reshape_materialization(target, args):
+    from torch_tilelang.backend import _materialize_views
+
+    if target == "method":
+        gm = torch.fx.symbolic_trace(lambda x: x.view(2, -1))
+    elif target == "torch":
+        gm = torch.fx.symbolic_trace(lambda x: torch.reshape(x, (2, -1)))
+    elif target == "aten_view":
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        value = graph.call_function(torch.ops.aten.view.default, (x, (2, -1)))
+        graph.output(value)
+        gm = torch.fx.GraphModule({}, graph)
+    elif target == "aten_reshape":
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        value = graph.call_function(torch.ops.aten.reshape.default, (x, (2, -1)))
+        graph.output(value)
+        gm = torch.fx.GraphModule({}, graph)
+    else:
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        value = graph.call_function(torch.ops.aten._unsafe_view.default, (x, (2, -1)))
+        graph.output(value)
+        gm = torch.fx.GraphModule({}, graph)
+
+    source = next(node for node in gm.graph.nodes if node.op == "placeholder")
+    source.meta["example_value"] = torch.empty(2, 3, 4)
+    output = next(node for node in gm.graph.nodes if node.op == "call_function" or node.op == "call_method")
+    output.meta["example_value"] = torch.empty(2, 12)
+    _materialize_views(gm)
+    markers = [
+        node for node in gm.graph.nodes
+        if node.op == "call_function" and node.target.__name__ == "reshape_contiguous"
+    ]
+    assert len(markers) == 1
+
+
+def test_aten_embedding_bag_uses_weight_first_signature():
+    def model(weight, indices, offsets):
+        return torch.ops.aten._embedding_bag.default(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )
+
+    weight = torch.empty((10, 4), dtype=torch.float32)
+    indices = torch.empty((6,), dtype=torch.int64)
+    offsets = torch.tensor([0, 2, 4], dtype=torch.int64)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (weight, indices, offsets))
+    assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (3, 4)
+
+
+def test_functional_embedding_bag_accepts_irregular_offsets():
+    def model(indices, weight, offsets):
+        return torch.nn.functional.embedding_bag(indices, weight, offsets, mode="sum")
+
+    weight = torch.empty((10, 4), dtype=torch.float32)
+    indices = torch.empty((6,), dtype=torch.int64)
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int64)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (indices, weight, offsets))
+    assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (3, 4)
+
+
+def test_embedding_bag_primary_getitem_lowers_to_single_output_marker():
+    from torch_tilelang.backend import _materialize_embedding_bag_outputs
+    from torch_tilelang.fx_ops import embedding_bag_sum
+
+    graph = torch.fx.Graph()
+    weight = graph.placeholder("weight")
+    indices = graph.placeholder("indices")
+    offsets = graph.placeholder("offsets")
+    bag = graph.call_function(
+        torch.ops.aten._embedding_bag.default, (weight, indices, offsets, False, 0, False, None, False, -1)
+    )
+    primary = graph.call_function(operator.getitem, (bag, 0))
+    graph.output(primary)
+    gm = torch.fx.GraphModule({}, graph)
+    bag.meta["example_value"] = (torch.empty(3, 4), torch.empty(0, dtype=torch.int64),
+                                 torch.empty(3, dtype=torch.int64), torch.empty(6, dtype=torch.int64))
+    primary.meta["example_value"] = torch.empty(3, 4)
+
+    _materialize_embedding_bag_outputs(gm)
+
+    (marker,) = [node for node in gm.graph.nodes if node.op == "call_function"]
+    assert marker.target is embedding_bag_sum
+    assert [operand.name for operand in marker.args[:3]] == [indices.name, weight.name, offsets.name]
 
 
 def test_raw_matmul_still_converts_broadcast_batches():
@@ -691,10 +790,9 @@ def test_rank3_matmul_stays_native(monkeypatch, k, policy):
         ((1, 2, 4), (3, 4, 5), torch.float16, torch.float16),
         ((3, 2, 4), (3, 2, 5), torch.float16, torch.float16),
         ((3, 2, 4), (3, 4, 5), torch.float16, torch.bfloat16),
-        ((3, 2, 4), (3, 4, 5), torch.float32, torch.float32),
         ((0, 2, 4), (0, 4, 5), torch.float16, torch.float16),
     ],
-    ids=["rank", "broadcast_batch", "k", "mixed_dtype", "float32", "empty"],
+    ids=["rank", "broadcast_batch", "k", "mixed_dtype", "empty"],
 )
 def test_bmm_frontend_rejects_unsupported_signatures(lhs, rhs, lhs_dtype, rhs_dtype):
     x, y = torch.empty(lhs, dtype=lhs_dtype), torch.empty(rhs, dtype=rhs_dtype)
@@ -1700,7 +1798,7 @@ def test_failed_signature_preserves_cached_runner_report(monkeypatch):
     run = backend(model, (x,))
     torch.testing.assert_close(run(x), model(x))
     status, = run.graph_report.partitions
-    with pytest.raises(UnsupportedGraphError, match="float16, bfloat16, and float32"):
+    with pytest.raises(UnsupportedGraphError, match="float16, bfloat16, float32, int32, and int64"):
         run(x.double())
 
     assert status.compiled and status.kernel_count == 1

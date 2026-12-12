@@ -11,8 +11,8 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
 from .fx_ops import (
-    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason,
-    softmax_args, transpose_view_input,
+    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, getitem_reason, matmul_args,
+    native_function_reason, softmax_args, transpose_view_input,
 )
 from .layout import LINEAR_NPU_STORAGE_ERROR, has_compact_strides, has_linear_npu_storage, is_dense_transpose
 
@@ -75,6 +75,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
 
     if node.kwargs.get("out") is not None or node.kwargs.get("inplace", False):
         return "native operation with an output buffer or in-place write"
+    if name == "getitem":
+        reason = getitem_reason(node)
+        if reason is not None:
+            return reason
     if name == "relu":
         if ((len(node.args) > 1 and node.args[1] is not False)
                 or (node.op == "call_module" and getattr(submodules[target], "inplace", False))):
@@ -121,8 +125,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         reason = gemm_shape_reason(lhs.shape, rhs.shape, batched=batched)
         if reason is not None:
             return reason
-        if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype:
-            return "GEMM requires matching fp16/bf16 matrices"
+        if lhs.dtype not in (torch.float16, torch.bfloat16, torch.float32) or lhs.dtype != rhs.dtype:
+            return "GEMM requires matching fp16/bf16/fp32 matrices"
         if lhs.shape[-1] != 1 or (not batched and lhs.dtype != torch.float16):
             reason = gemm_dma_reason(lhs.shape, rhs.shape)
             if reason is not None:

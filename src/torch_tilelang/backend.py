@@ -20,9 +20,9 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, example_value, function_name, gelu_partition_reason,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, embedding_bag_sum, example_value, function_name, gelu_partition_reason,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    rms_norm_argument_reason, transpose_view_input,
+    rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
@@ -79,10 +79,10 @@ _INPLACE_OPERATORS = frozenset(
     }
 )
 _PURE_TORCH_BOUNDARIES = frozenset({
-    torch.sin, torch.cos, torch.tanh, torch.sigmoid, torch.nn.functional.gelu,
+    torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu,
     torch.rms_norm, torch.nn.functional.rms_norm,
 })
-_PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh", "sigmoid"})
+_PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh"})
 
 
 def _is_dtype_query(node: fx.Node) -> bool:
@@ -363,6 +363,180 @@ def _fallback(original: Callable, reason: str, report: GraphReport | None = None
     return run
 
 
+def _is_last_two_axis_transpose(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    target = node.target
+    transpose = (
+        target is torch.transpose
+        or target is torch.Tensor.transpose
+        or (isinstance(target, torch._ops.OpOverload) and target.__name__ == "transpose")
+    )
+    if not transpose or len(node.args) < 3:
+        return False
+    dim0, dim1 = node.args[1], node.args[2]
+    if not (isinstance(dim0, int) and isinstance(dim1, int)):
+        return False
+    return {dim0, dim1} in ({1, 2}, {-2, -1})
+
+
+def _is_matmul_consumer(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    target = node.target
+    return (
+        target is torch.bmm
+        or target is torch.matmul
+        or (isinstance(target, torch._ops.OpOverload) and target.__name__ in ("bmm", "matmul", "mm"))
+    )
+
+
+def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
+    """Replace a rank-3 ``transpose(x, 1, 2)`` feeding matmul with a dense copy.
+
+    The GEMM schedule consumes dense buffers; a transposed view is rejected by
+    the layout contract.  Materializing the transpose into a contiguous copy
+    (compiled by the elementwise family) lets the following matmul compile as a
+    regular GEMM instead of falling back to eager.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        if not _is_last_two_axis_transpose(node):
+            continue
+        if not any(_is_matmul_consumer(user) for user in node.users):
+            continue
+        source = node.args[0]
+        if not isinstance(source, fx.Node):
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if value is None or getattr(value, "ndim", None) != 3:
+            continue
+        try:
+            dense = value.contiguous()
+        except Exception:
+            continue
+        with graph.inserting_before(node):
+            fused = graph.call_function(transpose_contiguous, (source,))
+        fused.meta = dict(node.meta)
+        fused.meta["val"] = dense
+        fused.meta["example_value"] = dense
+        node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
+def _materialize_views(gm: fx.GraphModule) -> None:
+    """Rewrite a static ``view``/``reshape`` into a compilable reshape copy.
+
+    Torch reshapes are zero-copy views, which the backend leaves native and thus
+    split partitions.  Lowering them through a contiguous copy marker keeps the
+    reshape inside the surrounding partition while preserving values.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        is_method = node.op == "call_method" and node.target in ("view", "reshape")
+        is_torch_reshape = (
+            node.op == "call_function"
+            and node.target in (torch.reshape, torch.Tensor.reshape)
+        )
+        is_aten_view = (
+            node.op == "call_function"
+            and isinstance(node.target, torch._ops.OpOverload)
+            and (
+                node.target.name().startswith("aten::reshape")
+                or node.target.name().startswith("aten::view")
+                or node.target.name().startswith("aten::_unsafe_view")
+            )
+        )
+        if not (is_method or is_torch_reshape or is_aten_view):
+            continue
+        source = node.args[0] if node.args else None
+        if not isinstance(source, fx.Node):
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        source_value = source.meta.get("example_value", source.meta.get("val"))
+        if value is None or source_value is None:
+            continue
+        try:
+            shape = tuple(int(dim) for dim in value.shape)
+            same_numel = source_value.numel() == value.numel()
+        except Exception:
+            continue
+        if not same_numel:
+            continue
+        with graph.inserting_before(node):
+            fused = graph.call_function(reshape_contiguous, (source, shape))
+        fused.meta = dict(node.meta)
+        fused.meta["val"] = value
+        fused.meta["example_value"] = value
+        node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
+_EMBEDDING_BAG_ATEN_NAMES = frozenset({"embedding_bag", "_embedding_bag", "_embedding_bag_forward_only"})
+
+
+def _materialize_embedding_bag_outputs(gm: fx.GraphModule) -> None:
+    """Lower a multi-output ATen ``embedding_bag`` primary output to a marker.
+
+    ATen ``embedding_bag`` returns four tensors, so it cannot join a partition
+    and the partitioner leaves it native. When every consumer selects output 0,
+    replace those ``getitem(op, 0)`` nodes with a single-output
+    ``embedding_bag_sum`` marker carrying the functional operand order. The
+    marker keeps eager fallback returning exactly the selected tensor.
+    """
+    graph = gm.graph
+    changed = False
+    for node in list(graph.nodes):
+        if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+            continue
+        if function_name(node.target) not in _EMBEDDING_BAG_ATEN_NAMES:
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if not isinstance(value, (tuple, list)) or not value:
+            continue
+        users = list(node.users)
+        if not users or not all(
+            user.op == "call_function"
+            and user.target is operator.getitem
+            and len(user.args) == 2
+            and user.args[1] == 0
+            for user in users
+        ):
+            continue
+        args = node.args
+        if len(args) < 3:
+            continue
+        weight, indices, offsets = args[0], args[1], args[2]
+        mode = args[4] if len(args) > 4 else 0
+        per_sample = args[6] if len(args) > 6 else None
+        include_last = args[7] if len(args) > 7 else False
+        if mode != 0 or per_sample is not None:
+            continue
+        with graph.inserting_before(node):
+            primary = graph.call_function(embedding_bag_sum, (indices, weight, offsets, include_last))
+        primary.meta = dict(node.meta)
+        primary.meta["example_value"] = value[0]
+        primary.meta["val"] = value[0]
+        for user in users:
+            user.replace_all_uses_with(primary)
+            graph.erase_node(user)
+        graph.erase_node(node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
+
+
 def make_backend(config: GraphConfig | None = None) -> Callable:
     """Create a Dynamo backend with an immutable compilation configuration."""
     def backend(gm: fx.GraphModule, example_inputs, **kwargs):
@@ -395,6 +569,9 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
+        _materialize_matmul_transposes(partitioned)
+        _materialize_views(partitioned)
+        _materialize_embedding_bag_outputs(partitioned)
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a

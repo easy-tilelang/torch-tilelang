@@ -20,6 +20,8 @@ _ATEN_OVERLOADS = {
     "divide": _BINARY,
     "true_divide": _BINARY,
     "relu": ("default",),
+    "sigmoid": ("default",),
+    "cat": ("default",),
     "gelu": ("default",),
     "silu": ("default",),
     "rms_norm": ("default",),
@@ -30,13 +32,78 @@ _ATEN_OVERLOADS = {
     "matmul": ("default",),
     "mm": ("default",),
     "bmm": ("default",),
+    "linear": ("default",),
+    "addmm": ("default",),
+    "embedding_bag": ("default",),
+    "_embedding_bag": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
+    "truediv",
+    "transpose_contiguous",
+    "getitem",
+    "reshape_contiguous",
+    "embedding_bag_sum",
+}
+
+
+def reshape_contiguous(x, shape):
+    """Reshape a contiguous tensor, materialized as a dense copy when compiled.
+
+    Inserted by the backend for a static ``view``/``reshape`` so the reshape
+    does not act as a native partition boundary. The eager body keeps validation
+    and fallback identical to Torch's zero-copy reshape.
+    """
+    return x.reshape(tuple(shape))
+
+
+def getitem_reason(node):
+    """Admit ``x[:, i, j]`` and the primary output of a multi-output producer."""
+    if node.op != "call_function" or len(node.args) < 2:
+        return "native getitem"
+    index = node.args[1]
+    if isinstance(index, int) and not isinstance(index, bool):
+        base = node.args[0]
+        value = base.meta.get("example_value", base.meta.get("val")) if isinstance(base, torch.fx.Node) else None
+        if isinstance(value, (tuple, list)):
+            return None if index == 0 else "secondary multi-output getitem is native"
+        return "getitem index requires a full slice"
+    if not (isinstance(index, tuple) and len(index) == 3):
+        return "getitem requires a three-part index"
+    head, first, second = index
+    if not (isinstance(head, slice) and head.start is None and head.stop is None and head.step is None):
+        return "getitem supports a full leading slice only"
+    if not isinstance(first, torch.fx.Node) or not isinstance(second, torch.fx.Node):
+        return "getitem requires two tensor index operands"
+    return None
+
+
+def transpose_contiguous(x):
+    """Materialize a contiguous last-two-axis transpose of a rank-3 tensor.
+
+    Inserted by the backend so a rank-3 ``transpose(x, 1, 2)`` feeding a matmul
+    becomes a dense operand. The importer lowers it to a copy kernel; the eager
+    body here keeps validation and fallback numerically identical.
+    """
+    return x.transpose(1, 2).contiguous()
+
+
+def embedding_bag_sum(indices, weight, offsets, include_last_offset=False):
+    """Primary-output marker for a multi-output ATen ``embedding_bag``.
+
+    ATen ``embedding_bag`` returns four tensors, which the graph partitioner
+    cannot place in a partition. The backend rewrites a primary-output
+    ``getitem(op, 0)`` into this single-output marker (functional, input-first
+    order) so the bag-sum result can be compiled. The eager body keeps fallback
+    numerically identical to the selected ATen output.
+    """
+    return torch.nn.functional.embedding_bag(
+        indices, weight, offsets, mode="sum", include_last_offset=bool(include_last_offset)
+    )
 GEMM_NAMES = {"mm", "matmul", "bmm"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
@@ -249,7 +316,14 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
         if inplace is not False:
             return "native in-place SiLU"
-    elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
+    elif (
+        target is not pow
+        and target is not torch._C._nn.linear
+        and target is not transpose_contiguous
+        and target is not reshape_contiguous
+        and target is not embedding_bag_sum
+        and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
+    ):
         return "native external or opaque callable"
     if name == "gelu" and placeholders is not None:
         return gelu_partition_reason(node, placeholders)

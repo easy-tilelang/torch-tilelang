@@ -142,6 +142,21 @@ def _blocks(func: tirx.PrimFunc) -> list[tirx.SBlock]:
     return blocks
 
 
+def has_reduction_block(func: tirx.PrimFunc) -> bool:
+    """True when the unscheduled TIR contains a reduction block.
+
+    Copy/reshape-style schedules only inspect buffer shapes and would otherwise
+    claim a genuine reduction whose shapes happen to look like an identity copy
+    (for example reducing a length-one axis with keepdim).
+    """
+    for block in _blocks(func):
+        if block.init is not None:
+            return True
+        if any(axis.iter_type == tirx.IterVar.CommReduce for axis in block.iter_vars):
+            return True
+    return False
+
+
 def _validate_unscheduled_structure(func: tirx.PrimFunc, output: tirx.Buffer) -> None:
     """Reject effects, predicates and partial loop domains before rebuilding IR.
 

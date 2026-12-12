@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import math
+
 import torch
 
 from tilelang import tvm
@@ -62,6 +64,20 @@ def _legalize_silu(bb, call):
     return bb.call_te(silu, call.args[0], primfunc_name_hint="silu")
 
 
+def _legalize_sigmoid(bb, call):
+    def sigmoid(x):
+        def compute(*indices):
+            # Express sigmoid via exp so the elementwise schedule's supported
+            # intrinsic whitelist (exp/sqrt/rsqrt/fabs) covers it, instead of
+            # emitting a tir.sigmoid intrinsic the Ascend codegen may not lower.
+            value = x[indices].astype("float32")
+            return (1.0 / (1.0 + tirx.exp(-value))).astype(x.dtype)
+
+        return te.compute(x.shape, compute, name="sigmoid")
+
+    return bb.call_te(sigmoid, call.args[0], primfunc_name_hint="sigmoid")
+
+
 def _legalize_binary(bb, call):
     lhs, rhs = call.args
     if lhs.same_as(rhs):
@@ -89,14 +105,17 @@ def validate_inputs(
         raise UnsupportedGraphError("Matrix transpose views require standard Torch tensor inputs")
     if not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
         raise UnsupportedGraphError("Ascend graph inputs must be tensors")
-    device = inputs[0].device
+    float_inputs = [value for value in inputs if value.dtype not in (torch.int32, torch.int64)]
+    device = float_inputs[0].device if float_inputs else inputs[0].device
     if require_npu and device.type != "npu":
         raise UnsupportedGraphError("Ascend graph compilation requires NPU tensors")
     for value in inputs:
-        if value.device != device:
+        if value.dtype not in (*_FLOAT_DTYPES, torch.int32, torch.int64):
+            raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, float32, int32, and int64")
+        # Integer index/offset tensors may live on the host and are moved onto the
+        # device by the runner; floating tensors must share the compute device.
+        if value.device != device and value.dtype not in (torch.int32, torch.int64):
             raise UnsupportedGraphError("Ascend graph inputs must use the same device")
-        if value.dtype not in _FLOAT_DTYPES:
-            raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, and float32")
         if value.requires_grad and torch.is_grad_enabled():
             raise UnsupportedGraphError("Ascend graph compilation currently supports inference tensors only")
         layout_reason = input_layout_reason(value, allow_storage_offset=allow_storage_offset, allow_transpose=allow_transpose)
@@ -149,6 +168,11 @@ class _AscendFXImporter(TorchFXImporter):
                 "to": self._to,
                 "t": self._matrix_transpose,
                 "transpose": self._matrix_transpose,
+                "transpose_contiguous": self._transpose_contiguous,
+                "embedding_bag": self._embedding_bag,
+                "_embedding_bag": self._embedding_bag,
+                "embedding_bag_sum": self._embedding_bag_sum,
+                "reshape_contiguous": self._reshape_contiguous,
             }
         )
         return mapping
@@ -168,6 +192,171 @@ class _AscendFXImporter(TorchFXImporter):
         self.transpose_views[node] = source
         info = relax.TensorStructInfo(list(reversed(shape)), value.struct_info.dtype)
         return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
+
+    def _embedding_bag(self, node):
+        def arg(index, name, default=None):
+            if len(node.args) > index:
+                return node.args[index]
+            return node.kwargs.get(name, default)
+
+        aten = isinstance(node.target, torch._ops.OpOverload)
+        if aten:
+            weight = self.env[arg(0, "weight")]
+            indices = self.env[arg(1, "indices")]
+            offsets = self.env[arg(2, "offsets")]
+            mode = arg(4, "mode", 0)
+            per_sample = arg(6, "per_sample_weights", None)
+            include_last = arg(7, "include_last_offset", False)
+            padding_idx = arg(8, "padding_idx", -1)
+            mode_ok = mode == 0
+            padding_ok = padding_idx in (-1, None)
+        else:
+            indices = self.env[arg(0, "input")]
+            weight = self.env[arg(1, "weight")]
+            offsets = self.env[arg(2, "offsets")]
+            mode = arg(6, "mode", "sum")
+            per_sample = arg(8, "per_sample_weights", None)
+            include_last = arg(9, "include_last_offset", False)
+            padding_idx = arg(10, "padding_idx", None)
+            mode_ok = mode == "sum"
+            padding_ok = padding_idx in (-1, None)
+        # ``sparse`` only affects gradients, so it does not change the forward
+        # bag sum (DLRM constructs its EmbeddingBags with sparse=True).
+        if not mode_ok or per_sample is not None:
+            raise UnsupportedGraphError("embedding_bag supports mode='sum' without per_sample_weights")
+        if not padding_ok:
+            raise UnsupportedGraphError("embedding_bag does not support padding_idx")
+        return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
+
+    def _embedding_bag_sum(self, node):
+        indices = self.env[node.args[0]]
+        weight = self.env[node.args[1]]
+        offsets = self.env[node.args[2]]
+        include_last = node.args[3] if len(node.args) > 3 else node.kwargs.get("include_last_offset", False)
+        return self._lower_embedding_bag(indices, offsets, weight, bool(include_last))
+
+    def _lower_embedding_bag(self, indices, offsets, weight, include_last):
+        ind_shape = [int(dim) for dim in indices.struct_info.shape.values]
+        off_shape = [int(dim) for dim in offsets.struct_info.shape.values]
+        w_shape = [int(dim) for dim in weight.struct_info.shape.values]
+        if len(ind_shape) != 1 or len(off_shape) != 1 or len(w_shape) != 2:
+            raise UnsupportedGraphError("embedding_bag requires flat indices, offsets and a 2-D table")
+        total = ind_shape[0]
+        batch = off_shape[0] - (1 if include_last else 0)
+        if batch <= 0 or total <= 0:
+            raise UnsupportedGraphError("embedding_bag requires at least one bag and one index")
+        dim = w_shape[-1]
+        offset_dtype = str(offsets.struct_info.dtype)
+        table_dtype = str(weight.struct_info.dtype)
+
+        def emb_bag(idx, off, table):
+            # Lengths are read from offsets at runtime, so the reduction uses a
+            # static upper bound plus a per-row mask. The dedicated schedule
+            # rebuilds this as a dynamic-length serial loop.
+            k = te.reduce_axis((0, total), "k")
+
+            def bag_end(b):
+                if include_last:
+                    return off[b + 1]
+                next_start = off[tirx.min(b + 1, batch - 1)]
+                return tirx.Select(b + 1 < batch, next_start, tirx.const(total, offset_dtype))
+
+            def compute(b, d):
+                start = off[b]
+                length = tirx.Cast("int32", bag_end(b) - start)
+                position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
+                value = table[idx[position], d]
+                return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
+
+            return te.compute((batch, dim), compute, name="embedding_bag")
+
+        return self.block_builder.emit_te(emb_bag, indices, offsets, weight, primfunc_name_hint="embedding_bag")
+
+    def _getitem(self, node):
+        index = node.args[1] if len(node.args) > 1 else None
+        base = self.env[node.args[0]]
+        if isinstance(index, int) and not isinstance(index, bool):
+            if isinstance(base, (list, tuple)):
+                return base[index]
+            if isinstance(base, relax.Expr) and isinstance(node.args[0], torch.fx.Node):
+                produced = node.args[0].meta.get("example_value", node.args[0].meta.get("val"))
+                if isinstance(produced, (tuple, list)):
+                    if index == 0:
+                        return base
+                    raise UnsupportedGraphError("only the primary output of a multi-output operator is supported")
+        advanced = (
+            isinstance(index, tuple) and len(index) == 3
+            and isinstance(index[0], slice) and index[0].start is None and index[0].stop is None and index[0].step is None
+            and isinstance(index[1], torch.fx.Node) and isinstance(index[2], torch.fx.Node)
+        )
+        if advanced:
+            first = self.env[index[1]]
+            second = self.env[index[2]]
+            z_shape = [int(dim) for dim in base.struct_info.shape.values]
+            first_shape = [int(dim) for dim in first.struct_info.shape.values]
+            second_shape = [int(dim) for dim in second.struct_info.shape.values]
+            if len(z_shape) == 3 and len(first_shape) == 1 and first_shape == second_shape:
+                batch = z_shape[0]
+                count = first_shape[0]
+
+                def gather(z, ii, jj):
+                    def compute(b, t):
+                        return z[b, ii[t], jj[t]]
+
+                    return te.compute((batch, count), compute, name="getitem")
+
+                return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
+        return super()._getitem(node)
+
+    def _reshape_contiguous(self, node):
+        value = self.env[node.args[0]]
+        shape = tuple(int(dim) for dim in node.args[1])
+        input_shape = [int(dim) for dim in value.struct_info.shape.values]
+        if math.prod(input_shape) != math.prod(shape):
+            raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
+
+        def strides_of(dims):
+            acc = 1
+            result = []
+            for dim in reversed(dims):
+                result.append(acc)
+                acc *= dim
+            return list(reversed(result))
+
+        in_strides = strides_of(input_shape)
+        out_strides = strides_of(shape)
+
+        def reshape_copy(source):
+            def compute(*out_index):
+                flat = out_index[0] * out_strides[0] if out_index else None
+                for coord, stride in zip(out_index[1:], out_strides[1:]):
+                    flat = flat + coord * stride
+                remaining = flat
+                in_index = []
+                for dim, stride in zip(input_shape, in_strides):
+                    in_index.append(remaining // stride)
+                    remaining = remaining % stride
+                return source[tuple(in_index)]
+
+            return te.compute(shape, compute, name="reshape_copy")
+
+        return self.block_builder.emit_te(reshape_copy, value, primfunc_name_hint="reshape_copy")
+
+    def _transpose_contiguous(self, node):
+        value = self.env[node.args[0]]
+        shape = [int(dim) for dim in value.struct_info.shape.values]
+        if len(shape) != 3:
+            raise UnsupportedGraphError("transpose_contiguous requires a rank-3 tensor")
+        out_shape = (shape[0], shape[2], shape[1])
+
+        def copy(a):
+            def compute(b, i, j):
+                # Materialize out[b, i, j] = a[b, j, i] into a dense buffer.
+                return a[b, j, i]
+
+            return te.compute(out_shape, compute, name="transpose_copy")
+
+        return self.block_builder.emit_te(copy, value, primfunc_name_hint="transpose_copy")
 
     def _rms_norm(self, node):
         if node.op == "call_module":
@@ -234,8 +423,8 @@ class _AscendFXImporter(TorchFXImporter):
             reason = gemm_shape_reason(lhs_shape, rhs_shape, batched=batched)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
-        if batched and output_dtype not in ("float16", "bfloat16"):
-            raise UnsupportedGraphError("bmm requires matching fp16/bf16 matrices")
+        if batched and output_dtype not in ("float16", "bfloat16", "float32"):
+            raise UnsupportedGraphError("bmm requires matching fp16/bf16/fp32 matrices")
         if (batched or (matrices and output_dtype == "float16")) and lhs_shape[-1] == 1:
             # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
             # product. Initializing a Cube accumulator to zero can lose -0.
@@ -577,6 +766,7 @@ def fx_to_relax(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
     legalizers = {f"relax.{name}": _legalize_binary for name in ("add", "subtract", "multiply", "divide")}
     legalizers["relax.nn.relu"] = _legalize_relu
     legalizers["relax.nn.silu"] = _legalize_silu
+    legalizers["relax.sigmoid"] = _legalize_sigmoid
     mod = tvm.transform.Sequential(
         [
             relax.transform.LegalizeOps(legalizers),
