@@ -22,6 +22,10 @@ class GraphConfig:
     operators native. With fusion="profile", additional candidates compete
     against the original Torch region. Rejected native regions stay native
     for the lifetime of that Dynamo graph.
+
+    "regional" groups contiguous connected operations. With fusion="off"
+    it runs native FX. With "profile" it measures competing groups against
+    native FX and verifies the selected combination at the region boundary.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
@@ -61,5 +65,5 @@ class GraphConfig:
                 raise ValueError(f"{name} must be finite and in [0, 1)")
         if not isinstance(self.strict, bool):
             raise ValueError("strict must be a bool")
-        if self.partition_policy not in ("conservative", "ordered", "fusion"):
-            raise ValueError("partition_policy must be 'conservative', 'ordered' or 'fusion'")
+        if self.partition_policy not in ("conservative", "ordered", "fusion", "regional"):
+            raise ValueError("partition_policy must be 'conservative', 'ordered', 'fusion' or 'regional'")

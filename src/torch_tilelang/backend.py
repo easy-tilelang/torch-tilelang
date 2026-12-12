@@ -26,6 +26,8 @@ from .fx_ops import (
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, PartitionPlan, partition_in_order
+from .regional import partition_regions
+from .selection import GroupReport, select_region
 from .horizontal import horizontal_regions
 from .linear import linear_regions
 from .sampled import sampled_regions
@@ -49,6 +51,7 @@ class PartitionReport:
     execution_backend: str | None = None
     node_names: tuple[str, ...] = ()
     targets: tuple[str, ...] = ()
+    groups: list[GroupReport] = field(default_factory=list)
 
 
 @dataclass
@@ -278,8 +281,11 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
 
 
 class _CompiledPartition(torch.nn.Module):
-    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, build_candidate=None):
+    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport,
+                 build_candidate=None, proposals=(), *, dynamo_guarded=False):
         super().__init__()
+        self.dynamo_guarded = dynamo_guarded
+        self.proposals = proposals
         self.build_candidate = build_candidate
         self.original = original
         self.config = config
@@ -291,6 +297,8 @@ class _CompiledPartition(torch.nn.Module):
         self._native_only = False
 
     def _prepare(self, args):
+        if self.proposals:
+            return select_region(self.original, args, self.config, self.report, self.proposals)
         if self.build_candidate is not None:
             from .fusion import select_fusion
 
@@ -367,6 +375,12 @@ class _CompiledPartition(torch.nn.Module):
                 if (self.config.partition_policy == "fusion" and self.build_candidate is not None
                         and self.report.fusion_decision is not None and not self.report.compiled):
                     self._native_only = True
+                # Dynamo owns shape/dtype guards. Once all measured groups lose,
+                # dispatch directly to native FX without probing NPU layouts.
+                # Direct FX calls still re-evaluate on signature changes.
+                if (self.dynamo_guarded and self.proposals and not self.report.compiled
+                        and all(group.decision.baseline_device_ms for group in self.report.groups)):
+                    self._native_only = True
             else:
                 runner = self._runner
                 run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
@@ -401,12 +415,13 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         local_config = GraphConfig(**options) if config is None else replace(config, **options)
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
-        ordered = local_config.partition_policy in ("ordered", "fusion")
+        ordered = local_config.partition_policy in ("ordered", "fusion", "regional")
         # Exported graphs retain their original compile ID. Only a graph from
         # the active Dynamo callback has a synthetic root whose hooks we skip.
         original = gm
         active_compile_id = CompileContext.current_compile_id()
-        if active_compile_id is not None and gm.meta.get("dynamo_compile_id") is active_compile_id:
+        dynamo_guarded = active_compile_id is not None and gm.meta.get("dynamo_compile_id") is active_compile_id
+        if dynamo_guarded:
             # The lazy forward calls gm(...) on its first execution.
             _LazyGraphModule.force_recompile(gm)
             original = gm.forward
@@ -442,14 +457,18 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         support = _SupportedOperators(placeholders)
         report = GraphReport()
         if ordered:
+            regional = local_config.partition_policy == "regional"
             candidates = ()
-            if local_config.fusion == "profile" and context.module.name == "ascend":
+            if (regional or local_config.fusion == "profile") and context.module.name == "ascend":
                 candidates = (horizontal_regions, linear_regions, sampled_regions)
-            planned = partition_in_order(
-                partitioned, placeholders, support, validate_inputs, report,
-                candidates=candidates,
-                fusion_only=local_config.partition_policy == "fusion",
-            )
+            if regional:
+                planned = partition_regions(partitioned, placeholders, support, report, candidates)
+            else:
+                planned = partition_in_order(
+                    partitioned, placeholders, support, validate_inputs, report,
+                    candidates=candidates,
+                    fusion_only=local_config.partition_policy == "fusion",
+                )
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
             partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
@@ -467,7 +486,14 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
                                      node_names=plan.names, targets=plan.targets)
             report.partitions.append(status)
-            partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status, plan.build))
+            if plan.proposals and local_config.fusion == "off":
+                status.fallback_reason = "regional fusion disabled"
+                continue
+            partitioned.set_submodule(name, _CompiledPartition(
+                partitioned.get_submodule(name), local_config, status, plan.build, plan.proposals, dynamo_guarded=dynamo_guarded,
+            ))
+        if local_config.partition_policy == "regional" and local_config.fusion == "off":
+            return _fallback(original, "regional fusion disabled", report)
 
         def run(*args):
             # A global hook can also be registered after this graph was cached.

@@ -155,48 +155,74 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
 
 
 @dataclass(frozen=True)
+class Proposal:
+    """Half-open interval in partition-local FX call order."""
+
+    start: int
+    stop: int
+    build: Callable
+
+
+@dataclass(frozen=True)
 class PartitionPlan:
     names: tuple[str, ...] = ()
     targets: tuple[str, ...] = ()
     build: Callable | None = None
+    proposals: tuple[Proposal, ...] = ()
 
 
-def _candidate_groups(graph, placeholders, candidates, fusion_only):
+def discover_candidates(graph, placeholders, candidates, fusion_only):
     """Apply the same source-storage and ordering constraints to every discovery rule."""
-    groups = {}
     for discover in candidates:
         for nodes, build in discover(graph, placeholders):
-            if not nodes or (fusion_only and len(nodes) == 1) or not groups.keys().isdisjoint(nodes):
+            if not nodes or (fusion_only and len(nodes) == 1):
                 continue
             if any(left.next is not right for left, right in zip(nodes, nodes[1:])):
                 continue
             if any(_data_alias_storage_reason(node, placeholders) for node in nodes):
                 continue
+            yield tuple(nodes), build
+
+
+def _candidate_groups(graph, placeholders, candidates, fusion_only):
+    groups = {}
+    for nodes, build in discover_candidates(graph, placeholders, candidates, fusion_only):
+        if groups.keys().isdisjoint(nodes):
             groups.update((n, (nodes, build)) for n in nodes)
     return groups
 
 
-def partition_in_order(gm, placeholders, support, validate_inputs, report, *, candidates=(), fusion_only=False):
-    groups = _candidate_groups(gm.graph, placeholders, candidates, fusion_only)
+def ordered_nodes(gm, placeholders, support, validate_inputs, *, skip=()):
+    """Yield every FX position, including barriers, with its standalone capability."""
     submodules = dict(gm.named_modules())
-    regions = []
-    region = []
     for node in gm.graph.nodes:
         if node.op == "get_attr":
             parent, _, attr = str(node.target).rpartition(".")
             if attr == "weight" and type(submodules.get(parent)) is torch.nn.RMSNorm:
                 placeholders[node] = submodules[parent].weight
-        reason = None
-        if node not in groups and node.op in ("call_function", "call_method", "call_module"):
-            reason = _native_reason(node, submodules, placeholders, support, validate_inputs)
-            if reason is None:
-                region.append(node)
-                continue
+        if node not in skip and node.op in ("call_function", "call_method", "call_module"):
+            yield node, _native_reason(node, submodules, placeholders, support, validate_inputs)
+        else:
+            yield node, None
+
+
+def only_views_and_casts(nodes):
+    return all(transpose_view_input(n) is not None or (n.op == "call_method" and n.target in _CAST_METHODS) for n in nodes)
+
+
+def partition_in_order(gm, placeholders, support, validate_inputs, report, *, candidates=(), fusion_only=False):
+    groups = _candidate_groups(gm.graph, placeholders, candidates, fusion_only)
+    regions = []
+    region = []
+    for node, reason in ordered_nodes(gm, placeholders, support, validate_inputs, skip=groups):
+        if node not in groups and node.op.startswith("call_") and reason is None:
+            region.append(node)
+            continue
         # A get_attr may be a fresh read of live state. Never combine across it.
         if region:
             # An opaque operator's fake dtype may differ from its runtime
             # dtype. A cast-only region could then be an alias with no kernel.
-            if all(transpose_view_input(n) is not None or (n.op == "call_method" and n.target in _CAST_METHODS) for n in region):
+            if only_views_and_casts(region):
                 for n in region:
                     boundary = ("standalone matrix views stay native" if transpose_view_input(n) is not None
                                 else "standalone dtype conversions stay native")
@@ -211,17 +237,22 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report, *, ca
         if reason is not None:
             report.native_nodes.append(NativeNodeReport(node.name, target_name(node), reason))
 
+    plans = []
+    for nodes in regions:
+        build = groups[nodes[0]][1] if nodes[0] in groups else None
+        plans.append((nodes, PartitionPlan(tuple(n.name for n in nodes), tuple(map(target_name, nodes)), build)))
+    return extract_regions(gm, plans)
+
+
+def extract_regions(gm, regions):
     planned = {}
     index = 0
-    for nodes in regions:
+    for nodes, plan in regions:
         while hasattr(gm, f"tilelang_partition_{index}"):
             index += 1
         name = f"tilelang_partition_{index}"
         index += 1
-        planned[name] = PartitionPlan(
-            tuple(n.name for n in nodes), tuple(target_name(n) for n in nodes),
-            groups[nodes[0]][1] if nodes[0] in groups else None,
-        )
+        planned[name] = plan
         # This is a consecutive slice of the original graph, so inserting at
         # its last output needs no topological reorder. Native calls stay
         # exactly where they were, including writes with no users.

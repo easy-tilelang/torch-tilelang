@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch_tilelang import GraphConfig, make_backend
 
 
-def _compile(model, monkeypatch):
+def _compile(model, monkeypatch, policy="fusion"):
     import torch_tilelang.fusion as fusion
 
     # Exercise the real candidate, independent of clock noise on shared devices.
@@ -17,7 +17,7 @@ def _compile(model, monkeypatch):
 
     monkeypatch.setattr(fusion, "_measure", bench)
     reports = []
-    backend = make_backend(GraphConfig(partition_policy="fusion", fusion="profile", strict=True))
+    backend = make_backend(GraphConfig(partition_policy=policy, fusion="profile", strict=True))
 
     def capture(gm, inputs):
         run = backend(gm, inputs)
@@ -110,3 +110,41 @@ def test_horizontal_launch_accepts_mixed_domains():
     kernel(t, u, v, w)
     torch.testing.assert_close(v, t.square())
     torch.testing.assert_close(w, u.sum(dim=1))
+
+
+@tilelang.testing.requires_ascend
+def test_regional_two_products_with_native_gap(monkeypatch):
+    def model(x, w, v, residual):
+        a = torch.relu(F.linear(x, w))
+        return torch.relu(F.linear(a + residual, v))
+
+    compiled, reports = _compile(model, monkeypatch, "regional")
+    with torch.inference_mode():
+        for _ in range(2):
+            inputs = [torch.randint(0, 3, (32, 32), device="npu").half() for _ in range(4)]
+            torch.testing.assert_close(compiled(*inputs), model(*inputs))
+        part, = reports[0].partitions
+        assert part.kernel_count == 2 and part.compiled_calls == 2
+        assert [g.node_names for g in part.groups if g.selected] == [part.node_names[:2], part.node_names[-2:]]
+        assert len(part.node_names) == 5
+
+
+@tilelang.testing.requires_ascend
+def test_regional_horizontal_then_vertical(monkeypatch):
+    def model(x, y, ids, offsets):
+        a = F.embedding_bag(ids, x, offsets, mode="sum")
+        b = F.embedding_bag(ids, y, offsets, mode="sum")
+        return torch.relu(a + b)
+
+    compiled, reports = _compile(model, monkeypatch, "regional")
+    with torch.inference_mode():
+        x, y = [torch.randn(32, 32, device="npu") for _ in range(2)]
+        offsets = torch.arange(0, 64, 2, device="npu")
+        for _ in range(2):
+            ids = torch.randint(32, (64,), device="npu")
+            torch.testing.assert_close(compiled(x, y, ids, offsets), model(x, y, ids, offsets))
+        part, = reports[0].partitions
+        assert part.kernel_count == 2 and part.compiled_calls == 2
+        assert len(part.groups) == 2 and all(g.selected for g in part.groups)
+        with pytest.raises(IndexError):
+            compiled(x, y, ids + 32, offsets)

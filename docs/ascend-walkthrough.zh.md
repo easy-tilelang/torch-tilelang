@@ -135,7 +135,7 @@ def backend(gm, example_inputs, **kwargs):
 | `benchmark_repeats` | 3 | ≥3 |
 | `benchmark_backend` | `event` | `event/msprof` |
 | `strict` | `False` | 为 `True` 时传播整图拒绝和基线分区编译、校验错误 |
-| `partition_policy` | `conservative` | `conservative` 使用能力分区器，`ordered` 按 FX 执行顺序选择连续区域 |
+| `partition_policy` | `conservative` | `conservative` 使用能力分区器，`ordered` 保留 FX 顺序，`fusion` 按候选切分，`regional` 在连通区域内选择融合组 |
 
 #### 4.3.3 backend context 解析
 
@@ -192,6 +192,18 @@ y
 默认的 `partition_policy="conservative"` 先检查整图。可能写入输入、返回未支持别名、运行不透明 Python 代码或触发 forward hook 的图会走整图回退或报错。通过检查后，`CapabilityBasedPartitioner` 按算子身份、重载、输入布局和参数选择分区。标准 RMSNorm 模块可展开为带权重输入的函数调用。[_has_unsafe_effects、_SupportedOperators 与 make_backend](../src/torch_tilelang/backend.py)
 
 `partition_policy="ordered"` 把受支持的连续节点合成分区，在原位置保留写入、第三方算子及其他原生边界。单独的视图或只含视图与类型转换的区域保留给 Torch。两种策略都会在建图时检查前向 hook。[有序分区实现](../src/torch_tilelang/ordered.py)
+
+`partition_policy="fusion"` 以匹配到的候选为分区边界，跳过孤立算子。需要比较同一分区内的多个融合组时，可以设置 `partition_policy="regional"` 和 `fusion="profile"`。四种策略的默认值仍为 `conservative`。
+
+**区域分区与候选选择**
+
+1. [区域分区器](../src/torch_tilelang/regional.py) 沿 FX 顺序划出连续窗口。原生操作和状态读取会截断窗口。窗口内根据数据依赖和合法的横向融合关系划分连通区域。只共享外部输入的算子没有数据依赖。交错的独立分支保持原顺序。
+2. 复合规则只授予匹配片段整体编译的能力。可独立编译的连续片段还能提供 Relax 候选。新增规则返回连续节点序列及构建函数，负责验证算子语义、纯度和输入约束。通用发现逻辑检查顺序和别名来源，保留重叠候选。
+3. [选择器](../src/torch_tilelang/selection.py) 用相同输入比较候选与原生 FX 片段。通过校验和计时门槛后，以设备耗时中位数之差作为收益，按加权区间调度选择总收益最大的互不重叠组合。该估算假设局部收益可相加，因此还会对含原生间隔的完整执行计划复验。单个覆盖全区的候选可复用已有测量。
+4. 整区复验失败时执行原生 FX。设备执行异常直接传播。Dynamo 守卫下全区实测淘汰后可直接走原生路径，已编译的执行计划仍按输入签名检查。`regional` 配合 `fusion="off"` 时只报告分区，执行原生图。
+
+`PartitionReport.groups` 记录候选规则、节点、局部测量、最终是否入选和拒绝原因。局部 `decision.accepted` 只表示候选有竞争资格，统计实际采用的组请读取 `selected`。分区的 `kernel_count` 仅计入选计划中的 TileLang kernel。原生节点还包括分区内未被入选组覆盖的节点。设备 kernel 耗时之和、时间跨度和主机端延迟应分别测量。
+
 
 下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。`native_nodes`、分区的 `node_names` 和 `targets` 由有序策略填写。默认策略也提供内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
 

@@ -228,7 +228,8 @@ def select_fusion(
     reference = baseline if reference is None else reference
     validate_runner(baseline, reference, example_inputs, config=config)
     try:
-        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=getattr(baseline, "has_transpose_views", False))
+        check_aliases = getattr(config, "partition_policy", None) == "regional" or getattr(baseline, "has_transpose_views", False)
+        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=check_aliases)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
 
