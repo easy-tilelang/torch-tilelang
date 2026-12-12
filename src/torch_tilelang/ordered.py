@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -153,7 +154,30 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     return None
 
 
-def partition_in_order(gm, placeholders, support, validate_inputs, report):
+@dataclass(frozen=True)
+class PartitionPlan:
+    names: tuple[str, ...] = ()
+    targets: tuple[str, ...] = ()
+    build: Callable | None = None
+
+
+def _candidate_groups(graph, placeholders, candidates, fusion_only):
+    """Apply the same source-storage and ordering constraints to every discovery rule."""
+    groups = {}
+    for discover in candidates:
+        for nodes, build in discover(graph, placeholders):
+            if not nodes or (fusion_only and len(nodes) == 1) or not groups.keys().isdisjoint(nodes):
+                continue
+            if any(left.next is not right for left, right in zip(nodes, nodes[1:])):
+                continue
+            if any(_data_alias_storage_reason(node, placeholders) for node in nodes):
+                continue
+            groups.update((n, (nodes, build)) for n in nodes)
+    return groups
+
+
+def partition_in_order(gm, placeholders, support, validate_inputs, report, *, candidates=(), fusion_only=False):
+    groups = _candidate_groups(gm.graph, placeholders, candidates, fusion_only)
     submodules = dict(gm.named_modules())
     regions = []
     region = []
@@ -163,7 +187,7 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
             if attr == "weight" and type(submodules.get(parent)) is torch.nn.RMSNorm:
                 placeholders[node] = submodules[parent].weight
         reason = None
-        if node.op in ("call_function", "call_method", "call_module"):
+        if node not in groups and node.op in ("call_function", "call_method", "call_module"):
             reason = _native_reason(node, submodules, placeholders, support, validate_inputs)
             if reason is None:
                 region.append(node)
@@ -177,9 +201,13 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
                     boundary = ("standalone matrix views stay native" if transpose_view_input(n) is not None
                                 else "standalone dtype conversions stay native")
                     report.native_nodes.append(NativeNodeReport(n.name, target_name(n), boundary))
+            elif fusion_only and len(region) == 1:
+                report.native_nodes.append(NativeNodeReport(region[0].name, target_name(region[0]), "isolated native operation"))
             else:
                 regions.append(region)
             region = []
+        if node in groups and node is groups[node][0][0]:
+            regions.append(groups[node][0])
         if reason is not None:
             report.native_nodes.append(NativeNodeReport(node.name, target_name(node), reason))
 
@@ -190,11 +218,14 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
             index += 1
         name = f"tilelang_partition_{index}"
         index += 1
-        planned[name] = (tuple(n.name for n in nodes), tuple(target_name(n) for n in nodes))
+        planned[name] = PartitionPlan(
+            tuple(n.name for n in nodes), tuple(target_name(n) for n in nodes),
+            groups[nodes[0]][1] if nodes[0] in groups else None,
+        )
         # This is a consecutive slice of the original graph, so inserting at
         # its last output needs no topological reorder. Native calls stay
         # exactly where they were, including writes with no users.
-        fused, inputs, outputs = fuse_as_graphmodule(gm, nodes, name)
+        fused, inputs, outputs = fuse_as_graphmodule(gm, list(nodes), name)
         insert_subgm(gm, fused, inputs, outputs)
         erase_nodes(gm, nodes)
     gm.graph.lint()

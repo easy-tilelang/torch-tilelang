@@ -11,5 +11,6 @@
 | [Ascend 功能完善计划](roadmap.zh.md) | 查看已完成的里程碑、当前限制、后续优先级和验收标准 |
 | [Transformer 子图基准](benchmarks/transformer/README.zh.md) | 按测量版本查看前馈层与注意力在 AscendC、PTO 上的分区、耗时和配对测量数据 |
 | [Transformer 耗时归因](benchmarks/transformer/attribution.zh.md) | 查看转置加法、融合加法与 ReLU、前馈层的设备任务、主机探针及历史复现条件 |
+| [融合候选与设备耗时](benchmarks/fusion/README.zh.md) | 原生子图对照、横向融合归因、适用条件与整网延迟限制 |
 
 离线阅读两份 HTML 导览时，请从 Git 检出中打开页面，以便访问相邻的源码和文档。`8a8a84b` 的源码发行包（sdist）只收录了文档中的 Markdown 和基准 JSON，未收录这两份 HTML。[发行清单](../MANIFEST.in)
