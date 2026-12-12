@@ -9,6 +9,8 @@ from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
 from torch_tilelang.schedules.ascend.embedding_bag import try_schedule_embedding_bag
+from torch_tilelang.schedules.ascend.concat import try_schedule_concat
+from torch_tilelang.schedules.ascend.reshape import try_schedule_reshape
 from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, schedule_primfunc
 from tvm import te, tirx
 
@@ -359,6 +361,20 @@ def test_embedding_bag_schedule_supports_include_last_offsets():
     scheduled = try_schedule_embedding_bag(func)
     assert scheduled is not None
     assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+
+
+def test_concat_and_reshape_skip_reduction_blocks():
+    x = te.placeholder((2, 1, 7), "float32")
+
+    def reduce_middle(b, c, d):
+        k = te.reduce_axis((0, 1), "k")
+        return te.sum(x[b, k, d], axis=k)
+
+    output = te.compute((2, 1, 7), reduce_middle)
+    func = te.create_prim_func([x, output])
+    assert try_schedule_concat(func) is None
+    assert try_schedule_reshape(func) is None
+    assert try_schedule_reduction(func) is not None
 
 
 def test_gemm_rejects_bias_shorter_than_result_row():
