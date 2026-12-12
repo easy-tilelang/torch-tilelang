@@ -8,6 +8,7 @@ import tilelang.testing
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
+from torch_tilelang.schedules.ascend.embedding_bag import try_schedule_embedding_bag
 from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, schedule_primfunc
 from tvm import te, tirx
 
@@ -324,8 +325,40 @@ def test_gemm_tail_preserves_logical_buffer_shapes(m, n, k):
     assert calls(scheduled, "tl.tileop.gemm")
 
 
-def test_gemm_rejects_unsupported_input_dtype():
-    assert try_schedule_gemm(gemm_program(dtype="float32")) is None
+def test_gemm_accepts_float32_input_dtype():
+    assert try_schedule_gemm(gemm_program(dtype="float32")) is not None
+
+
+def test_embedding_bag_schedule_reads_offsets():
+    indices = te.placeholder((6,), "int64")
+    offsets = te.placeholder((3,), "int64")
+    weight = te.placeholder((10, 4), "float32")
+
+    def bags(i, d):
+        bag = te.reduce_axis((0, 2), "bag")
+        return te.sum(weight[indices[offsets[i] + bag], d], axis=bag)
+
+    output = te.compute((3, 4), bags)
+    func = te.create_prim_func([indices, offsets, weight, output])
+    scheduled = try_schedule_embedding_bag(func)
+    assert scheduled is not None
+    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+
+
+def test_embedding_bag_schedule_supports_include_last_offsets():
+    indices = te.placeholder((6,), "int64")
+    offsets = te.placeholder((4,), "int64")
+    weight = te.placeholder((10, 4), "float32")
+
+    def bags(i, d):
+        bag = te.reduce_axis((0, 2), "bag")
+        return te.sum(weight[indices[offsets[i] + bag], d], axis=bag)
+
+    output = te.compute((3, 4), bags)
+    func = te.create_prim_func([indices, offsets, weight, output])
+    scheduled = try_schedule_embedding_bag(func)
+    assert scheduled is not None
+    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
 
 
 def test_gemm_rejects_bias_shorter_than_result_row():
