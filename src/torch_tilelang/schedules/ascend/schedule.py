@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from tvm import tirx
 
+from ...config import GraphConfig
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
 
@@ -18,9 +21,13 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     Injective matching raises ElementwiseScheduleError on a mismatch. The
     try_schedule rules return None. Errors from a matching rule propagate.
     """
+    if func.attrs is not None and func.attrs.get("tl.horizontal_threads"):
+        config = replace(
+            config or GraphConfig(), threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"])
+        )
     if func.attrs is not None and func.attrs.get("tl.bag_group"):
-        from .embedding_bag import schedule_four_bags
-        return schedule_four_bags(func, config)
+        from .embedding_bag import schedule_grouped_bags
+        return schedule_grouped_bags(func, config)
     if func.attrs is not None and func.attrs.get("tl.indexed_dot"):
         from .getitem import schedule_indexed_dot
         return schedule_indexed_dot(func, config)

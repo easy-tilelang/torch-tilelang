@@ -1146,24 +1146,33 @@ def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input):
 
 
 @tilelang.testing.requires_ascend
-def test_four_bags_live_offsets_and_tables():
-    def model(a, b, c, d, i, j, k, l, oa, ob, oc, od):
-        return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum")
-                     for w, idx, off in zip((a, b, c, d), (i, j, k, l), (oa, ob, oc, od)))
-
-    tables = [torch.randn(size, 16, device="npu") for size in (1000, 1200, 800, 2000)]
-    indices = [torch.randint(0, 700, (20,), device="npu") for _ in tables]
-    offsets = [torch.arange(4, device="npu") * 5 for _ in tables]
-    inputs = tables + indices + offsets
-    mod = fx_to_relax(torch.fx.symbolic_trace(model), inputs, fuse_bags=True)
-    runner = build_runner(mod, _config("ascend", "tvm_ffi"))
-    assert runner.kernel_count == 1
+@pytest.mark.parametrize("count,cores,kernels", [
+    (2, 32, 1), (3, 8, 1), (4, 32, 1), (7, 2, 4), (8, 32, 1), (9, 3, 3), (9, 32, 1), (33, 32, 2), (33, 56, 1),
+])
+def test_grouped_bags_live_offsets_and_tables(count, cores, kernels):
+    graph = torch.fx.Graph()
+    triples = [tuple(graph.placeholder(f"{name}{i}") for name in ("idx", "table", "off"))
+               for i in range(count)]
+    graph.output(tuple(graph.call_function(torch.nn.functional.embedding_bag, args, {"mode": "sum"})
+                       for args in triples))
+    model = torch.fx.GraphModule({}, graph)
+    inputs = []
+    for i in range(count):
+        inputs.extend([
+            torch.randint(0, 700, (20,), device="npu"),
+            torch.randn(800 + i, 16 + i * 17, device="npu"),
+            torch.arange(4, device="npu") * 5,
+        ])
+    mod = fx_to_relax(model, inputs, fuse_bags=True, horizontal_capacity=cores)
+    runner = build_runner(mod, _config("ascend", "tvm_ffi", num_cores=cores))
+    assert runner.kernel_count == kernels
     for step in range(2):
         torch.testing.assert_close(runner(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)
-        for i, table in enumerate(tables):
+        for i in range(count):
+            idx, table, off = inputs[3 * i:3 * i + 3]
             table.add_(0.1)
-            indices[i].fill_(i + 1)
-            offsets[i].copy_(torch.tensor([0, i, i, 15 + i], device="npu"))
+            idx.fill_(i + 1)
+            off.copy_(torch.tensor([0, i % 15, i % 15, 15], device="npu"))
 
 
 @tilelang.testing.requires_ascend

@@ -134,6 +134,27 @@ def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
     return compile_scheduled_kernel(scheduled, config)
 
 
+class KernelPool:
+    """Reuse native kernels for one partition search, after layout specialization."""
+
+    def __init__(self):
+        self._entries = {}
+        self.hits = 0
+        self.misses = 0
+
+    def compile(self, func, config):
+        key = (config, tvm.ir.structural_hash(func))
+        bucket = self._entries.setdefault(key, [])
+        for previous, kernel in bucket:
+            if tvm.ir.structural_equal(previous, func):
+                self.hits += 1
+                return kernel
+        self.misses += 1
+        kernel = _compile_kernel(func, config)
+        bucket.append((func, kernel))
+        return kernel
+
+
 class TorchGraphRunner:
     """Execute precompiled kernels and explicit Torch storage-sharing views.
 
@@ -141,7 +162,8 @@ class TorchGraphRunner:
     kernel are propagated; the executor never retries after a device error.
     """
 
-    def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None):
+    def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None,
+                 *, kernel_pool: KernelPool | None = None):
         self.mod = mod
         # An injected compiler also supports pure CPU executor tests on builds
         # without Ascend. Native compilation always resolves and validates the
@@ -187,7 +209,9 @@ class TorchGraphRunner:
         self.has_reduction = has_reduction(mod)
         self.kernel_count = kernel_count(mod)
         self.output_reductions = output_reduction_flags(mod)
-        compiler = _compile_kernel if kernel_compiler is None else kernel_compiler
+        compiler = kernel_compiler
+        if compiler is None:
+            compiler = kernel_pool.compile if kernel_pool is not None else _compile_kernel
         pending_kernels = {}
 
         def check(expr):
@@ -487,6 +511,7 @@ def build_runner(
     config: GraphConfig | None = None,
     *,
     kernel_compiler: Callable[[tirx.PrimFunc, GraphConfig], Callable] | None = None,
+    kernel_pool: KernelPool | None = None,
 ) -> TorchGraphRunner:
     """Compile a legalized Relax graph for Torch-owned tensor execution.
 
@@ -495,4 +520,4 @@ def build_runner(
     can execute on NPU when the layout contracts agree. Graphs with
     Ascend-specific mixed scalar rounding require NPU inputs at execution.
     """
-    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler)
+    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, kernel_pool=kernel_pool)

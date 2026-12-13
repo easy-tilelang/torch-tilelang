@@ -19,7 +19,8 @@ import math
 
 from tvm import tirx
 
-from .elementwise import make_simt_kernel
+from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
+from ...horizontal import core_ranges
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _INT_DTYPES = frozenset({"int32", "int64"})
@@ -137,33 +138,36 @@ def _bag_body(indices, offsets, weight, output, row, column, include_last):
     return body_stmt, acc
 
 
-def schedule_four_bags(func, config):
-    """Distribute independent tables over disjoint sets of cores in a single launch."""
+def schedule_grouped_bags(func, config):
+    """Schedule one input triple and one output per table in a single launch."""
     from .operators import _finish
 
     buffers = [func.buffer_map[p] for p in func.params]
-    if len(buffers) != 16 or any(_static_shape(b) is None for b in buffers):
-        raise ValueError("Four sum bags require 12 dense inputs and four dense outputs")
+    count = int(func.attrs["tl.bag_group"])
+    if count < 2 or len(buffers) != 4 * count or any(_static_shape(b) is None for b in buffers):
+        raise ValueError("Grouped bags require three dense inputs and one dense output per table")
+    inputs, outputs = buffers[:-count], buffers[-count:]
     threads = int(getattr(config, "threads", 128))
     cores = int(getattr(config, "num_cores", 32))
-    if cores < 4 or not 0 < threads <= 1024:
-        raise ValueError("Four sum bags need at least four cores and 1..1024 threads")
+    if cores < 1 or not 0 < threads <= 1024:
+        raise ValueError("Grouped bags need positive num_cores and 1..1024 threads")
     core = tirx.Var("core", "int32")
-    thread = tirx.Var("thread", "int32")
-    sizes = [math.prod(_static_shape(b)) for b in buffers[12:]]
-    per_table = min(cores // 4, math.ceil(max(sizes) / threads))
-    branches, allocations = [], []
-    for i, size in enumerate(sizes):
-        indices, offsets, weight = buffers[3 * i:3 * i + 3]
-        output = buffers[12 + i]
+    sizes = [math.prod(_static_shape(b)) for b in outputs]
+    ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
+    branches = []
+    for i, (size, span) in enumerate(zip(sizes, ranges)):
+        indices, offsets, weight = inputs[3 * i:3 * i + 3]
+        output = outputs[i]
         dim = int(output.shape[1])
+        thread = tirx.Var(f"thread_{i}", "int32")
         step = tirx.Var(f"step_{i}", "int32")
-        linear = (tirx.Cast("int64", step) * per_table + core % per_table) * threads + thread
+        linear = (tirx.Cast("int64", step) * len(span) + (core - span.start)) * threads + thread
         store, acc = _bag_body(indices, offsets, weight, output, linear // dim, linear % dim, False)
-        allocations.append(acc)
-        loop = tirx.For(step, 0, math.ceil(size / (threads * per_table)), tirx.ForKind.SERIAL,
+        loop = tirx.For(step, 0, math.ceil(size / (threads * len(span))), tirx.ForKind.SERIAL,
                         tirx.IfThenElse(linear < size, store, None))
-        branches.append(tirx.IfThenElse(core // per_table == i, loop, None))
-    scheduled = make_simt_kernel(func, tirx.SeqStmt(branches), core_var=core, thread_var=thread,
-                                 grid=4 * per_table, threads=threads, allocations=allocations)
-    return _finish(scheduled, func, "embedding_bag4")
+        # Dispatch before entering SIMT. Each VF captures only one table's
+        # buffers, independent of the number of tables in the launch.
+        vf = make_simt_vf(loop, thread, threads, [acc], i)
+        branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))
+    scheduled = make_core_kernel(func, tirx.SeqStmt(branches), core, max(span.stop for span in ranges))
+    return _finish(scheduled, func, "grouped_embedding_bag")

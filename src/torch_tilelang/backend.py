@@ -27,7 +27,7 @@ from .fx_ops import (
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
-from .runtime import _resolve_graph_context, _resolved_config, build_runner
+from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
 logger = logging.getLogger(__name__)
 
@@ -275,11 +275,11 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
     return tuple(result)
 
 
-def _build_fusion_runner(mod, config):
+def _build_fusion_runner(mod, config, pool):
     from .fusion import linear_relu_candidate, make_fusion_candidate
 
     try:
-        return build_runner(make_fusion_candidate(mod), config), None
+        return build_runner(make_fusion_candidate(mod), config, kernel_pool=pool), None
     except Exception as error:
         # A different producer (e.g. a reduction) can block whole-partition
         # fusion even though all the GEMM epilogues are schedulable.
@@ -287,7 +287,7 @@ def _build_fusion_runner(mod, config):
         targeted = linear_relu_candidate(mod)
         if targeted is None:
             raise
-        return build_runner(targeted, config), f"{type(error).__name__}: {error}"
+        return build_runner(targeted, config, kernel_pool=pool), f"{type(error).__name__}: {error}"
 
 
 class _CompiledPartition(torch.nn.Module):
@@ -302,10 +302,11 @@ class _CompiledPartition(torch.nn.Module):
         self._compile_lock = threading.Lock()
 
     def _prepare(self, args):
+        pool = KernelPool() if self.config.fusion == "profile" else None
         try:
             validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
-            baseline = build_runner(mod, self.config)
+            baseline = build_runner(mod, self.config, kernel_pool=pool)
             baseline._check_device(args[0].device)
             if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
                 raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
@@ -327,72 +328,35 @@ class _CompiledPartition(torch.nn.Module):
             return self.original.forward, str(error)
         selected = baseline
         if self.config.fusion == "profile":
-            from .fusion import FusionDecision, SelectedRunner, select_fusion
+            from .fusion import FusionDecision, KernelComparison, SelectedRunner, select_fusion
+
+            comparison = None
 
             try:
-                candidate, full_failure = _build_fusion_runner(mod, self.config)
+                candidate, full_failure = _build_fusion_runner(mod, self.config, pool)
             except Exception as error:
                 logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
                 selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
             else:
-                # Device execution errors deliberately propagate from the
-                # selector. A numerical candidate rejection returns baseline.
-                selected = select_fusion(baseline, candidate, args, self.config, reference=self.original)
-                if full_failure:
-                    decision = selected.fusion_decision
-                    selected.fusion_decision = replace(
-                        decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
-                    )
-            selected = self._profile_sparse(selected, args)
+                if self.config.benchmark_backend == "kernel" and args[0].device.type == "npu":
+                    selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
+                    try:
+                        validate_runner(candidate, self.original, args, config=self.config, check_aliases=baseline.has_transpose_views)
+                    except GraphValidationError as error:
+                        selected.fusion_decision = FusionDecision(False, str(error))
+                    else:
+                        comparison = KernelComparison(selected, candidate, full_failure)
+                else:
+                    selected = select_fusion(baseline, candidate, args, self.config, reference=self.original)
+                    if full_failure:
+                        decision = selected.fusion_decision
+                        selected.fusion_decision = replace(
+                            decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
+                        )
+            from .candidates import profile_rewrites
+
+            selected = profile_rewrites(self.original, selected, args, self.config, pool=pool, comparison=comparison)
         return selected, None
-
-    def _profile_sparse(self, selected, args):
-        from .fusion import kernel_count, linear_relu_candidate, select_fusion
-
-        nodes = list(self.original.graph.nodes)
-        bags = sum(n.target is torch.nn.functional.embedding_bag for n in nodes) >= 4
-        gather = any(
-            n.target is bmm_nt and len(n.users) == 1 and next(iter(n.users)).target is operator.getitem
-            for n in nodes
-        )
-        if not (bags or gather):
-            return selected
-        try:
-            # FX partitioning can interleave placeholders with their first
-            # consumers. Make all graph inputs available before grouping bags.
-            graph = deepcopy(self.original.graph)
-            first = next(n for n in graph.nodes if n.op != "placeholder")
-            for node in list(graph.nodes):
-                if node.op == "placeholder":
-                    first.prepend(node)
-            gm = fx.GraphModule(self.original, graph)
-            mod = fx_to_relax(gm, args, matrix_matmul_only=True, fuse_bags=bags, fuse_gather=gather)
-            # Apply the existing epilogue pass to the same candidate, so
-            # grouping sparse operators need not lose previously fused ReLUs.
-            targeted = linear_relu_candidate(mod)
-            if targeted is not None:
-                mod = targeted
-            if kernel_count(mod) >= selected.kernel_count:
-                return selected
-            applied = [op for op in ("embedding_bag4", "indexed_dot") if op in mod]
-            if not applied:
-                return selected
-            candidate = build_runner(mod, self.config)
-        except Exception as error:
-            logger.debug("Sparse fusion compilation failed", exc_info=True)
-            decision = selected.fusion_decision
-            selected.fusion_decision = replace(decision, reason=f"{decision.reason}, sparse compilation failed: {error}")
-            return selected
-        # Profile against the best validated runner so far, including any
-        # accepted Linear + ReLU fusion, rather than the unfused baseline.
-        result = select_fusion(selected.runner, candidate, args, self.config, reference=self.original)
-        label = " + ".join(applied)
-        if result.fusion_decision.accepted:
-            result.fusion_decision = replace(result.fusion_decision, reason=f"{label}: {result.fusion_decision.reason}")
-            return result
-        decision = selected.fusion_decision
-        selected.fusion_decision = replace(decision, reason=f"{decision.reason}, {label} rejected: {result.fusion_decision.reason}")
-        return selected
 
     def forward(self, *args):
         linear_storage_by_id = {}

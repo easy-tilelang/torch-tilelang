@@ -66,7 +66,7 @@ def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
     backend = importlib.import_module("torch_tilelang.backend")
     _require_native_ascend(config)
     monkeypatch.setattr(backend, "validate_inputs", lambda inputs, **options: validate_inputs(inputs, require_npu=False, **options))
-    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg: build_runner(mod, cfg, kernel_compiler=compiler))
+    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
     return make_backend(config)
 
 

@@ -7,7 +7,7 @@ FuseTIR alone does not establish on-chip placement.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 import statistics
@@ -248,6 +248,46 @@ def _kernel_decision(base, candidate, config):
     if statistics.median(gains) < config.min_speedup or min(gains) < config.min_speedup - config.max_regression:
         return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
+
+
+class KernelComparison:
+    """Resolve a validated first-stage candidate on the same trace as later trials."""
+
+    def __init__(self, selected, candidate=None, retry_reason=None):
+        self.selected = selected
+        self.candidate = candidate
+        self.retry_reason = retry_reason
+
+    def measure(self, trials, args, config, measure):
+        runners = [self.selected.runner]
+        if self.candidate is not None:
+            runners.append(self.candidate)
+        with torch.no_grad():
+            samples = measure([*runners, *trials], args, args[0].device, config.benchmark_repeats)
+        base = samples[0]
+        if self.candidate is not None:
+            decision = _kernel_decision(base, samples[1], config)
+            if self.retry_reason:
+                decision = replace(decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})")
+            if decision.accepted:
+                base = samples[1]
+                self.selected = SelectedRunner(self.candidate, decision)
+            else:
+                self.selected.fusion_decision = decision
+            self.candidate = None
+        return base, *samples[len(runners):]
+
+    def finish(self, args, config):
+        """No horizontal trial reached measurement. Resolve the first stage alone."""
+        if self.candidate is not None:
+            from .compat.profiler import measure_kernel_plans
+
+            try:
+                self.measure([], args, config, measure_kernel_plans)
+            except MeasurementUnavailableError as error:
+                self.selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
+                self.candidate = None
+        return self.selected
 
 
 def select_fusion(

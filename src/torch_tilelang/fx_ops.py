@@ -105,6 +105,9 @@ def embedding_bag_sum(indices, weight, offsets, include_last_offset=False):
     return torch.nn.functional.embedding_bag(
         indices, weight, offsets, mode="sum", include_last_offset=bool(include_last_offset)
     )
+
+
+BAG_SUM_TARGETS = (torch.nn.functional.embedding_bag, embedding_bag_sum)
 GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
