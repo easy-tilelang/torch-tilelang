@@ -244,7 +244,7 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report, *, ca
     return extract_regions(gm, plans)
 
 
-def extract_regions(gm, regions):
+def extract_regions(gm, regions, *, direct_calls=False):
     planned = {}
     index = 0
     for nodes, plan in regions:
@@ -259,6 +259,15 @@ def extract_regions(gm, regions):
         fused, inputs, outputs = fuse_as_graphmodule(gm, list(nodes), name)
         insert_subgm(gm, fused, inputs, outputs)
         erase_nodes(gm, nodes)
+    if direct_calls:
+        # Only generated partitions are private. User modules retain normal
+        # dispatch, and the backend handles late global hooks at graph entry.
+        for node in gm.graph.nodes:
+            if node.op == "call_module" and node.target in planned:
+                with gm.graph.inserting_before(node):
+                    module = gm.graph.get_attr(node.target)
+                node.op, node.target = "call_method", "forward"
+                node.args = (module, *node.args)
     gm.graph.lint()
     gm.recompile()
     return planned

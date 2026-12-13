@@ -22,7 +22,7 @@ def input_buffers(inputs):
 
 
 class CheckedReduction:
-    """Caller-owned outputs and one status word per independent index range."""
+    """Caller-owned outputs and one status byte per independent index range."""
 
     kernel_count = 1
     has_reduction = True
@@ -31,13 +31,18 @@ class CheckedReduction:
         self.outputs = outputs
         self.error_count = error_count
         self.structure = structure
+        self._flat_tuple = structure.type is tuple and structure.num_nodes == structure.num_leaves + 1
         self.kernel = compile_kernel(func, config)
 
     def __call__(self, *inputs):
         outputs = [inputs[slot].new_empty(shape) for slot, shape in self.outputs]
-        errors = inputs[0].new_empty(self.error_count, dtype=torch.int32)
+        errors = inputs[0].new_empty(self.error_count, dtype=torch.uint8)
         self.kernel(*inputs, *outputs, errors)
         # Mask addresses on device. Never trust a previous invocation's indices.
         if errors.cpu().any().item():
             raise IndexError("Invalid offsets or index outside tensor bounds")
+        if self.structure.is_leaf():
+            return outputs[0]
+        if self._flat_tuple:
+            return tuple(outputs)
         return _pytree.tree_unflatten(outputs, self.structure)

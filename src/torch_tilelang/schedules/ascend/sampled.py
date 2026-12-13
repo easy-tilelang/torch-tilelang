@@ -11,7 +11,7 @@ def schedule_sampled_product(buffers, config):
     n = int(b.shape[1])
     count = int(rows.shape[0])
     out = T.decl_buffer((batch, count), a.dtype, name="result")
-    errors = T.decl_buffer((count,), "int32", name="errors")
+    errors = T.decl_buffer((count,), "uint8", name="errors")
     total = T.decl_buffer((1,), "float32", name="total", scope="local")
     coords = T.decl_buffer((2,), "int64", name="coords", scope="local")
     address = T.decl_buffer((2,), "int32", name="address", scope="local")
@@ -35,7 +35,7 @@ def schedule_sampled_product(buffers, config):
             T.BufferStore(coords, cols[item], [1]),
             T.BufferStore(address, normalize(0, m), [0]),
             T.BufferStore(address, normalize(1, n), [1]),
-            T.IfThenElse(sample == 0, T.BufferStore(errors, T.Select(valid, 0, 1), [item]), None),
+            T.IfThenElse(sample == 0, T.BufferStore(errors, T.Cast("uint8", T.Select(valid, 0, 1)), [item]), None),
             T.BufferStore(total, T.const(0, "float32"), [0]),
             T.For(j, 0, k, loop, T.BufferStore(total, total[0] + lhs * rhs, [0])),
             T.BufferStore(out, T.Cast(out.dtype, total[0]), [sample, item]),

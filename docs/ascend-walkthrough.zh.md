@@ -218,6 +218,14 @@ compiled = torch.compile(model, backend="tilelang", options=options, fullgraph=T
 
 [选择器](../src/torch_tilelang/tuning.py) 对每种调度独立执行原生对照、精度校验和计时检查。在通过检查的调度中选择设备耗时中位数最低的一项，平局保留先出现的配置。组内 `trials` 保存各调度的测量和拒绝原因，`schedule` 标识用于该组决策的配置。全部被拒绝时仍保留代表性结果供诊断。实际执行以 `selected` 为准。增加调度数量不会增加融合组计数。
 
+**区域执行路径**
+
+生成的 FX 图直接调用内部区域的 `forward`。用户模块保留正常的 Torch 调用语义。运行中注册全局前向 hook 时，后端仍切回原图。
+
+对已编译且输入对齐、存储偏移为零的 NPU 区域，[输入检查](../src/torch_tilelang/layout.py) 可使用 Dynamo 的 TensorGuards 比较张量元数据，并逐次检查 NPU 物理格式、地址对齐、存储偏移和梯度模式。快速检查不适用或未命中时，仍按完整签名选择执行计划。已在执行器内复用物理格式检查的区域保留原有路径。
+
+[间接寻址归约](../src/torch_tilelang/checked.py) 为每个独立检查范围写入一个字节的状态。每次调用都在返回结果前读取本次状态，保证越界错误先于后续原生写操作抛出。此处仍有设备到主机的同步开销，测量时应同时报告主机延迟和设备 kernel 耗时。
+
 下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。`native_nodes`、分区的 `node_names` 和 `targets` 由有序策略填写。默认策略也提供内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
 
 ```python

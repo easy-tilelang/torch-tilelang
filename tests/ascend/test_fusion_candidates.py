@@ -183,3 +183,39 @@ def test_sampled_schedule_search_keeps_runtime_index_checks(monkeypatch):
         assert len(group.trials) == 2 and all(t.decision.accepted for t in group.trials)
         with pytest.raises(IndexError):
             compiled(x, y, rows + 8, cols)
+
+
+@tilelang.testing.requires_ascend
+def test_cached_checked_reduction_raises_before_native_write(monkeypatch):
+    from torch_tilelang import backend
+
+    def model(a, b, ids, offsets, counter):
+        left = F.embedding_bag(ids, a, offsets, mode="sum")
+        right = F.embedding_bag(ids, b, offsets, mode="sum")
+        counter.add_(1)
+        return left, right
+
+    compiled, reports = _compile(model, monkeypatch, "regional")
+    with torch.inference_mode():
+        a = torch.randn(9, 8, device="npu")
+        b = torch.randn_like(a)
+        ids = torch.arange(8, device="npu")
+        offsets = torch.arange(0, 8, 2, device="npu")
+        counter = torch.zeros(1, device="npu")
+        first = compiled(a, b, ids, offsets, counter)
+        expected = tuple(t.clone() for t in first)
+        assert reports[0].partitions[0].compiled
+
+        def fail(*args, **kwargs):
+            pytest.fail("expected a static guard hit")
+
+        monkeypatch.setattr(backend, "_signature", fail)
+        ids[-1] = 9
+        with pytest.raises(IndexError):
+            compiled(a, b, ids, offsets, counter)
+        assert counter.item() == 1
+        ids[-1] = 0
+        second = compiled(a, b, ids, offsets, counter)
+        assert counter.item() == 2
+        torch.testing.assert_close(first, expected)
+        torch.testing.assert_close(second, model(a, b, ids, offsets, counter.clone()))

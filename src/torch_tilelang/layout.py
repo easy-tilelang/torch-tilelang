@@ -15,6 +15,7 @@ TRANSPOSE_LAYOUT_ERROR_ATTR = "torch_tilelang.transpose_layout_error"
 TIR_TRANSPOSE_ATTR = "torch_tilelang.transposed_buffers"
 TRANSPOSE_VIEWS_ATTR = "torch_tilelang.has_transpose_views"
 TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
+_LINEAR_FORMATS = (0, 2, 30, 35, 47)
 LINEAR_NPU_STORAGE_ERROR = "Ascend graph inputs require linear NPU storage"
 
 
@@ -52,7 +53,41 @@ def has_linear_npu_storage(value: torch.Tensor) -> bool:
 
     # ACL NCHW, ND, NCDHW, NC and NCL all store logical axes in order.
     # FRACTAL_NZ, for example, reports the very same Torch shape and stride.
-    return int(get_npu_format(value)) in (0, 2, 30, 35, 47)
+    return int(get_npu_format(value)) in _LINEAR_FORMATS
+
+
+def make_static_guard(inputs):
+    """Fast cache hit for aligned NPU tensors. Misses use the full signature path."""
+    if not inputs or not all(
+        type(t) in (torch.Tensor, torch.nn.Parameter) and t.device.type == "npu"
+        and t.layout == torch.strided and not t.storage_offset() and not t.is_neg()
+        and input_offset_alignment(t) == 0 for t in inputs
+    ):
+        return None
+    # Dynamo checks tensor class, dispatch keys, dtype, device, sizes and
+    # strides in C++. Physical NPU format and pointer alignment are separate.
+    try:
+        from torch._C._dynamo.guards import TensorGuards
+
+        check = TensorGuards(*inputs, dynamic_dims_sizes=None, dynamic_dims_strides=None).check
+    except (ImportError, TypeError):
+        return None
+
+    import torch_npu
+
+    grad = torch.is_grad_enabled()
+    alignment = tuple(4 * t.element_size() for t in inputs)
+
+    def matches(args):
+        if len(args) != len(alignment) or torch.is_grad_enabled() != grad or not check(*args):
+            return False
+        for t, width in zip(args, alignment):
+            if (type(t) not in (torch.Tensor, torch.nn.Parameter) or t.storage_offset() or t.data_ptr() % width
+                    or torch_npu.get_npu_format(t) not in _LINEAR_FORMATS):
+                return False
+        return True
+
+    return matches
 
 
 def _linear_storage_for_call(value: torch.Tensor, linear_storage_by_id: dict[int, bool] | None) -> bool:

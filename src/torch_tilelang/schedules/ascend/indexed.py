@@ -55,7 +55,7 @@ def _sum_domain(weight, indices, offsets, output, errors, base, vector_width):
             T.For(k, 0, span[1], T.ForKind.SERIAL, update),
             loop(lambda j: T.BufferStore(values, T.Cast(output.dtype, total[j]), [j])),
             loop(lambda j: T.BufferStore(output, values[j], [row, col + j]), vector=True),
-            T.IfThenElse(col == 0, T.BufferStore(errors, invalid[0], [base + row]), None),
+            T.IfThenElse(col == 0, T.BufferStore(errors, T.Cast("uint8", invalid[0]), [base + row]), None),
         ])
 
     return Domain(segments * chunks, emit, (values, total, invalid, bounds, position, span))
@@ -64,7 +64,7 @@ def _sum_domain(weight, indices, offsets, output, errors, base, vector_width):
 def schedule_indexed_sums(inputs, groups, config):
     """Each group refers to (table, indices, offsets) by input slot."""
     outputs, domains = [], []
-    errors = T.decl_buffer((sum(int(inputs[o].shape[0]) for _, _, o in groups),), "int32", name="errors")
+    errors = T.decl_buffer((sum(int(inputs[o].shape[0]) for _, _, o in groups),), "uint8", name="errors")
     base = 0
     for w, i, o in groups:
         table, ids, offsets = inputs[w], inputs[i], inputs[o]

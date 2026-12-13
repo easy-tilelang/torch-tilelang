@@ -182,3 +182,29 @@ def test_slices_reuse_runner_within_alignment_class(target, execution_backend, m
     assert part.compiled_calls == 7 and part.fallback_calls == 0
     # The aligned slices, unaligned slices and unsliced input need three plans.
     assert len(kernels) == 3
+
+
+@tilelang.testing.requires_ascend
+def test_regional_static_guard_rechecks_npu_layout(matrix_inputs):
+    from torch_tilelang.layout import make_static_guard
+
+    x, weight = matrix_inputs
+    with torch.no_grad():
+        guard = make_static_guard((x, weight))
+        assert guard is not None
+        assert guard((x.clone(), weight.clone()))
+        assert not guard((x, weight.t()))
+        assert not guard((x, weight.float()))
+        assert not guard((x, weight[:16]))
+        assert not guard((x, weight._neg_view()))
+        assert not guard((x, weight.cpu()))
+        assert not guard((x,))
+        # Same shape and strides, including an aligned but nonzero offset.
+        padded = torch.empty(weight.numel() + 4, dtype=weight.dtype, device="npu")
+        for offset in (1, 4):
+            shifted = padded[offset:offset + weight.numel()].view_as(weight)
+            assert not guard((x, shifted))
+            assert make_static_guard((x, shifted)) is None
+        with torch.enable_grad():
+            assert not guard((x, weight))
+        assert not guard((x, _fractal_nz_weight(weight)))

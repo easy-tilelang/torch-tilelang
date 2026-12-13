@@ -24,7 +24,7 @@ from .fx_ops import (
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, transpose_view_input,
 )
-from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
+from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose, make_static_guard
 from .ordered import NativeNodeReport, PartitionPlan, partition_in_order
 from .regional import partition_regions
 from .selection import GroupReport, select_region
@@ -288,6 +288,7 @@ class _CompiledPartition(torch.nn.Module):
         self.proposals = proposals
         self.build_candidate = build_candidate
         self.original = original
+        self._native_forward = original.forward
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
@@ -295,6 +296,7 @@ class _CompiledPartition(torch.nn.Module):
         self._runner = None
         self._compile_lock = threading.Lock()
         self._native_only = False
+        self._fast_path = None
 
     def _prepare(self, args):
         if self.proposals:
@@ -357,7 +359,13 @@ class _CompiledPartition(torch.nn.Module):
         # Compiled runners still need a layout check on every call.
         if self._native_only:
             self.report.fallback_calls += 1
-            return self.original.forward(*args)
+            return self._native_forward(*args)
+        # Publish guard and runner as one immutable snapshot. A concurrent
+        # specialization may replace it but cannot change the captured pair.
+        fast = self._fast_path
+        if fast is not None and fast[0](args):
+            self.report.compiled_calls += 1
+            return fast[1](*args)
         linear_storage_by_id = {}
         signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
         run_with_storage_formats = None
@@ -372,6 +380,11 @@ class _CompiledPartition(torch.nn.Module):
                 self.report.execution_backend = getattr(runner, "execution_backend", None) or self.report.execution_backend
                 self._runner = runner
                 self._signature = signature
+                self._fast_path = None
+                if self.proposals and self.report.compiled and not hasattr(runner, "_run_with_storage_formats"):
+                    guard = make_static_guard(args)
+                    if guard is not None:
+                        self._fast_path = guard, runner
                 if (self.config.partition_policy == "fusion" and self.build_candidate is not None
                         and self.report.fusion_decision is not None and not self.report.compiled):
                     self._native_only = True
@@ -495,6 +508,8 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if local_config.partition_policy == "regional" and local_config.fusion == "off":
             return _fallback(original, "regional fusion disabled", report)
 
+        execute = partitioned.forward if local_config.partition_policy == "regional" else partitioned
+
         def run(*args):
             # A global hook can also be registered after this graph was cached.
             if has_global_forward_hooks():
@@ -503,7 +518,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 report.fallback_reason = "Graph contains global forward hooks"
                 return original(*args)
             report.fallback_reason = None
-            return partitioned(*args)
+            return execute(*args)
 
         run.graph_report = report
         return run

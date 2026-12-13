@@ -89,4 +89,4 @@ def partition_regions(gm, placeholders, support, report, candidates):
             plan = PartitionPlan(tuple(n.name for n in nodes), tuple(map(target_name, nodes)), proposals=proposals)
             regions.append((nodes, plan))
     report.native_nodes.extend(NativeNodeReport(n.name, target_name(n), reasons[n]) for n in gm.graph.nodes if n in reasons)
-    return extract_regions(gm, regions)
+    return extract_regions(gm, regions, direct_calls=True)

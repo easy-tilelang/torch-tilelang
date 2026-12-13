@@ -140,3 +140,27 @@ def test_regional_signature_cache_and_off(monkeypatch):
         if mode == "off":
             assert not builds
     assert builds == [((2,), torch.float32), ((4,), torch.float32), ((4,), torch.float16)]
+
+
+def test_private_dispatch_keeps_late_hooks_on_original(monkeypatch):
+    gm = fx.symbolic_trace(lambda x: torch.relu(x + x))
+    x = torch.ones(4)
+    for node in gm.graph.nodes:
+        node.meta["example_value"] = x
+    monkeypatch.setattr(regional, "validate_inputs", lambda *a, **kw: None)
+    monkeypatch.setattr(regional, "build_relax_group", _build)
+    _clock(monkeypatch)
+    run = backend.make_backend(GraphConfig(partition_policy="regional", fusion="profile"))(gm, (x,))
+    torch.testing.assert_close(run(x), 2 * x)
+    calls = []
+
+    def hook(module, args, output):
+        calls.append(module)
+        return output + 1
+
+    with torch.nn.modules.module.register_module_forward_hook(hook):
+        torch.testing.assert_close(run(x), 2 * x + 1)
+        assert run.graph_report.fallback_reason
+    assert calls == [gm]
+    torch.testing.assert_close(run(x), 2 * x)
+    assert run.graph_report.partitions[0].compiled_calls == 2

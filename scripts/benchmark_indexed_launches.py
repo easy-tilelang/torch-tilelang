@@ -24,7 +24,7 @@ def build(groups):
     config = GraphConfig()
     kernel = compile_kernel(schedule_indexed_sums(input_buffers(args), slots, config), config)
     outputs = [w.new_empty((offsets.numel(), w.size(1))) for w, _, offsets in groups]
-    errors = outputs[0].new_empty(sum(t.size(0) for t in outputs), dtype=torch.int32)
+    errors = outputs[0].new_empty(sum(t.size(0) for t in outputs), dtype=torch.uint8)
     args.extend([*outputs, errors])
 
     def run():
