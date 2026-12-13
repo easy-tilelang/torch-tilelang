@@ -13,6 +13,7 @@ from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
 from ...compat.tilelang import gemm_dma_reason
+from .space import tile_extent
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 
@@ -557,10 +558,8 @@ def try_schedule_gemm(func, config=None):
     elif len(buffers) != 3:
         return None
 
-    def tile_extent(size):
-        return next((tile for tile in (64, 32) if size % tile == 0), 16)
-
     tile_m, tile_n, tile_k = map(tile_extent, (m_size, n_size, k_size))
+    tile_m = getattr(config, "tile_m", 0) or tile_m
     tiles_n = (n_size + tile_n - 1) // tile_n
     tiles_k = (k_size + tile_k - 1) // tile_k
     tiles_per_batch = ((m_size + tile_m - 1) // tile_m) * tiles_n
@@ -569,7 +568,8 @@ def try_schedule_gemm(func, config=None):
     dtype, out_dtype = str(a.dtype), str(output.dtype)
     mixed = epilogue is not None or out_dtype != "float32"
     # PTO requires a scalar predicate for the ReLU epilogue's Select.
-    epilogue_width = 1 if epilogue is not None and _nodes(epilogue, tirx.Select) else None
+    scalar_select = not getattr(config, "vector_select", False)
+    epilogue_width = 1 if scalar_select and epilogue is not None and _nodes(epilogue, tirx.Select) else None
 
     def matrix_tile(buffer, batch, row, col, height, width):
         if batched:

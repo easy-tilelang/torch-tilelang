@@ -16,6 +16,8 @@ def schedule_sampled_product(buffers, config):
     coords = T.decl_buffer((2,), "int64", name="coords", scope="local")
     address = T.decl_buffer((2,), "int32", name="address", scope="local")
 
+    loop = T.ForKind.UNROLLED if getattr(config, "unroll_reduction", False) else T.ForKind.SERIAL
+
     def emit(index):
         sample, item = index // count, index % count
         valid = T.all(coords[0] >= -m, coords[0] < m, coords[1] >= -n, coords[1] < n)
@@ -35,7 +37,7 @@ def schedule_sampled_product(buffers, config):
             T.BufferStore(address, normalize(1, n), [1]),
             T.IfThenElse(sample == 0, T.BufferStore(errors, T.Select(valid, 0, 1), [item]), None),
             T.BufferStore(total, T.const(0, "float32"), [0]),
-            T.For(j, 0, k, T.ForKind.SERIAL, T.BufferStore(total, total[0] + lhs * rhs, [0])),
+            T.For(j, 0, k, loop, T.BufferStore(total, total[0] + lhs * rhs, [0])),
             T.BufferStore(out, T.Cast(out.dtype, total[0]), [sample, item]),
         ])
 

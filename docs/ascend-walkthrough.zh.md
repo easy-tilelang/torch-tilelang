@@ -204,6 +204,19 @@ y
 
 `PartitionReport.groups` 记录候选规则、节点、局部测量、最终是否入选和拒绝原因。局部 `decision.accepted` 只表示候选有竞争资格，统计实际采用的组请读取 `selected`。分区的 `kernel_count` 仅计入选计划中的 TileLang kernel。原生节点还包括分区内未被入选组覆盖的节点。设备 kernel 耗时之和、时间跨度和主机端延迟应分别测量。
 
+**在分区内比较多种调度**
+
+```python
+options = dict(partition_policy="regional", fusion="profile",
+               schedule_trials=4, benchmark_backend="msprof")
+compiled = torch.compile(model, backend="tilelang", options=options, fullgraph=True, dynamic=False)
+```
+
+`schedule_trials` 是每个融合候选的试跑上限，包含当前配置。默认值 1 保留单调度路径。启用后，首次调用和输入签名变化时可能增加编译和测量时间。相同签名复用已选执行计划。没有备选调度的构建器仍然只测一次。
+
+[Ascend 调度空间](../src/torch_tilelang/schedules/ascend/space.py) 根据实际设备的 Cube 和 Vector 核数生成备选配置。这里的 `num_cores` 和 `threads` 是首个配置的参数，搜索时可被替换。矩阵乘法会比较分块、线程数和尾部处理方式。只有 AscendC 可以尝试自动向量化 Select，显式指定 `vector_width=1` 时保留标量路径。短点积可以展开归约循环。独立 SIMT 区域会比较不同的网格和线程数。
+
+[选择器](../src/torch_tilelang/tuning.py) 对每种调度独立执行原生对照、精度校验和计时检查。在通过检查的调度中选择设备耗时中位数最低的一项，平局保留先出现的配置。组内 `trials` 保存各调度的测量和拒绝原因，`schedule` 标识用于该组决策的配置。全部被拒绝时仍保留代表性结果供诊断。实际执行以 `selected` 为准。增加调度数量不会增加融合组计数。
 
 下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。`native_nodes`、分区的 `node_names` 和 `targets` 由有序策略填写。默认策略也提供内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
 

@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch_tilelang import GraphConfig, make_backend
 
 
-def _compile(model, monkeypatch, policy="fusion"):
+def _compile(model, monkeypatch, policy="fusion", trials=1):
     import torch_tilelang.fusion as fusion
 
     # Exercise the real candidate, independent of clock noise on shared devices.
@@ -17,7 +17,7 @@ def _compile(model, monkeypatch, policy="fusion"):
 
     monkeypatch.setattr(fusion, "_measure", bench)
     reports = []
-    backend = make_backend(GraphConfig(partition_policy=policy, fusion="profile", strict=True))
+    backend = make_backend(GraphConfig(partition_policy=policy, fusion="profile", strict=True, schedule_trials=trials))
 
     def capture(gm, inputs):
         run = backend(gm, inputs)
@@ -148,3 +148,38 @@ def test_regional_horizontal_then_vertical(monkeypatch):
         assert len(part.groups) == 2 and all(g.selected for g in part.groups)
         with pytest.raises(IndexError):
             compiled(x, y, ids + 32, offsets)
+
+
+@tilelang.testing.requires_ascend
+def test_regional_schedule_search_reuses_verified_plan(monkeypatch):
+    def model(x, weight, bias):
+        return F.relu(F.linear(x, weight, bias))
+
+    compiled, reports = _compile(model, monkeypatch, "regional", trials=5)
+    with torch.inference_mode():
+        for _ in range(2):
+            args = [torch.randn(*shape, device="npu", dtype=torch.float16) for shape in ((128, 32), (64, 32), (64,))]
+            torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-2, atol=1e-2)
+        part, = reports[0].partitions
+        group, = part.groups
+        assert part.compiled_calls == 2 and group.selected
+        assert group.schedule == "configured"  # tied benchmark
+        assert len(group.trials) == 5 and all(t.decision.accepted for t in group.trials)
+
+
+@tilelang.testing.requires_ascend
+def test_sampled_schedule_search_keeps_runtime_index_checks(monkeypatch):
+    def model(x, y, rows, cols):
+        return torch.bmm(x, y.transpose(1, 2))[:, rows, cols]
+
+    compiled, reports = _compile(model, monkeypatch, "regional", trials=3)
+    with torch.inference_mode():
+        x = torch.randn((32, 7, 12), dtype=torch.float16, device="npu")
+        y = torch.randn((32, 8, 12), dtype=torch.float16, device="npu")
+        rows = torch.tensor([-1, 0, 2], device="npu")
+        cols = torch.tensor([2, 2, 0], device="npu")
+        torch.testing.assert_close(compiled(x, y, rows, cols), model(x, y, rows, cols), rtol=1e-2, atol=1e-2)
+        group, = reports[0].partitions[0].groups
+        assert len(group.trials) == 2 and all(t.decision.accepted for t in group.trials)
+        with pytest.raises(IndexError):
+            compiled(x, y, rows + 8, cols)

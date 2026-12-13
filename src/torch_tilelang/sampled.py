@@ -7,6 +7,8 @@ from torch import fx
 from torch.utils import _pytree
 
 from .checked import CheckedReduction, input_buffers
+from .schedules.ascend.space import sampled_schedules
+from .tuning import Tunable
 from .frontend import UnsupportedGraphError
 from .fx_ops import example_value, is_plain_tensor
 from .layout import input_layout_reason
@@ -67,4 +69,4 @@ def sampled_regions(graph, placeholders):
     for product in graph.nodes:
         args = _operands(product, product.next)
         if args and _compatible(*(example_value(n, placeholders) for n in args)):
-            yield (product, product.next), _build
+            yield (product, product.next), Tunable(_build, sampled_schedules)

@@ -13,6 +13,7 @@ from torch.fx.passes.utils.fuser_utils import fuse_as_graphmodule
 
 from .fusion import FusionDecision, SelectedRunner, select_fusion
 from .ordered import Proposal
+from .tuning import Trial, Tunable, select_schedule
 
 
 @dataclass
@@ -22,6 +23,8 @@ class GroupReport:
     decision: FusionDecision
     selected: bool = False
     rejection: str | None = None
+    schedule: str = "configured"
+    trials: tuple[Trial, ...] = ()
 
 
 @dataclass
@@ -120,17 +123,12 @@ def select_region(original, args, config, report, proposals):
                 interpreter = fx.Interpreter(original, garbage_collect_values=False)
                 interpreter.run(*args)
             values = tuple(interpreter.env[n] for n in inputs)
-        try:
-            runner = build(gm, values, config)
-        except Exception as error:
-            if config.strict:
-                raise
-            decision = FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}")
-        else:
-            # Kernel errors must propagate without replaying the region.
-            decision = select_fusion(gm.forward, runner, values, config).fusion_decision
-        rule = build if hasattr(build, "__qualname__") else type(build)
-        group = GroupReport(f"{rule.__module__}.{rule.__qualname__}", report.node_names[start:stop], decision)
+        runner, trial, trials = select_schedule(build, gm, values, config, select_fusion)
+        decision = trial.decision
+        rule = build.build if isinstance(build, Tunable) else build
+        rule = rule if hasattr(rule, "__qualname__") else type(rule)
+        group = GroupReport(f"{rule.__module__}.{rule.__qualname__}", report.node_names[start:stop], decision,
+                            schedule=trial.schedule, trials=trials)
         groups.append(group)
         if decision.accepted:
             gain = median(decision.baseline_device_ms) - median(decision.candidate_device_ms)

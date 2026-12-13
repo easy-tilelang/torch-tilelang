@@ -4,6 +4,8 @@ import torch
 from torch.nn import functional as F
 
 from .compat.tilelang import gemm_dma_reason
+from .schedules.ascend.space import gemm_schedules
+from .tuning import Tunable
 from .frontend import UnsupportedGraphError, fx_to_relax, validate_inputs
 from .fusion import make_fusion_candidate
 from .fx_ops import example_value, is_plain_tensor
@@ -56,4 +58,4 @@ def linear_regions(graph, placeholders):
         except UnsupportedGraphError:
             continue
         if _compatible(inputs):
-            yield (node, user), _build
+            yield (node, user), Tunable(_build, gemm_schedules)

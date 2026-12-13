@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import indexed
+from .schedules.ascend.space import vector_schedules
+from .tuning import Tunable
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,6 @@ def independent_regions(graph, placeholders, rules):
 
 
 def horizontal_regions(graph, placeholders):
-    rules = (HorizontalRule(indexed.match, indexed.build_indexed_sums),)
+    rules = (HorizontalRule(indexed.match, Tunable(indexed.build_indexed_sums, vector_schedules)),)
     for nodes, rule in independent_regions(graph, placeholders, rules):
         yield nodes, rule.build

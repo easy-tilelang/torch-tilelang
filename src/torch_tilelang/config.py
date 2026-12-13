@@ -26,6 +26,8 @@ class GraphConfig:
     "regional" groups contiguous connected operations. With fusion="off"
     it runs native FX. With "profile" it measures competing groups against
     native FX and verifies the selected combination at the region boundary.
+    schedule_trials bounds the number of schedules per regional proposal,
+    including the configured baseline. One disables schedule search.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
@@ -41,13 +43,14 @@ class GraphConfig:
     benchmark_backend: str = "event"
     strict: bool = False
     partition_policy: str = "conservative"
+    schedule_trials: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, str) or not self.target.strip():
             raise ValueError("target must be a nonempty target name or JSON string")
         if self.execution_backend not in ("auto", "tvm_ffi", "pto"):
             raise ValueError("execution_backend must be 'auto', 'tvm_ffi', or 'pto'")
-        for name in ("tile_size", "num_cores", "threads", "benchmark_repeats"):
+        for name in ("tile_size", "num_cores", "threads", "benchmark_repeats", "schedule_trials"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
