@@ -2,16 +2,12 @@
 
 import math
 
-from tilelang import tvm
 from tilelang.ascend import language as T
-from tvm import te, tirx
+from tvm import tirx
 
 from ...softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
+from .matching import matches_te
 from .operators import _finish, _settings, _shape
-
-
-def _without_attrs(func):
-    return tirx.PrimFunc(func.params, func.body, func.ret_type, func.buffer_map)
 
 
 def try_schedule_softmax(func, config=None):
@@ -25,11 +21,7 @@ def try_schedule_softmax(func, config=None):
     if shape is None or _shape(output) != shape or not supports_softmax_last_axis(shape, source.dtype, output.dtype, -1):
         return None
 
-    # The marker is a dispatch hint. Verify the computation, including the
-    # parameter order and iteration domains, before replacing its body.
-    x = te.placeholder(source.shape, source.dtype, name=source.name)
-    canonical = te.create_prim_func([x, softmax_last_axis(x)], str(source.shape[-1].dtype))
-    if not tvm.ir.structural_equal(_without_attrs(func), _without_attrs(canonical)):
+    if not matches_te(func, softmax_last_axis):
         return None
 
     batch, m, width = shape

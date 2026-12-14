@@ -331,9 +331,25 @@ def test_gemm_accepts_float32_input_dtype():
     assert try_schedule_gemm(gemm_program(dtype="float32")) is not None
 
 
-def test_embedding_bag_schedule_reads_offsets():
+@pytest.mark.parametrize("include_last", [False, True])
+def test_embedding_bag_schedule_reads_offsets(include_last):
+    import torch
+
+    def model(indices, weight, offsets):
+        return torch.nn.functional.embedding_bag(indices, weight, offsets, mode="sum", include_last_offset=include_last)
+
+    offsets = torch.tensor([0, 1, 1, 6] if include_last else [0, 1, 1])
+    inputs = (torch.arange(6), torch.randn(10, 4), offsets)
+    func = fx_to_relax(torch.fx.symbolic_trace(model), inputs)["embedding_bag"]
+    scheduled = try_schedule_embedding_bag(func)
+    assert scheduled is not None
+    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+
+
+@pytest.mark.parametrize("num_offsets", [3, 4])
+def test_fixed_length_reduction_is_not_a_variable_length_bag(num_offsets):
     indices = te.placeholder((6,), "int64")
-    offsets = te.placeholder((3,), "int64")
+    offsets = te.placeholder((num_offsets,), "int64")
     weight = te.placeholder((10, 4), "float32")
 
     def bags(i, d):
@@ -342,25 +358,7 @@ def test_embedding_bag_schedule_reads_offsets():
 
     output = te.compute((3, 4), bags)
     func = te.create_prim_func([indices, offsets, weight, output])
-    scheduled = try_schedule_embedding_bag(func)
-    assert scheduled is not None
-    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
-
-
-def test_embedding_bag_schedule_supports_include_last_offsets():
-    indices = te.placeholder((6,), "int64")
-    offsets = te.placeholder((4,), "int64")
-    weight = te.placeholder((10, 4), "float32")
-
-    def bags(i, d):
-        bag = te.reduce_axis((0, 2), "bag")
-        return te.sum(weight[indices[offsets[i] + bag], d], axis=bag)
-
-    output = te.compute((3, 4), bags)
-    func = te.create_prim_func([indices, offsets, weight, output])
-    scheduled = try_schedule_embedding_bag(func)
-    assert scheduled is not None
-    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+    assert try_schedule_embedding_bag(func) is None
 
 
 def test_concat_and_reshape_skip_reduction_blocks():

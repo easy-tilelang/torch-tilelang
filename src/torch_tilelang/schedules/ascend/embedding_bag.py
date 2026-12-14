@@ -8,9 +8,8 @@ cores, ``dim`` lanes are vector-friendly and contiguous, and each bag's
 length is read from ``offsets`` at runtime with indirect row indexing into the
 (possibly huge) weight table.
 
-Only the ``embedding_bag`` op produces this buffer signature, so the schedule
-derives the bag layout from the static shapes rather than pattern-matching the
-reduction.
+A fused epilogue can preserve this buffer signature. Match the full
+variable-length reduction before rebuilding it as a serial loop.
 """
 
 from __future__ import annotations
@@ -19,59 +18,27 @@ import math
 
 from tvm import tirx
 
-from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
 from ...horizontal import core_ranges
+from ...ops.embedding_bag import embedding_bag, grouped_embedding_bag
+from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
+from .matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
 
-_FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-_INT_DTYPES = frozenset({"int32", "int64"})
-
-
-def _static_shape(buffer):
-    if buffer.scope() != "global":
-        return None
-    if str(buffer.dtype) not in _FLOAT_DTYPES | _INT_DTYPES:
-        return None
-    if not all(isinstance(value, tirx.IntImm) and int(value) > 0 for value in buffer.shape):
-        return None
-    if buffer.axis_separators or buffer.strides:
-        return None
-    if not isinstance(buffer.elem_offset, tirx.IntImm) or int(buffer.elem_offset) != 0:
-        return None
-    return tuple(int(value) for value in buffer.shape)
+_INDICES = (1, INDEX_DTYPES)
+_TABLE = (2, FLOAT_DTYPES)
 
 
 def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
-    """Schedule a fixed-K sum EmbeddingBag; return None when it is not one."""
-    if len(func.params) < 3 or any(param not in func.buffer_map for param in func.params):
+    """Schedule a canonical single-table sum, with or without a final offset."""
+    buffers = match_buffers(func, _INDICES, _INDICES, _TABLE, _TABLE)
+    if buffers is None:
         return None
-    buffers = [func.buffer_map[param] for param in func.params]
-    output = buffers[-1]
-    if str(output.dtype) not in _FLOAT_DTYPES:
+    indices, offsets, weight, output = buffers
+    batch, dim = map(int, output.shape)
+    num_offsets = int(offsets.shape[0])
+    if num_offsets not in (batch, batch + 1):
         return None
-    inputs = buffers[:-1]
-    index_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _INT_DTYPES]
-    weight_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _FLOAT_DTYPES]
-    if len(index_buffers) != 2 or len(weight_buffers) != 1:
-        return None
-    indices, offsets = index_buffers
-    weight = weight_buffers[0]
-
-    out_shape = _static_shape(output)
-    weight_shape = _static_shape(weight)
-    index_shape = _static_shape(indices)
-    offsets_shape = _static_shape(offsets)
-    if out_shape is None or weight_shape is None or index_shape is None or offsets_shape is None:
-        return None
-    if len(out_shape) != 2 or len(weight_shape) != 2:
-        return None
-    batch, dim = out_shape
-    if weight_shape[-1] != dim:
-        return None
-    if offsets_shape not in ((batch,), (batch + 1,)):
-        return None
-    include_last = offsets_shape == (batch + 1,)
-    total = math.prod(index_shape)
-    if total <= 0:
+    include_last = num_offsets == batch + 1
+    if not matches_te(func, lambda idx, off, table: embedding_bag(idx, off, table, include_last)):
         return None
 
     tile_size = int(getattr(config, "tile_size", 1024))
@@ -138,21 +105,27 @@ def _bag_body(indices, offsets, weight, output, row, column, include_last):
     return body_stmt, acc
 
 
-def schedule_grouped_bags(func, config):
+def try_schedule_grouped_bags(func, config):
     """Schedule one input triple and one output per table in a single launch."""
     from .operators import _finish
 
-    buffers = [func.buffer_map[p] for p in func.params]
-    count = int(func.attrs["tl.bag_group"])
-    if count < 2 or len(buffers) != 4 * count or any(_static_shape(b) is None for b in buffers):
-        raise ValueError("Grouped bags require three dense inputs and one dense output per table")
+    marker = func.attrs.get("tl.bag_group") if func.attrs is not None else None
+    if not isinstance(marker, (int, tirx.IntImm)):
+        return None
+    count = int(marker)
+    if count < 2 or len(func.params) != 4 * count:
+        return None
+    signature = (_INDICES, _INDICES, _TABLE) * count + (_TABLE,) * count
+    buffers = match_buffers(func, *signature)
+    if buffers is None or not matches_te(func, grouped_embedding_bag, num_outputs=count):
+        return None
     inputs, outputs = buffers[:-count], buffers[-count:]
     threads = int(getattr(config, "threads", 128))
     cores = int(getattr(config, "num_cores", 32))
     if cores < 1 or not 0 < threads <= 1024:
         raise ValueError("Grouped bags need positive num_cores and 1..1024 threads")
     core = tirx.Var("core", "int32")
-    sizes = [math.prod(_static_shape(b)) for b in outputs]
+    sizes = [math.prod(map(int, b.shape)) for b in outputs]
     ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
     branches = []
     for i, (size, span) in enumerate(zip(sizes, ranges)):

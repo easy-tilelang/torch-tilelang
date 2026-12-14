@@ -11,56 +11,24 @@ from __future__ import annotations
 
 import math
 
-from tilelang import tvm
 from tvm import tirx
 
+from ...ops.indexing import gather, indexed_dot
 from .elementwise import make_simt_kernel
+from .matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
 
-_FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-_INT_DTYPES = frozenset({"int32", "int64"})
-
-
-def _static_shape(buffer):
-    if buffer.scope() != "global":
-        return None
-    if str(buffer.dtype) not in _FLOAT_DTYPES | _INT_DTYPES:
-        return None
-    if not all(isinstance(value, tirx.IntImm) and int(value) > 0 for value in buffer.shape):
-        return None
-    if buffer.axis_separators or buffer.strides:
-        return None
-    if not isinstance(buffer.elem_offset, tirx.IntImm) or int(buffer.elem_offset) != 0:
-        return None
-    return tuple(int(value) for value in buffer.shape)
+_INDICES = (1, INDEX_DTYPES)
 
 
 def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     """Schedule ``out[b, t] = x[b, i[t], j[t]]``; return None when not a match."""
-    if len(func.params) < 4 or any(param not in func.buffer_map for param in func.params):
+    buffers = match_buffers(func, (3, FLOAT_DTYPES), _INDICES, _INDICES, (2, FLOAT_DTYPES))
+    if buffers is None:
         return None
-    buffers = [func.buffer_map[param] for param in func.params]
-    output = buffers[-1]
-    if str(output.dtype) not in _FLOAT_DTYPES:
+    data, first, second, output = buffers
+    if int(first.shape[0]) != int(second.shape[0]) or not matches_te(func, gather):
         return None
-    inputs = buffers[:-1]
-    float_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _FLOAT_DTYPES]
-    int_buffers = [buffer for buffer in inputs if str(buffer.dtype) in _INT_DTYPES]
-    if len(float_buffers) != 1 or len(int_buffers) != 2:
-        return None
-    data = float_buffers[0]
-    first, second = int_buffers
-
-    out_shape = _static_shape(output)
-    data_shape = _static_shape(data)
-    first_shape = _static_shape(first)
-    second_shape = _static_shape(second)
-    if out_shape is None or data_shape is None or first_shape is None or second_shape is None:
-        return None
-    if len(out_shape) != 2 or len(data_shape) != 3 or len(first_shape) != 1 or len(second_shape) != 1:
-        return None
-    batch, count = out_shape
-    if data_shape[0] != batch or first_shape[0] != count or second_shape[0] != count:
-        return None
+    batch, count = map(int, output.shape)
 
     tile_size = int(getattr(config, "tile_size", 1024))
     threads = int(getattr(config, "threads", 128))
@@ -99,14 +67,23 @@ def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     return _finish(scheduled, func, "getitem")
 
 
-def schedule_indexed_dot(func, config):
+def try_schedule_indexed_dot(func, config):
     """Compute only the requested FP32 dot products, without a [B,M,N] temporary."""
     from .operators import _finish
 
-    x, y, ii, jj, output = [func.buffer_map[p] for p in func.params]
-    batch, count = _static_shape(output)
-    _, rows, width = _static_shape(x)
-    _, cols, _ = _static_shape(y)
+    marker = func.attrs.get("tl.indexed_dot") if func.attrs is not None else None
+    if not isinstance(marker, (int, tirx.IntImm)) or int(marker) != 1:
+        return None
+    operand = (3, ("float32",))
+    buffers = match_buffers(func, operand, operand, _INDICES, _INDICES, (2, ("float32",)))
+    if buffers is None:
+        return None
+    x, y, ii, jj, output = buffers
+    batch, rows, width = map(int, x.shape)
+    batch_y, cols, width_y = map(int, y.shape)
+    count = int(ii.shape[0])
+    if (batch, width, count) != (batch_y, width_y, int(jj.shape[0])) or not matches_te(func, indexed_dot):
+        return None
     threads = int(getattr(config, "threads", 128))
     grid = min(int(getattr(config, "num_cores", 32)), math.ceil(batch * count / threads))
     if not 0 < threads <= 1024 or grid < 1:

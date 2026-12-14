@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import math
 
-from tvm import tirx
+from tvm import tirx, topi
 
-from .elementwise import ElementwiseScheduleError, has_reduction_block, make_simt_kernel, static_shape
+from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
+from .matching import matches_te
 
 
 class ConcatScheduleError(ValueError):
@@ -69,17 +70,17 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     """Schedule a canonical ``torch.cat`` PrimFunc; return None when not a match."""
     if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         return None
-    if has_reduction_block(func):
-        # A single-input concatenation can match a reduction whose shapes look
-        # like an identity copy (e.g. a length-one axis with keepdim). Leave real
-        # reductions to the reduction family so they keep their schedule tag.
-        return None
     try:
         buffers = [func.buffer_map[param] for param in func.params]
         output = buffers[-1]
         inputs = buffers[:-1]
         axis, parts = _concat_plan(inputs, output)
     except (ElementwiseScheduleError, ConcatScheduleError):
+        return None
+
+    if any(b.dtype != output.dtype for b in inputs):
+        return None
+    if not matches_te(func, lambda *xs: topi.concatenate(xs, axis)):
         return None
 
     out_shape = static_shape(output)

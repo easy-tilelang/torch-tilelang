@@ -25,12 +25,24 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
         config = replace(
             config or GraphConfig(), threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"])
         )
-    if func.attrs is not None and func.attrs.get("tl.bag_group"):
-        from .embedding_bag import schedule_grouped_bags
-        return schedule_grouped_bags(func, config)
-    if func.attrs is not None and func.attrs.get("tl.indexed_dot"):
-        from .getitem import schedule_indexed_dot
-        return schedule_indexed_dot(func, config)
+    # Explicit rewrite markers restrict dispatch. An invalid marked program
+    # must not fall through to a different family based on its buffer shapes.
+    if func.attrs is not None and "tl.bag_group" in func.attrs:
+        from .embedding_bag import try_schedule_grouped_bags
+
+        if "tl.indexed_dot" in func.attrs:
+            raise UnsupportedScheduleError("Conflicting tl.bag_group and tl.indexed_dot markers")
+        scheduled = try_schedule_grouped_bags(func, config)
+        if scheduled is None:
+            raise UnsupportedScheduleError("tl.bag_group requires canonical grouped sum reductions")
+        return scheduled
+    if func.attrs is not None and "tl.indexed_dot" in func.attrs:
+        from .getitem import try_schedule_indexed_dot
+
+        scheduled = try_schedule_indexed_dot(func, config)
+        if scheduled is None:
+            raise UnsupportedScheduleError("tl.indexed_dot requires a canonical indexed dot product")
+        return scheduled
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:

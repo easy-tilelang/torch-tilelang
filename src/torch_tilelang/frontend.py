@@ -13,6 +13,7 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .config import GraphConfig
+from .errors import UnsupportedGraphError
 from .fx_ops import (
     BAG_SUM_TARGETS, FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum,
     function_name, gelu_argument_reason, gemm_shape_reason,
@@ -26,11 +27,9 @@ from .layout import (
     RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
     has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
+from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
+from .ops.indexing import gather, indexed_dot
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
-
-
-class UnsupportedGraphError(ValueError):
-    """A graph is outside the supported graph compiler capability contract."""
 
 
 BAG_RULE = HorizontalRule(BAG_SUM_TARGETS)
@@ -254,13 +253,6 @@ class _AscendFXImporter(TorchFXImporter):
         return self._lower_embedding_bag(*self._embedding_args(node))
 
     def _emit_bag_group(self, entries):
-        def grouped_embedding_bag(*operands):
-            # Packed ABI shape checks identify buffers by name.
-            return [
-                self._bag_te(*operands[i:i + 3], False, name=f"embedding_bag_{i // 3}")
-                for i in range(0, len(operands), 3)
-            ]
-
         packed = self.block_builder.emit_te(
             grouped_embedding_bag, *(v for entry in entries for v in entry),
             primfunc_name_hint="grouped_embedding_bag", primfunc_attrs={"tl.bag_group": len(entries)},
@@ -268,45 +260,9 @@ class _AscendFXImporter(TorchFXImporter):
         return [self.block_builder.emit(relax.TupleGetItem(packed, i)) for i in range(len(entries))]
 
     def _lower_embedding_bag(self, indices, offsets, weight, include_last):
-        def emb_bag(idx, off, table):
-            return self._bag_te(idx, off, table, include_last)
-
-        return self.block_builder.emit_te(emb_bag, indices, offsets, weight, primfunc_name_hint="embedding_bag")
-
-    @staticmethod
-    def _bag_te(idx, off, table, include_last, *, name="embedding_bag"):
-        ind_shape = [int(dim) for dim in idx.shape]
-        off_shape = [int(dim) for dim in off.shape]
-        w_shape = [int(dim) for dim in table.shape]
-        if len(ind_shape) != 1 or len(off_shape) != 1 or len(w_shape) != 2:
-            raise UnsupportedGraphError("embedding_bag requires flat indices, offsets and a 2-D table")
-        total = ind_shape[0]
-        batch = off_shape[0] - (1 if include_last else 0)
-        if batch <= 0 or total <= 0:
-            raise UnsupportedGraphError("embedding_bag requires at least one bag and one index")
-        dim = w_shape[-1]
-        offset_dtype = str(off.dtype)
-        table_dtype = str(table.dtype)
-
-        # Lengths are read from offsets at runtime, so the reduction uses a
-        # static upper bound plus a per-row mask. The dedicated schedule
-        # rebuilds this as a dynamic-length serial loop.
-        k = te.reduce_axis((0, total), "k")
-
-        def bag_end(b):
-            if include_last:
-                return off[b + 1]
-            next_start = off[tirx.min(b + 1, batch - 1)]
-            return tirx.Select(b + 1 < batch, next_start, tirx.const(total, offset_dtype))
-
-        def compute(b, d):
-            start = off[b]
-            length = tirx.Cast("int32", bag_end(b) - start)
-            position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
-            value = table[idx[position], d]
-            return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
-
-        return te.compute((batch, dim), compute, name=name)
+        return self.block_builder.emit_te(
+            embedding_bag, indices, offsets, weight, include_last, primfunc_name_hint="embedding_bag"
+        )
 
     def _getitem(self, node):
         index = node.args[1] if len(node.args) > 1 else None
@@ -332,7 +288,6 @@ class _AscendFXImporter(TorchFXImporter):
             first_shape = [int(dim) for dim in first.struct_info.shape.values]
             second_shape = [int(dim) for dim in second.struct_info.shape.values]
             if len(z_shape) == 3 and len(first_shape) == 1 and first_shape == second_shape:
-                batch = z_shape[0]
                 count = first_shape[0]
 
                 producer = node.args[0]
@@ -344,26 +299,10 @@ class _AscendFXImporter(TorchFXImporter):
                     x, y = (self.env[arg] for arg in producer.args)
                     width = int(x.struct_info.shape.values[-1])
                     if width <= 32 and count <= z_shape[1] * z_shape[2]:
-                        def indexed_dot(a, b, ii, jj):
-                            k = te.reduce_axis((0, width), "k")
-
-                            def compute(row, t):
-                                i = tirx.floormod(ii[t], z_shape[1])
-                                j = tirx.floormod(jj[t], z_shape[2])
-                                return te.sum(a[row, i, k] * b[row, j, k], axis=k)
-
-                            return te.compute((batch, count), compute, name="indexed_dot")
-
                         return self.block_builder.emit_te(
                             indexed_dot, x, y, first, second, primfunc_name_hint="indexed_dot",
                             primfunc_attrs={"tl.indexed_dot": 1},
                         )
-
-                def gather(z, ii, jj):
-                    def compute(b, t):
-                        return z[b, ii[t], jj[t]]
-
-                    return te.compute((batch, count), compute, name="getitem")
 
                 return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
         return super()._getitem(node)

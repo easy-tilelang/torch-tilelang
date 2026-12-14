@@ -10,25 +10,10 @@ from __future__ import annotations
 
 import math
 
-from tvm import tirx
+from tvm import tirx, topi
 
-from .elementwise import has_reduction_block, make_simt_kernel
-
-_FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-
-
-def _static_shape(buffer):
-    if buffer.scope() != "global":
-        return None
-    if str(buffer.dtype) not in _FLOAT_DTYPES:
-        return None
-    if not all(isinstance(value, tirx.IntImm) and int(value) > 0 for value in buffer.shape):
-        return None
-    if buffer.axis_separators or buffer.strides:
-        return None
-    if not isinstance(buffer.elem_offset, tirx.IntImm) or int(buffer.elem_offset) != 0:
-        return None
-    return tuple(int(value) for value in buffer.shape)
+from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
+from .matching import matches_te
 
 
 def _decode(linear, shape):
@@ -42,26 +27,16 @@ def _decode(linear, shape):
 
 
 def try_schedule_reshape(func: tirx.PrimFunc, config=None):
-    if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
+    if len(func.params) != 2 or any(param not in func.buffer_map for param in func.params):
         return None
-    if has_reduction_block(func):
-        # A same-numel reshape can match a reduction whose shapes look like an
-        # identity copy (e.g. reducing a length-one axis with keepdim). Leave
-        # real reductions to the reduction family so they keep their tag.
+    source, output = (func.buffer_map[param] for param in func.params)
+    try:
+        in_shape, out_shape = static_shape(source), static_shape(output)
+    except ElementwiseScheduleError:
         return None
-    buffers = [func.buffer_map[param] for param in func.params]
-    output = buffers[-1]
-    inputs = buffers[:-1]
-    if len(inputs) != 1:
+    if source.dtype != output.dtype or math.prod(in_shape) != math.prod(out_shape):
         return None
-    source = inputs[0]
-    if str(output.dtype) not in _FLOAT_DTYPES or str(source.dtype) != str(output.dtype):
-        return None
-    in_shape = _static_shape(source)
-    out_shape = _static_shape(output)
-    if in_shape is None or out_shape is None:
-        return None
-    if math.prod(in_shape) != math.prod(out_shape):
+    if not matches_te(func, lambda x: topi.reshape(x, output.shape)):
         return None
 
     tile_size = int(getattr(config, "tile_size", 1024))
