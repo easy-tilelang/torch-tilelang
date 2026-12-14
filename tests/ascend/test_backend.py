@@ -1098,6 +1098,78 @@ def test_view_copy_preserves_independent_storage_and_writes(use_out):
     assert report.partitions and all(p.compiled and p.compiled_calls == 2 and not p.fallback_calls for p in report.partitions)
 
 
+@tilelang.testing.requires_ascend
+def test_addmm_zero_alpha_preserves_independent_output():
+    def model(bias, x, weight):
+        return torch.addmm(bias, x, weight, alpha=0, beta=1), torch.relu(x)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        for shift in range(2):
+            bias = torch.full((4, 16), 2.0 + shift, device="npu")
+            x = torch.arange(-32 + shift, 32 + shift, device="npu", dtype=torch.float32).view(4, 16)
+            weight = torch.ones(16, 16, device="npu")
+            ref_bias = bias.clone()
+            expected = model(ref_bias, x.clone(), weight.clone())
+            actual = compiled(bias, x, weight)
+            torch.testing.assert_close(actual, expected, check_stride=True)
+            actual[0].add_(1)
+            torch.testing.assert_close(bias, ref_bias)
+            assert actual[0].untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled and part.kernel_count == 1 and part.compiled_calls == 2 and not part.fallback_calls
+    (native,) = report.native_nodes
+    assert native.target.endswith(".addmm")
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("beta", [1, 0])
+def test_addmm_keyword_operands_compile(beta):
+    def model(bias, x, weight):
+        return torch.addmm(mat2=weight, input=bias, mat1=x, beta=beta)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        x = torch.arange(256, dtype=torch.float32, device="npu").view(16, 16) % 7
+        weight = torch.arange(256, dtype=torch.float32, device="npu").view(16, 16) % 5
+        for shift in range(2):
+            bias = torch.full((16,), float("nan") if beta == 0 else 2.0 + shift, device="npu")
+            x.add_(1)
+            expected = model(bias, x, weight)
+            torch.testing.assert_close(compiled(bias, x, weight), expected, check_stride=True)
+    (report,) = reports
+    (part,) = report.partitions
+    assert not report.native_nodes and part.compiled and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+def test_addmm_small_scales_on_cached_inputs():
+    def model(bias, x, weight):
+        product = torch.addmm(bias, x, weight, alpha=1e-7, beta=0)
+        shifted = torch.addmm(bias, x, weight, beta=1e-7)
+        return product, shifted, torch.relu(x)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        # Zero inputs let an invalid multiply-based decomposition pass first-call validation.
+        for a, b in [(0.0, 0.0), (1e10, 0.0), (0.0, 1e10)]:
+            x = torch.full((16, 16), a, device="npu")
+            bias = torch.full_like(x, b)
+            weight = torch.eye(16, device="npu")
+            torch.testing.assert_close(compiled(bias, x, weight), model(bias, x, weight))
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled_calls == 3 and not part.fallback_calls
+    assert len(report.native_nodes) == 2 and all(n.target.endswith(".addmm") for n in report.native_nodes)
+
+
 @pytest.mark.parametrize("bias", [True, False])
 def test_linear_nt_single_call(bias):
     def linear(x, w, b):

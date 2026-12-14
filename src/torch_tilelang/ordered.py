@@ -89,7 +89,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     view = transpose_view_input(node)
     if (
         (not node.args and view is None and target not in BAG_SUM_TARGETS
-         and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
+         and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm", "addmm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"

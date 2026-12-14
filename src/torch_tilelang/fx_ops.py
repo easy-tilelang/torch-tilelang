@@ -237,15 +237,78 @@ def example_value(node: torch.fx.Node, placeholders):
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
 
 
-def bind_exact_args(node: torch.fx.Node, names: tuple[str, ...]):
-    """Bind a fixed signature without discarding unrecognized or repeated arguments."""
+def bind_exact_args(node: torch.fx.Node, names: tuple[str, ...], *, keyword_only: tuple[str, ...] = ()):
+    """Bind required operands, allowing only the specified optional keywords."""
     supplied = dict(zip(names, node.args))
     if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
         return None
     supplied.update(node.kwargs)
-    if supplied.keys() != set(names):
+    if supplied.keys() - set(keyword_only) != set(names):
         return None
     return tuple(supplied[name] for name in names)
+
+
+class AddmmSpec(NamedTuple):
+    """The functional FP32 addmm calls representable as a product and optional bias."""
+
+    bias: torch.fx.Node
+    mat1: torch.fx.Node
+    mat2: torch.fx.Node
+    use_bias: bool
+
+    @classmethod
+    def bind(cls, node: torch.fx.Node):
+        options = ("alpha", "beta")
+        if node.op == "call_function" and node.target is torch.addmm:
+            first = "input"
+            if node.kwargs.get("out") is None:
+                options += ("out",)
+        elif (node.op == "call_function" and node.target is torch.ops.aten.addmm.default) or (
+            node.op == "call_method" and node.target == "addmm" and node.args
+        ):
+            first = "self"
+        else:
+            raise UnsupportedGraphError("Unsupported addmm target")
+        args = bind_exact_args(node, (first, "mat1", "mat2"), keyword_only=options)
+        if args is None or not all(isinstance(arg, torch.fx.Node) for arg in args):
+            raise UnsupportedGraphError("addmm requires three tensor operands and the default output type")
+        alpha, beta = node.kwargs.get("alpha", 1), node.kwargs.get("beta", 1)
+        # Returning the bias for alpha=0 loses broadcasting and fresh storage.
+        # Separate multiplies also disagree with Ascend addmm for small scales.
+        if type(alpha) not in (int, float) or alpha != 1 or type(beta) not in (int, float) or beta not in (0, 1):
+            raise UnsupportedGraphError("addmm requires static alpha=1 and beta=0 or 1")
+        return cls(*args, beta == 1)
+
+    def validate_tensors(self, bias, mat1, mat2):
+        """Check Torch examples or Relax struct info, even when beta discards the bias."""
+        operands = (bias, mat1, mat2)
+        if any(str(t.dtype).removeprefix("torch.") != "float32" for t in operands):
+            raise UnsupportedGraphError("addmm requires float32 operands")
+        if any(isinstance(d, torch.SymInt) for t in operands for d in t.shape):
+            raise UnsupportedGraphError("addmm requires static shapes")
+        shape, lhs, rhs = (tuple(map(int, t.shape)) for t in operands)
+        reason = gemm_shape_reason(lhs, rhs, batched=False)
+        if reason is not None:
+            raise UnsupportedGraphError(f"addmm: {reason}")
+        output = (lhs[0], rhs[1])
+        if len(shape) > 2 or any(d not in (1, size) for d, size in zip(reversed(shape), reversed(output))):
+            raise UnsupportedGraphError("addmm bias must broadcast to the matrix product")
+
+
+def addmm_partition_reason(node, placeholders):
+    try:
+        spec = AddmmSpec.bind(node)
+        if placeholders is not None:
+            values = [example_value(arg, placeholders) for arg in (spec.bias, spec.mat1, spec.mat2)]
+            if node.op == "call_method" and values[0] is not None and (
+                not is_plain_tensor(values[0]) or "addmm" in vars(values[0])
+            ):
+                return "addmm requires the standard Tensor.addmm method"
+            if all(isinstance(v, torch.Tensor) for v in values):
+                spec.validate_tensors(*values)
+    except UnsupportedGraphError as error:
+        return str(error)
+    return None
 
 
 def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node | None:
@@ -373,6 +436,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
     ):
         return "native external or opaque callable"
+    if name == "addmm":
+        return addmm_partition_reason(node, placeholders)
     if name == "gelu" and placeholders is not None:
         return gelu_partition_reason(node, placeholders)
     if name == "rms_norm":

@@ -299,6 +299,8 @@ assert activated[2, 1].item() == 5
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
+   - `torch.addmm`、`Tensor.addmm` 和 `aten.addmm.default` 使用相同的参数规则。矩阵与可广播的偏置均为 FP32、`alpha=1`、`beta` 为 0 或 1 时，后端可将其转换为矩阵乘和可选的偏置加法。`beta=0` 时仍校验偏置形状和类型，但不读取其数值，避免传播 NaN。
+   - `addmm` 的其他缩放、显式输出类型和写入输出缓冲区的调用由 PyTorch 执行。`alpha=0, beta=1` 时必须广播并返回独立结果，直接返回偏置会导致后续原位写污染输入。较小的非零系数在 Ascend 原生操作与分步乘法中也可能产生不同结果。直接调用 `fx_to_relax` 遇到这些调用会抛出 `UnsupportedGraphError`。
    - 对 `torch.bmm(x, y.transpose(1, 2))`，若连续的三维右操作数只在紧随其后的 BMM 中使用该转置，且收缩维度大于 1，后端可将最后两维的转置折入 `bmm_nt`。该内核直接读取 `y[b, j, k]`，无需转置拷贝。分区报告保留被折叠的 FX 节点。
    - 对普通 `view` 和 `reshape`，后端按实际重载和参数绑定判断能否共享存储。输入连续、存储偏移为零且类型、元素数不变时，运行器只更新形状。每次重新编译都按当前输入解析 `-1`。回退时，`view` 仍要求布局兼容，`reshape` 必要时可以复制。只有视图操作的有序区域留在 PyTorch。
    - `view_copy` 要求独立存储，`out=` 要写入指定缓冲区，`view(dtype)` 重新解释类型，`_unsafe_view` 与源张量使用不同的版本计数器。这些调用由 PyTorch 执行。直接调用 `fx_to_relax` 时，不支持的存储语义会触发 `UnsupportedGraphError`。

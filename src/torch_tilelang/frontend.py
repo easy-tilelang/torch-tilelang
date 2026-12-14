@@ -17,7 +17,7 @@ from .config import GraphConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt,
+    FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt,
     function_name, gelu_argument_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
@@ -396,6 +396,16 @@ class _AscendFXImporter(TorchFXImporter):
         operands = (x, weight) if bias is None else (x, weight, bias)
         return self.block_builder.emit_te(linear_nt, *operands, primfunc_name_hint="linear_nt")
 
+    def _addmm(self, node):
+        spec = AddmmSpec.bind(node)
+        bias, lhs, rhs = (self.env[arg] for arg in (spec.bias, spec.mat1, spec.mat2))
+        if not all(isinstance(getattr(v, "struct_info", None), relax.TensorStructInfo) for v in (bias, lhs, rhs)):
+            raise UnsupportedGraphError("addmm requires tensor operands")
+        spec.validate_tensors(bias.struct_info, lhs.struct_info, rhs.struct_info)
+        product = self.block_builder.emit(relax.op.matmul(lhs, rhs, out_dtype="float32"))
+        # beta=0 ignores bias values entirely, including NaN and infinity.
+        return self.block_builder.emit(relax.op.add(bias, product)) if spec.use_bias else product
+
     def _matmul(self, node):
         if not has_default_matmul_output(node):
             raise UnsupportedGraphError("GEMM requires the default output dtype and a fresh output")
@@ -744,6 +754,10 @@ def fx_to_relax(
                 if module.weight is not None:
                     # The Dynamo/backend path lifts this weight before conversion.
                     raise UnsupportedGraphError("RMSNorm module weights must be passed as graph inputs before conversion")
+        if node.op == "call_method" and node.target == "addmm":
+            reason = addmm_partition_reason(node, inputs)
+            if reason is not None:
+                raise UnsupportedGraphError(reason)
         if node.op != "call_function":
             continue
         target = node.target
@@ -752,7 +766,7 @@ def fx_to_relax(
             raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
         if (isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket))
                 or base in FUNCTION_NAMES or base in ("t", "transpose")):
-            reason = native_function_reason(node, inputs if base in BAG_NAMES else None)
+            reason = native_function_reason(node, inputs if base in BAG_NAMES or base == "addmm" else None)
             if reason is not None:
                 raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
         if isinstance(target, torch._ops.OpOverload):

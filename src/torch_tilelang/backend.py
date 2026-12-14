@@ -21,7 +21,7 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, bmm_read_operands, example_value,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands, example_value,
     function_name, gelu_partition_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
@@ -82,7 +82,7 @@ _INPLACE_OPERATORS = frozenset(
     }
 )
 _PURE_TORCH_BOUNDARIES = frozenset({
-    torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu,
+    torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu, torch.addmm,
     torch.rms_norm, torch.nn.functional.rms_norm,
 })
 _PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh"})
@@ -237,6 +237,8 @@ class _SupportedOperators(OperatorSupportBase):
         ):
             return False
         if node.op == "call_method":
+            if node.target == "addmm":
+                return addmm_partition_reason(node, self.placeholders) is None
             if node.target in ("pow", "__pow__"):
                 return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
             return node.target in _METHOD_NAMES
