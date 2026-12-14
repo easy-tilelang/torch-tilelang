@@ -8,13 +8,14 @@ from tilelang import tvm
 from tvm.target import Target
 
 from ..config import DEFAULT_ASCEND_TARGET, GraphConfig
-from ..frontend import UnsupportedGraphError
+from ..errors import UnsupportedGraphError
 
 
-def gemm_dma_reason(a_shape, b_shape) -> str | None:
-    """Check GM-to-L1 copies for two dense 16-bit matrices in their physical layouts."""
-    # TileLang computes input row strides in signed 32-bit bytes.
-    if max(a_shape[-1], b_shape[-1]) * 2 > 2**31 - 1:
+def gemm_dma_reason(a_shape, b_shape, element_bytes: int) -> str | None:
+    """Check GM-to-L1 copies for dense, same-dtype inputs in their physical layouts."""
+    # TileLang converts the row stride to bytes in signed int32. The right
+    # operand's physical width is N for NN and K for NT, even for batched GEMM.
+    if max(a_shape[-1], b_shape[-1]) * element_bytes > 2**31 - 1:
         return "GEMM input row stride exceeds the signed 32-bit byte limit"
     if any(size % 16 for size in (*a_shape[-2:], *b_shape[-2:])):
         if tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is None:

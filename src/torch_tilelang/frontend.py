@@ -20,7 +20,8 @@ from .fx_ops import (
     FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt,
     function_name, gelu_argument_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
-    native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
+    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, rms_norm_args, rms_norm_argument_reason,
+    softmax_args, transpose_view_input,
 )
 from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
 from .gelu import gelu_exact_bf16
@@ -371,20 +372,12 @@ class _AscendFXImporter(TorchFXImporter):
     def _linear(self, node):
         # Keep live weights in Torch's [N, K] layout. The Ascend GEMM schedule
         # recognizes W[j, k] and can add a row bias in the same kernel.
-        def arg(index, name):
-            value = node.args[index] if index < len(node.args) else node.kwargs.get(name)
-            return self.env[value] if value is not None else None
-
-        x, weight, bias = arg(0, "input"), arg(1, "weight"), arg(2, "bias")
-        if (x.struct_info.ndim != 2 or weight.struct_info.ndim != 2
-                or x.struct_info.dtype != "float32" or weight.struct_info.dtype != "float32"
-                or (bias is not None and (bias.struct_info.ndim != 1 or bias.struct_info.dtype != "float32"))):
+        x, weight, bias = (self.env[arg] if arg is not None else None for arg in linear_args(node))
+        if not linear_uses_nt(x.struct_info, weight.struct_info, bias.struct_info if bias is not None else None):
             return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
 
         m, k = map(int, x.struct_info.shape.values)
-        n, weight_k = map(int, weight.struct_info.shape.values)
-        if k != weight_k or (bias is not None and int(bias.struct_info.shape.values[0]) != n):
-            return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+        n = int(weight.struct_info.shape[0])
 
         def linear_nt(a, w, b=None):
             axis = te.reduce_axis((0, k), name="k")
@@ -425,7 +418,7 @@ class _AscendFXImporter(TorchFXImporter):
                 raise UnsupportedGraphError(reason)
         if batched and output_dtype not in ("float16", "bfloat16", "float32"):
             raise UnsupportedGraphError("bmm requires matching fp16/bf16/fp32 matrices")
-        if (batched or (matrices and output_dtype == "float16")) and lhs_shape[-1] == 1:
+        if matmul_uses_multiply(name, lhs_shape, rhs_shape, output_dtype):
             # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
             # product. Initializing a Cube accumulator to zero can lose -0.
             return self.block_builder.emit(relax.op.multiply(lhs, rhs))

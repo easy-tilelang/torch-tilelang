@@ -172,6 +172,27 @@ def matmul_args(node: torch.fx.Node):
     return lhs, rhs
 
 
+def matmul_uses_multiply(name, lhs_shape, rhs_shape, dtype) -> bool:
+    """Only the signed-zero preserving, single-product lowering bypasses Cube."""
+    matrices = len(lhs_shape) == len(rhs_shape) == 2
+    fp16_mm = name in ("mm", "matmul") and matrices and str(dtype).removeprefix("torch.") == "float16"
+    return (name == "bmm" or fp16_mm) and lhs_shape[-1] == 1
+
+
+def linear_args(node: torch.fx.Node):
+    return tuple(node.args[i] if i < len(node.args) else node.kwargs.get(key) for i, key in enumerate(("input", "weight", "bias")))
+
+
+def linear_uses_nt(x, weight, bias) -> bool:
+    """The FP32 matrix path consumes the live [N, K] weight without a transpose."""
+    return (
+        x.ndim == weight.ndim == 2 and (bias is None or bias.ndim == 1)
+        and all(str(t.dtype).removeprefix("torch.") == "float32" for t in (x, weight, bias) if t is not None)
+        and int(x.shape[1]) == int(weight.shape[1])
+        and (bias is None or int(bias.shape[0]) == int(weight.shape[0]))
+    )
+
+
 def has_default_matmul_output(node: torch.fx.Node) -> bool:
     return len(node.args) <= 2 and node.kwargs.get("out_dtype") is None and node.kwargs.get("out") is None
 
@@ -309,6 +330,47 @@ def addmm_partition_reason(node, placeholders):
     except UnsupportedGraphError as error:
         return str(error)
     return None
+
+
+def _static_tensor(arg, placeholders):
+    value = example_value(arg, placeholders) if isinstance(arg, torch.fx.Node) else None
+    if isinstance(value, torch.Tensor) and all(type(d) is int for d in value.shape):
+        return value
+    return None
+
+
+def gemm_dma_inputs(node: torch.fx.Node, placeholders) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
+    """Resolve known physical matrix rows. The schedule rechecks the final TIR buffers."""
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name in GEMM_NAMES:
+        lhs, rhs = matmul_args(node)
+    elif name == "linear":
+        lhs, rhs, bias = linear_args(node)
+    elif name == "addmm":
+        try:
+            spec = AddmmSpec.bind(node)
+        except UnsupportedGraphError:
+            return None
+        lhs, rhs = spec.mat1, spec.mat2
+    else:
+        return None
+    a, b = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
+    rank = 3 if name in ("bmm", "bmm_nt") else 2
+    if a is None or b is None or a.ndim != rank or b.ndim != rank:
+        return None
+    if a.dtype != b.dtype or a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    if matmul_uses_multiply(name, a.shape, b.shape, a.dtype):
+        return None
+    b_shape = b.shape
+    if name == "linear":
+        bias_value = _static_tensor(bias, placeholders)
+        if bias is not None and bias_value is None:
+            return None
+        if not linear_uses_nt(a, b, bias_value):
+            # Generic Relax linear materializes the transposed weight first.
+            b_shape = (b.shape[1], b.shape[0])
+    return a.shape, b_shape, a.dtype.itemsize
 
 
 def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node | None:

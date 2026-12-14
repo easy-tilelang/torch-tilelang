@@ -8,7 +8,6 @@ import torch
 from torch import fx
 from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, insert_subgm
 
-from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
 from .fx_embedding_bag import BAG_SUM_TARGETS
 from .fx_ops import (
@@ -85,7 +84,7 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 or (node.op == "call_module" and getattr(submodules[target], "inplace", False))):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
-        return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
+        return support.input_reason(submodules, node) or "native operator outside the TileLang capability set"
     view = transpose_view_input(node)
     if (
         (not node.args and view is None and target not in BAG_SUM_TARGETS
@@ -132,10 +131,6 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             return reason
         if lhs.dtype not in (torch.float16, torch.bfloat16, torch.float32) or lhs.dtype != rhs.dtype:
             return "GEMM requires matching fp16/bf16/fp32 matrices"
-        if lhs.shape[-1] != 1 or (not batched and lhs.dtype != torch.float16):
-            reason = gemm_dma_reason(lhs.shape, rhs.shape)
-            if reason is not None:
-                return reason
     if name in _REDUCTIONS:
         x = inputs[0]
         if name == "softmax":

@@ -379,9 +379,23 @@ def test_gemm_rejects_bias_shorter_than_result_row():
     assert try_schedule_gemm(gemm_program(m=17, n=19, k=33, bias=True, bias_width=18)) is None
 
 
-@pytest.mark.parametrize("n,k", [(1, 2**30), (2**30, 1)], ids=["lhs-stride", "rhs-stride"])
-def test_gemm_rejects_input_dma_stride_overflow(n, k):
-    assert try_schedule_gemm(gemm_program(m=1, n=n, k=k)) is None
+@pytest.mark.parametrize("dtype,limit", [("float16", 2**30), ("bfloat16", 2**30), ("float32", 2**29)])
+@pytest.mark.parametrize("wide_k,transpose_b", [(True, False), (False, False), (True, True), (False, True)])
+def test_gemm_input_dma_stride_limit(dtype, limit, wide_k, transpose_b):
+    # At M=1 the element counts fit even when a row first reaches 2**31 bytes.
+    for width in (limit - 1, limit):
+        k, n = (width, 1) if wide_k else (1, width)
+        program = gemm_program(m=1, n=n, k=k, dtype=dtype, transpose_b=transpose_b)
+        # For NT, increasing N only adds rows to B. Its physical width stays K.
+        fits = width < limit or (transpose_b and not wide_k)
+        assert (try_schedule_gemm(program) is not None) == fits
+
+
+@pytest.mark.parametrize("n,k,nt", [(2, 2**29, False), (2, 2**29, True), (2**29, 2, False)])
+def test_gemm_input_dma_overflow_declines_full_dispatch(n, k, nt):
+    program = gemm_program(m=2, n=n, k=k, dtype="float32", transpose_b=nt)
+    with pytest.raises(UnsupportedScheduleError):
+        schedule_primfunc(program)
 
 
 def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):

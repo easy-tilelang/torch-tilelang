@@ -330,6 +330,8 @@ assert activated[2, 1].item() == 5
 - **专用 Softmax**：连续、零偏移的 BF16 `[B,M,128]` 沿末轴归一化且输出 BF16 时使用单内核。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
 - **reduction**：支持末轴及三维输入的中间轴，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
 - **gemm** 和 **batched_gemm** 共用 Cube 分块。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
+  - TileLang 在生成 GM 到 L1 的搬运指令时用有符号 32 位整数计算行跨度。每个稠密输入的物理末维乘以该输入的元素字节数必须小于 `2**31`。FP32 一行最多 536,870,911 个元素，FP16 和 BF16 最多 1,073,741,823 个元素。右矩阵以 `[K, N]` 存储时取 N，以 `[N, K]` 存储时取 K。批次数和 FP32 累加器不参与这项计算。
+  - 两种分区策略在布局已知时提前检查，超限的操作交给 PyTorch。调度器还会检查实际 TIR 输入缓冲区。收缩维度为 1 时，只有转换成逐元素乘法的 `bmm` 和二维 FP16 `mm/matmul` 跳过这项检查。[边界测试](../tests/unit/test_gemm_dma.py)
 
 基线各规则都不匹配时会产生 `UnsupportedScheduleError`。默认配置下该分区回退，严格模式传播错误。
 

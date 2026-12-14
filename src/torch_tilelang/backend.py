@@ -17,12 +17,13 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
+from .compat.tilelang import gemm_dma_reason
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands, example_value,
-    function_name, gelu_partition_reason, paired_index, paired_index_args,
+    function_name, gelu_partition_reason, gemm_dma_inputs, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
 )
@@ -186,7 +187,7 @@ class _SupportedOperators(OperatorSupportBase):
     def __init__(self, placeholders=None):
         self.placeholders = placeholders if placeholders is not None else {}
 
-    def view_input_reason(self, submodules, node):
+    def input_reason(self, submodules, node):
         source = transpose_view_input(node)
         for operand in node.all_input_nodes:
             value = example_value(operand, self.placeholders)
@@ -206,10 +207,13 @@ class _SupportedOperators(OperatorSupportBase):
                 return "Nonzero storage offset requires a read-only elementwise input"
             if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
                 return "Dense 2D transpose inputs require add or out-of-place ReLU"
+        dma = gemm_dma_inputs(node, self.placeholders)
+        if dma is not None:
+            return gemm_dma_reason(*dma)
         return None
 
     def is_node_supported(self, submodules, node: fx.Node) -> bool:
-        if self.view_input_reason(submodules, node) is not None:
+        if self.input_reason(submodules, node) is not None:
             return False
         if transpose_view_input(node) is not None:
             return True

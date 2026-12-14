@@ -473,7 +473,7 @@ def try_schedule_gemm(func, config=None):
     batch_shape = out_shape[:-2]
     if a_shape[:-2] != batch_shape or b_shape[:-2] != batch_shape or (batched and len(buffers) != 3):
         return None
-    if gemm_dma_reason(a_shape, b_shape) is not None:
+    if gemm_dma_reason(a_shape, b_shape, a.dtype.itemsize) is not None:
         return None
     m_size, k_size = a_shape[-2:]
     # The FX bmm converter emits a multiply for K=1 to preserve signed
