@@ -340,10 +340,15 @@ assert activated[2, 1].item() == 5
 调度成功后，兼容层调用 TileLang 编译接口。[compile_kernel](../src/torch_tilelang/compat/tilelang.py)
 
 ```python
+func = named_primfunc(func, config)
 tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])
 ```
 
 `out_idx=[]` 表示**输出缓冲由调用方提供**（Torch 负责分配）。
+
+编译前，`named_primfunc` 为调度后的 PrimFunc 设置 `global_symbol`。例如，msprof 中的 `relu_1234abcd_kernel` 包含算子语义、8 位十六进制 ID 和设备端后缀。ID 取 SHA-256 的前 32 位，输入包括去掉原符号的调度后 IR、解析后的 target 和 execution backend。FX 节点名、分区序号和调用次序不参与计算。短 ID 有碰撞可能，仅用于定位，编译缓存和内核复用仍使用各自的完整判据。
+
+首次执行后，读取 `run.graph_report.partitions`。每个分区的 `node_names` 和 `targets` 标识 FX 边界，`kernels` 按最终方案的启动顺序列出 `name`、`kernel_id`、`buffer_shapes` 和 `buffer_dtypes`。缓冲区按物理参数顺序排列，包含输出。融合、视图和重复调用都会影响对应关系，请按分区和启动顺序核对，避免把节点与内核逐项配对。回退到 Torch 的分区没有 TileLang 启动记录。
 
 #### 4.5.5 执行计划
 
@@ -399,7 +404,9 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 
 完整采集每方案每轮执行 64 次。调优缓存命中并通过数值校验后，MSPTI 先每轮采集 16 次。只有每个方案的轮间极差均不超过其中位数的 `max_regression`（默认 2%），且缓存方案每轮相对所有对照方案的降幅都超过 `min_speedup + max_regression`（默认 7%），才使用这批数据。否则丢弃短采样结果并重新完整采集。首次搜索和完整时间线始终使用 64 次。
 
-每轮降幅为 `1 - 候选时间 / 基线时间`。每轮都必须更快，降幅中位数至少为 `min_speedup`（默认 5%），最小降幅至少为 `min_speedup - max_regression`（默认 3%）。内核数量、执行顺序或单流归属无法核实时，框架保留基线。显式选择 `event` 或 `msprof` 时仍使用原有的设备和主机双重判定。
+每轮降幅为 `1 - 候选时间 / 基线时间`。每轮都必须更快，降幅中位数至少为 `min_speedup`（默认 5%），最小降幅至少为 `min_speedup - max_regression`（默认 3%）。内核数量、执行顺序或单流归属无法核实时，框架保留基线。
+
+显式选择 `event` 或 `msprof` 时，候选每轮设备耗时都必须低于基线，端到端耗时中位数的回退不得超过 `max_regression`。基线与候选的设备、端到端四组样本中，只要有一组的极差除以中位数超过 `max_regression`，就用最慢候选与最快基线比较设备耗时。其余情况比较设备耗时中位数。两种情况都要求降幅至少达到 `min_speedup`。报告中的 `speedup` 始终为两组设备耗时中位数之比。
 
 ### 4.6 阶段 5：执行
 

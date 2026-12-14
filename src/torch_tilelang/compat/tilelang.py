@@ -1,6 +1,7 @@
 """Resolve existing TileLang targets and use its shared compiler/cache."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
 
 import tilelang
@@ -64,8 +65,44 @@ def resolved_config(config: GraphConfig, context) -> GraphConfig:
     return replace(config, target=str(context.target), execution_backend=context.execution_backend.name)
 
 
+@dataclass(frozen=True)
+class KernelReport:
+    """One scheduled launch. Buffer metadata follows the physical kernel ABI."""
+
+    name: str
+    kernel_id: str
+    buffer_shapes: tuple[tuple[int, ...], ...]
+    buffer_dtypes: tuple[str, ...]
+
+
+def named_primfunc(func, config: GraphConfig):
+    """Use scheduled IR and the compilation target, independent of FX call sites."""
+    semantic = str(func.attrs.get("global_symbol", "main")) if func.attrs is not None else "main"
+    # Keep the symbol itself out of the digest. TileLang retains its full cache key.
+    ir = func.without_attr("global_symbol").script(show_meta=True)
+    payload = json.dumps([config.target, config.execution_backend, ir], separators=(",", ":"))
+    kernel_id = sha256(payload.encode()).hexdigest()[:8]
+    return func.with_attr("global_symbol", f"{semantic}_{kernel_id}")
+
+
+def describe_kernel(kernel) -> KernelReport | None:
+    # Injected compilers may return plain Python functions without a device symbol.
+    func = getattr(kernel, "prim_func", None)
+    if func is None or func.attrs is None or "global_symbol" not in func.attrs:
+        return None
+    symbol = str(func.attrs["global_symbol"])
+    buffers = [func.buffer_map[param] for param in func.params if param in func.buffer_map]
+    return KernelReport(
+        name=f"{symbol}_kernel",
+        kernel_id=symbol.rsplit("_", 1)[-1],
+        buffer_shapes=tuple(tuple(int(dim) for dim in buf.shape) for buf in buffers),
+        buffer_dtypes=tuple(str(buf.dtype) for buf in buffers),
+    )
+
+
 def compile_kernel(func, config: GraphConfig):
     """Compile a scheduled PrimFunc with caller-owned output buffers."""
+    func = named_primfunc(func, config)
     return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])
 
 

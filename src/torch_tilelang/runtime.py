@@ -27,6 +27,7 @@ from .layout import (
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
+    describe_kernel,
     resolve_graph_context as _resolve_graph_context,
     resolved_config as _resolved_config,
 )
@@ -272,7 +273,8 @@ class TorchGraphRunner:
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
         guards = GuardPlan(pending_kernels, len(self.input_specs))
-        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu), guards)
+        transposed_returns = _transposed_return_buffers(self.main, native=self._requires_npu)
+        variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns, guards)
         self._input_guards = guards.input_guards
         self.has_runtime_guards = guards.has_guards
         # Compile outside the FFI visitor callback: this preserves the Python
@@ -294,6 +296,13 @@ class TorchGraphRunner:
             compiled_kernels[name, transpose_indices] = kernel
             label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
             self.kernels[label] = kernel
+        # One compiled variant can be launched repeatedly. Keep plan order.
+        self._launches = tuple(compiled_kernels[key] for key in launches)
+
+    @property
+    def kernel_reports(self):
+        """Read ABI metadata only when the backend reports the selected plan."""
+        return tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
 
     def _build_execution_plan(self, kernels, transposed_returns, guards):
         """Resolve IR once into Python operations and integer value slots."""
@@ -304,6 +313,7 @@ class TorchGraphRunner:
         # retain their Torch layout through subsequent uses and tuple aliases.
         slot_layouts = {i: layout for i, layout in enumerate(self._input_layouts) if layout != _DENSE}
         variants = {}
+        launches = []
 
         def emit(reads, execute):
             destination = len(self.input_specs) + len(steps)
@@ -317,6 +327,7 @@ class TorchGraphRunner:
             transposed_outputs = tuple(i for i in range(len(specs)) if (expr, i) in transposed_returns)
             buffer_indices = transposed_inputs + tuple(len(inputs) + i for i in transposed_outputs)
             key = (expr.args[0].name_hint, buffer_indices)
+            launches.append(key)
             width = variants.get(key, 0)
             for layout in input_layouts:
                 if layout.alignment:
@@ -443,7 +454,7 @@ class TorchGraphRunner:
         self._execution_plan = tuple((destination, execute, tuple(releases[index]))
                                      for index, (destination, _, execute) in enumerate(steps))
         self._num_slots = len(self.input_specs) + len(steps)
-        return variants
+        return variants, launches
 
     def _check_device(self, device):
         if self._requires_npu and device.type != "npu":

@@ -17,7 +17,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-from .compat.tilelang import gemm_dma_reason
+from .compat.tilelang import KernelReport, gemm_dma_reason
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
@@ -30,7 +30,7 @@ from .fx_ops import (
 from .fx_reference import PartitionSources, record_collapse
 from .fx_views import materialize_views as _materialize_views
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
-from .ordered import NativeNodeReport, partition_in_order
+from .ordered import NativeNodeReport, partition_in_order, target_name
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,7 @@ class PartitionReport:
     execution_backend: str | None = None
     node_names: tuple[str, ...] = ()
     targets: tuple[str, ...] = ()
+    kernels: tuple[KernelReport, ...] = ()
 
 
 @dataclass
@@ -377,6 +378,7 @@ class _CompiledPartition(torch.nn.Module):
                 runner, fallback_reason = self._prepare(args)
                 self.report.kernel_count = getattr(runner, "kernel_count", 0)
                 self.report.compiled = self.report.kernel_count > 0
+                self.report.kernels = getattr(runner, "kernel_reports", ())
                 self.report.fallback_reason = fallback_reason
                 self.report.fusion_decision = getattr(runner, "fusion_decision", None)
                 self.report.target_backend = getattr(runner, "target_backend", None) or self.report.target_backend
@@ -577,6 +579,11 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 # No graph operation has run yet. Discard the entire rewrite
                 # if its original inputs and outputs cannot be reconstructed.
                 return _fallback(original, str(error))
+            if not ordered:
+                # Use the recovered FX operations before any many-to-one rewrites.
+                ops = [n for n in reference.graph.nodes if n.op.startswith("call_")]
+                status.node_names = tuple(n.name for n in ops)
+                status.targets = tuple(map(target_name, ops))
             partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))
 
         def run(*args):

@@ -212,6 +212,9 @@ def test_native_kernel_compiler_forwards_the_selected_execution_mode(monkeypatch
     output = torch.empty_like(x)
     kernel(x, y, output)
     torch.testing.assert_close(output, x + y)
+    symbol = str(seen[0][0].attrs["global_symbol"])
+    assert symbol.startswith("add_") and len(symbol) == len("add_") + 8
+    assert str(func.attrs["global_symbol"]) == "add"
     assert seen[0][1].module.name == target
     assert seen[0][1].execution_backend.name == execution
 
@@ -1449,6 +1452,7 @@ def test_compile_failure_reports_eager_fallback(monkeypatch):
     status = run.graph_report.partitions[0]
     assert not status.compiled and status.kernel_count == 0
     assert status.fallback_calls == 1
+    assert not status.kernels
     assert "unsupported schedule" in status.fallback_reason
 
 
@@ -2337,3 +2341,54 @@ def test_reshape_view_before_native_write_preserves_alias(monkeypatch):
     torch.testing.assert_close(actual, step(ref))
     assert actual[1].data_ptr() == x.data_ptr()
     assert run.graph_report.partitions[0].kernel_count == 1
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_kernel_symbols_describe_implementation_and_preserve_launch_order(monkeypatch, policy):
+    import json
+    from dataclasses import asdict
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from torch_tilelang.compat.tilelang import named_primfunc
+
+    def compiler(func, cfg):
+        kernel = _cpu_kernel_compiler(func, cfg)
+        kernel.prim_func = named_primfunc(func, cfg)
+        return kernel
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy), compiler=compiler)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.relu(x) + x))
+    ids = []
+    for size, dtype in [(4, torch.float32), (8, torch.float32), (4, torch.float16), (4, torch.float32)]:
+        x = torch.randn(2, size, dtype=dtype)
+        FakeTensorProp(gm).propagate(x)
+        run = backend(gm, (x,))
+        torch.testing.assert_close(run(x), gm(x))
+        report, = run.graph_report.partitions
+        assert report.node_names == ("relu", "add", "relu_1")
+        assert report.kernel_count == len(report.kernels) == 3
+        first, middle, last = report.kernels
+        assert first == last
+        assert middle.name == f"add_{middle.kernel_id}_kernel"
+        assert first.name == f"relu_{first.kernel_id}_kernel"
+        assert len(first.kernel_id) == 8
+        assert first.buffer_shapes == ((2, size), (2, size))
+        assert first.buffer_dtypes == (str(dtype).removeprefix("torch."),) * 2
+        ids.append(first.kernel_id)
+        json.dumps(asdict(run.graph_report))
+    assert ids[0] == ids[-1] and len(set(ids)) == 3
+
+
+def test_kernel_id_ignores_symbol_but_tracks_compilation_context():
+    from torch_tilelang.compat.tilelang import named_primfunc
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    func = fx_to_relax(gm, (torch.randn(2, 4),))["relu"]
+
+    def digest(symbol, target="ascend", execution="tvm_ffi"):
+        config = GraphConfig(target=target, execution_backend=execution)
+        named = named_primfunc(func.with_attr("global_symbol", symbol), config)
+        return str(named.attrs["global_symbol"]).removeprefix(symbol + "_")
+
+    original = digest("relu")
+    assert original == digest("other")
+    assert original != digest("relu", target="pto", execution="pto")

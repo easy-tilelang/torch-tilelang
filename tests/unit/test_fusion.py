@@ -95,7 +95,7 @@ def test_baseline_is_checked_against_torch_reference():
         select_fusion(lambda x: x - 1, lambda x: x - 1, [torch.ones(8)], _options(), reference=lambda x: x + 1)
 
 
-@pytest.mark.parametrize("failure", ["wall_regression", "noisy", "inconsistent", "small_gain"])
+@pytest.mark.parametrize("failure", ["wall_regression", "inconsistent", "small_gain"])
 def test_fusion_rejects_unreliable_or_regressing_measurements(failure):
     def baseline(x):
         return x + 1
@@ -112,8 +112,6 @@ def test_fusion_rejects_unreliable_or_regressing_measurements(failure):
             return 1.1 if failure == "wall_regression" and runner is candidate else 1.0
         if runner is baseline:
             return 1.0
-        if failure == "noisy":
-            return 0.7 if calls < 8 else 0.8
         if failure == "inconsistent":
             return 0.8 if calls < 8 else 1.1
         return 0.98 if failure == "small_gain" else 0.8
@@ -121,6 +119,69 @@ def test_fusion_rejects_unreliable_or_regressing_measurements(failure):
     selected = select_fusion(baseline, candidate, [torch.ones(8)], _options(), benchmark=benchmark)
     assert not selected.fusion_decision.accepted
     assert selected.runner is baseline
+
+
+def _select_with_timings(base_device, fused_device, base_wall=(1., 1., 1.), fused_wall=(1., 1., 1.), *, timer="event"):
+    def baseline(x):
+        return x + 1
+
+    def candidate(x):
+        return x + 1
+
+    samples = {
+        (baseline, timer): iter(base_device),
+        (candidate, timer): iter(fused_device),
+        (baseline, "wall"): iter(base_wall),
+        (candidate, "wall"): iter(fused_wall),
+    }
+
+    def benchmark(runner, inputs, device, backend):
+        return next(samples[runner, backend])
+
+    config = _options()
+    config.benchmark_backend = timer
+    selected = select_fusion(baseline, candidate, [torch.ones(8)], config, benchmark=benchmark)
+    assert selected.runner is (candidate if selected.fusion_decision.accepted else baseline)
+    return selected.fusion_decision
+
+
+def test_dlrm_embedding_bag_msprof_replay():
+    # Three paired measurements in ms, including a slower second candidate wall sample.
+    base_device = (0.04740048318042814, 0.047373929292929294, 0.061120910662824206)
+    fused_device = (0.004011528662420382, 0.0040069699999999995, 0.004650492957746479)
+    result = _select_with_timings(
+        base_device, fused_device,
+        (0.11287000961601734, 0.07293903036043048, 0.0775560038164258),
+        (0.057725992519408464, 0.09801698615774512, 0.0489029916934669), timer="msprof",
+    )
+    assert result.accepted and "conservative" in result.reason
+    assert result.baseline_device_ms == base_device
+    assert result.candidate_device_ms == fused_device
+    assert result.speedup == pytest.approx(base_device[0] / fused_device[0])
+
+
+@pytest.mark.parametrize("candidate, accepted", [((0.7, 0.7, 0.8), True), ((0.7, 0.7, 0.96), False)])
+def test_noisy_candidate_requires_worst_case_gain(candidate, accepted):
+    result = _select_with_timings((1, 1, 1), candidate)
+    assert result.accepted is accepted
+    assert "conservative" in result.reason
+
+
+def test_wall_variability_alone_requires_conservative_gain():
+    result = _select_with_timings((99, 100, 101), (94, 95, 95), fused_wall=(1, 1, 1.2))
+    assert not result.accepted and "conservative" in result.reason
+
+
+def test_inclusive_spread_gain_and_wall_limits():
+    result = _select_with_timings((99, 100, 101), (94, 95, 95), fused_wall=(1.02,) * 3)
+    assert result.accepted and "conservative" not in result.reason
+    result = _select_with_timings((100, 110, 120), (90, 94, 95), fused_wall=(1.02,) * 3)
+    assert result.accepted and "conservative" in result.reason
+
+
+def test_noisy_gain_still_rejects_wall_regression():
+    result = _select_with_timings((1, 2, 3), (0.5,) * 3, fused_wall=(1., 1.021, 1.1))
+    assert not result.accepted and result.reason == "end-to-end graph regression"
 
 
 def test_device_failures_are_not_converted_into_eager_fallback():

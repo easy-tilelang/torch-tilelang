@@ -254,6 +254,34 @@ def _kernel_decision(base, candidate, config):
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
 
 
+def _device_wall_decision(evidence, config):
+    """Apply the event/msprof policy after validating all paired samples."""
+    baseline_device = evidence["baseline_device_ms"]
+    candidate_device = evidence["candidate_device_ms"]
+    baseline_wall = evidence["baseline_wall_ms"]
+    candidate_wall = evidence["candidate_wall_ms"]
+    # A noisy median must not override inconsistent paired results.
+    if any(candidate >= base for base, candidate in zip(baseline_device, candidate_device)):
+        return FusionDecision(False, "device speedup is not repeatable", **evidence)
+    limit = getattr(config, "max_regression", 0.02)
+    # With noisy device or wall samples, require separation even across rounds.
+    conservative = any(
+        (max(samples) - min(samples)) / statistics.median(samples) > limit
+        for samples in evidence.values()
+    )
+    base_time = min(baseline_device) if conservative else statistics.median(baseline_device)
+    candidate_time = max(candidate_device) if conservative else statistics.median(candidate_device)
+    if candidate_time > base_time * (1 - getattr(config, "min_speedup", 0.05)):
+        reason = ("conservative device improvement is below the configured threshold" if conservative
+                  else "device improvement is below the configured threshold")
+        return FusionDecision(False, reason, **evidence)
+    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + limit):
+        return FusionDecision(False, "end-to-end graph regression", **evidence)
+    reason = ("correct with conservative device improvement despite timing variability" if conservative
+              else "correct with repeatable device and graph timing")
+    return FusionDecision(True, reason, **evidence)
+
+
 class KernelComparison:
     """Resolve a validated first-stage candidate on the same trace as later trials."""
 
@@ -354,23 +382,8 @@ def select_fusion(
                         return SelectedRunner(baseline, FusionDecision(False, "invalid or missing timing sample"))
                     values[f"{name}_{boundary}_ms"].append(float(value))
     evidence = {key: tuple(samples) for key, samples in values.items()}
-    baseline_device = values["baseline_device_ms"]
-    candidate_device = values["candidate_device_ms"]
     if backend == "kernel":
-        decision = _kernel_decision(tuple(baseline_device), tuple(candidate_device), config)
-        return SelectedRunner(candidate if decision.accepted else baseline, decision)
-    baseline_wall = values["baseline_wall_ms"]
-    candidate_wall = values["candidate_wall_ms"]
-    # A noisy median must not override inconsistent paired results.
-    if any(candidate >= base for base, candidate in zip(baseline_device, candidate_device)):
-        return SelectedRunner(baseline, FusionDecision(False, "device speedup is not repeatable", **evidence))
-    noise_limit = getattr(config, "max_regression", 0.02)
-    for samples in values.values():
-        if (max(samples) - min(samples)) / statistics.median(samples) > noise_limit:
-            return SelectedRunner(baseline, FusionDecision(False, "timing variability exceeds the acceptance boundary", **evidence))
-    improvement = 1 - statistics.median(candidate_device) / statistics.median(baseline_device)
-    if improvement < getattr(config, "min_speedup", 0.05):
-        return SelectedRunner(baseline, FusionDecision(False, "device improvement is below the configured threshold", **evidence))
-    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + noise_limit):
-        return SelectedRunner(baseline, FusionDecision(False, "end-to-end graph regression", **evidence))
-    return SelectedRunner(candidate, FusionDecision(True, "correct with repeatable device and graph timing", **evidence))
+        decision = _kernel_decision(evidence["baseline_device_ms"], evidence["candidate_device_ms"], config)
+    else:
+        decision = _device_wall_decision(evidence, config)
+    return SelectedRunner(candidate if decision.accepted else baseline, decision)
