@@ -10,13 +10,14 @@ import logging
 from torch import fx
 from tvm import relax
 
-from .autotune import LoweredPlan, Schedule, group_width, schedule_module, tune
+from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig
 from .horizontal import vector_core_budget
 from .frontend import BAG_RULE, fx_to_relax
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
 from .fx_ops import bmm_nt, paired_index_args
 from .runtime import KernelPool, build_runner
+from .schedules.ascend.embedding_bag import bag_vector_width
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,11 @@ class Rewrite:
     attribute: str
     label: Callable[[int], str]
     horizontal: bool = False
+    vector_width: VectorWidth | None = None
+
+
+def _horizontal_rules(plan):
+    return {rule.attribute: rule.vector_width for rule in plan if rule.horizontal}
 
 
 def _has_indexed_dot(nodes):
@@ -38,7 +44,8 @@ def _has_indexed_dot(nodes):
 
 
 REWRITES = (
-    Rewrite("fuse_bags", BAG_RULE.applicable, "tl.bag_group", lambda size: f"grouped_embedding_bag({size})", horizontal=True),
+    Rewrite("fuse_bags", BAG_RULE.applicable, "tl.bag_group", lambda size: f"grouped_embedding_bag({size})",
+            horizontal=True, vector_width=bag_vector_width),
     Rewrite("fuse_gather", _has_indexed_dot, "tl.indexed_dot", lambda _: "indexed_dot"),
 )
 
@@ -74,7 +81,7 @@ def _rewrite_graph(original):
 
 def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool=None, defer=False):
     options = {rule.option: True for rule in plan}
-    horizontal = [rule.attribute for rule in plan if rule.horizontal]
+    horizontal = _horizontal_rules(plan)
     if horizontal:
         configured = getattr(config, "num_cores", GraphConfig.num_cores)
         cores = vector_core_budget(args[0].device, configured)
@@ -124,7 +131,7 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
     attempts = []
     pool = pool or KernelPool()
     for plan in plans:
-        horizontal = tuple(rule.attribute for rule in plan if rule.horizontal)
+        horizontal = _horizontal_rules(plan)
         enabled = (horizontal and config is not None and config.horizontal_autotune
                    and config.benchmark_backend == "kernel" and args[0].device.type == "npu")
         try:
@@ -141,7 +148,8 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
         if isinstance(candidate, LoweredPlan):
             width = group_width(candidate.mod, horizontal)
             cores = vector_core_budget(args[0].device, candidate.config.num_cores)
-            default = Schedule(width, cores, candidate.config.threads)
+            lanes = group_vector_width(candidate.mod, horizontal, candidate.config.vector_width)
+            default = Schedule(width, cores, candidate.config.threads, lanes)
 
             def compile_variant(schedule):
                 if schedule == default:

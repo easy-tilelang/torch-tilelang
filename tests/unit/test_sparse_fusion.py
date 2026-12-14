@@ -125,3 +125,35 @@ def test_each_simt_function_captures_only_one_bag():
 
     tirx.stmt_functor.post_order_visit(func.body, inspect_vf)
     assert captures == [4] * 9
+
+
+@pytest.mark.parametrize("dims,requested,expected", [
+    ((16, 8), 0, 2), ((16, 7), 4, 1), ((3, 5), 0, 0), ((16, 8), 1, 0),
+])
+def test_grouped_bag_vectorization_per_table(dims, requested, expected):
+    from tvm import tirx
+    from torch_tilelang import GraphConfig
+    from torch_tilelang.autotune import Schedule, schedule_module
+    from torch_tilelang.schedules.ascend import schedule_primfunc
+    from torch_tilelang.schedules.ascend.embedding_bag import bag_vector_width
+
+    gm, inputs = _bag_graph([False, False])
+    inputs[2:] = [torch.randn(20, dim) for dim in dims]
+    mod = fx_to_relax(gm, inputs, fuse_bags=True)
+    assert bag_vector_width(mod["grouped_embedding_bag"], requested) == (4 if expected else 1)
+
+    def vector_loops(module):
+        func = schedule_primfunc(module["grouped_embedding_bag"], GraphConfig(vector_width=requested))
+        loops = []
+
+        def record(node):
+            if isinstance(node, tirx.For) and node.kind == tirx.ForKind.VECTORIZED:
+                loops.append(int(node.extent))
+
+        tirx.stmt_functor.post_order_visit(func.body, record)
+        return loops
+
+    # One contiguous load and one store per vectorized table.
+    assert vector_loops(mod) == [4, 4] * expected
+    scalar = schedule_module(mod, {"tl.bag_group": bag_vector_width}, Schedule(2, 32, 128, 1))
+    assert not vector_loops(scalar)

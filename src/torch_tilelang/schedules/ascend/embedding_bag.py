@@ -64,18 +64,18 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     row = linear // dim
     column = linear % dim
 
-    body_stmt, acc = _bag_body(indices, offsets, weight, output, row, column, include_last)
+    body_stmt, allocations = _bag_body(indices, offsets, weight, output, row, column, include_last)
     guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), body_stmt, None)
     body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
     body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=[acc])
+    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
 
     from .operators import _finish
 
     return _finish(scheduled, func, "embedding_bag")
 
 
-def _bag_body(indices, offsets, weight, output, row, column, include_last):
+def _bag_body(indices, offsets, weight, output, row, column, include_last, lanes=1):
     batch = int(output.shape[0])
     total = int(indices.shape[0])
     offset_dtype = str(offsets.dtype)
@@ -90,19 +90,44 @@ def _bag_body(indices, offsets, weight, output, row, column, include_last):
     bag = tirx.Var("eb_k", "int32")
     position = tirx.min(start + tirx.Cast(offset_dtype, bag), tirx.const(total - 1, offset_dtype))
     source_row = tirx.BufferLoad(indices, [position])
-    term = tirx.BufferLoad(weight, [source_row, column])
+    acc = tirx.decl_buffer((lanes,), output.dtype, name="eb_acc", scope="local")
+    zero = tirx.const(0, output.dtype)
+    if lanes == 1:
+        init = tirx.BufferStore(acc, zero, [0])
+        update = tirx.BufferStore(acc, acc[0] + weight[source_row, column], [0])
+        store = tirx.BufferStore(output, acc[0], [row, column])
+        allocations = [acc]
+    else:
+        # Load one index per bag step. Only the contiguous transfers are
+        # vectorized, keeping the original order and dtype of each reduction.
+        index = tirx.decl_buffer((1,), indices.dtype, name="eb_index", scope="local")
+        values = tirx.decl_buffer((lanes,), weight.dtype, name="eb_values", scope="local")
 
-    acc = tirx.decl_buffer((1,), output.dtype, name="eb_acc", scope="local")
-    accumulate = tirx.For(
-        bag, 0, length, tirx.ForKind.SERIAL,
-        tirx.BufferStore(acc, tirx.Add(tirx.BufferLoad(acc, [0]), term), [0]),
-    )
-    body_stmt = tirx.SeqStmt([
-        tirx.BufferStore(acc, tirx.const(0, output.dtype), [0]),
-        accumulate,
-        tirx.BufferStore(output, tirx.BufferLoad(acc, [0]), [row, column]),
-    ])
-    return body_stmt, acc
+        def loop(body, kind=tirx.ForKind.SERIAL):
+            lane = tirx.Var("lane", "int32")
+            return tirx.For(lane, 0, lanes, kind, body(lane))
+
+        init = loop(lambda j: tirx.BufferStore(acc, zero, [j]))
+        update = tirx.SeqStmt([
+            tirx.BufferStore(index, source_row, [0]),
+            loop(lambda j: tirx.BufferStore(values, weight[index[0], column + j], [j]), tirx.ForKind.VECTORIZED),
+            loop(lambda j: tirx.BufferStore(acc, acc[j] + values[j], [j])),
+        ])
+        store = loop(lambda j: tirx.BufferStore(output, acc[j], [row, column + j]), tirx.ForKind.VECTORIZED)
+        allocations = [acc, index, values]
+    accumulate = tirx.For(bag, 0, length, tirx.ForKind.SERIAL, update)
+    return tirx.SeqStmt([init, accumulate, store]), allocations
+
+
+def _lanes(output, requested):
+    # A full vector must fit inside a single, naturally aligned table row.
+    return 4 if requested != 1 and int(output.shape[1]) % 4 == 0 else 1
+
+
+def bag_vector_width(func, requested):
+    """Return the maximum legal lane count across this group's output buffers."""
+    count = int(func.attrs["tl.bag_group"])
+    return max(_lanes(func.buffer_map[p], requested) for p in func.params[-count:])
 
 
 def try_schedule_grouped_bags(func, config):
@@ -125,22 +150,26 @@ def try_schedule_grouped_bags(func, config):
     if cores < 1 or not 0 < threads <= 1024:
         raise ValueError("Grouped bags need positive num_cores and 1..1024 threads")
     core = tirx.Var("core", "int32")
-    sizes = [math.prod(map(int, b.shape)) for b in outputs]
+    requested = getattr(config, "vector_width", 0)
+    widths = [_lanes(b, requested) for b in outputs]
+    sizes = [math.prod(map(int, b.shape)) // lanes for b, lanes in zip(outputs, widths)]
     ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
     branches = []
     for i, (size, span) in enumerate(zip(sizes, ranges)):
         indices, offsets, weight = inputs[3 * i:3 * i + 3]
         output = outputs[i]
-        dim = int(output.shape[1])
+        lanes = widths[i]
+        chunks = int(output.shape[1]) // lanes
         thread = tirx.Var(f"thread_{i}", "int32")
         step = tirx.Var(f"step_{i}", "int32")
         linear = (tirx.Cast("int64", step) * len(span) + (core - span.start)) * threads + thread
-        store, acc = _bag_body(indices, offsets, weight, output, linear // dim, linear % dim, False)
+        store, allocations = _bag_body(indices, offsets, weight, output, linear // chunks,
+                                       (linear % chunks) * lanes, False, lanes)
         loop = tirx.For(step, 0, math.ceil(size / (threads * len(span))), tirx.ForKind.SERIAL,
                         tirx.IfThenElse(linear < size, store, None))
         # Dispatch before entering SIMT. Each VF captures only one table's
         # buffers, independent of the number of tables in the launch.
-        vf = make_simt_vf(loop, thread, threads, [acc], i)
+        vf = make_simt_vf(loop, thread, threads, allocations, i)
         branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))
     scheduled = make_core_kernel(func, tirx.SeqStmt(branches), core, max(span.stop for span in ranges))
     return _finish(scheduled, func, "grouped_embedding_bag")

@@ -1,6 +1,7 @@
 """Cross-process storage for measured schedule parameters, never executable objects."""
 
 from contextlib import closing, contextmanager
+import json
 import logging
 import os
 from pathlib import Path
@@ -23,8 +24,8 @@ def cache_path():
 def _database(path):
     path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
     with closing(sqlite3.connect(path, timeout=0.2)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS schedules (
-            key TEXT PRIMARY KEY, width INTEGER, cores INTEGER, threads INTEGER, updated INTEGER
+        db.execute("""CREATE TABLE IF NOT EXISTS schedule_params (
+            key TEXT PRIMARY KEY, params TEXT NOT NULL, updated INTEGER
         )""")
         yield db
 
@@ -32,8 +33,10 @@ def _database(path):
 def lookup(path, key):
     try:
         with _database(path) as db:
-            return db.execute("SELECT width, cores, threads FROM schedules WHERE key=?", (key,)).fetchone()
-    except (OSError, sqlite3.Error):
+            row = db.execute("SELECT params FROM schedule_params WHERE key=?", (key,)).fetchone()
+        values = json.loads(row[0]) if row else None
+        return tuple(values) if isinstance(values, list) else None
+    except (OSError, sqlite3.Error, ValueError, TypeError):
         logger.debug("Schedule cache unavailable", exc_info=True)
         return None
 
@@ -41,8 +44,8 @@ def lookup(path, key):
 def store(path, key, values):
     try:
         with _database(path) as db:
-            db.execute("INSERT OR REPLACE INTO schedules VALUES (?, ?, ?, ?, ?)", (key, *values, time.time_ns()))
-            db.execute("DELETE FROM schedules WHERE key IN (SELECT key FROM schedules ORDER BY updated DESC LIMIT -1 OFFSET ?)",
+            db.execute("INSERT OR REPLACE INTO schedule_params VALUES (?, ?, ?)", (key, json.dumps(values), time.time_ns()))
+            db.execute("DELETE FROM schedule_params WHERE key IN (SELECT key FROM schedule_params ORDER BY updated DESC LIMIT -1 OFFSET ?)",
                        (_LIMIT,))
     except (OSError, sqlite3.Error):
         logger.debug("Cannot persist schedule", exc_info=True)
@@ -51,6 +54,6 @@ def store(path, key, values):
 def discard(path, key, values):
     try:
         with _database(path) as db:
-            db.execute("DELETE FROM schedules WHERE key=? AND width=? AND cores=? AND threads=?", (key, *values))
+            db.execute("DELETE FROM schedule_params WHERE key=? AND params=?", (key, json.dumps(values)))
     except (OSError, sqlite3.Error):
         logger.debug("Cannot invalidate schedule", exc_info=True)

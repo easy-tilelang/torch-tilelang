@@ -110,7 +110,22 @@ def test_disk_hit_revalidates_and_replaces_stale_or_invalid_choice(tmp_path, mon
     assert "search" in run()
     assert "disk cache hit" in run()
     assert "search" in run()
-    schedule_cache.store(path, "test-graph", (4, 16, 99999))
+    schedule_cache.store(path, "test-graph", (4, 16, 99999, 1))
     assert "search" in run()
-    assert schedule_cache.lookup(path, "test-graph") == (4, 16, 128)
-    assert calls == [6, 2, 2, 6, 6]
+    assert schedule_cache.lookup(path, "test-graph") == (4, 16, 128, 0)
+    schedule_cache.store(path, "test-graph", (4, 16, 128, 0, 99))
+    assert "search" in run()
+    assert calls == [6, 2, 2, 6, 6, 6]
+
+
+def test_vector_choice_coexists_with_old_schedule_schema(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "existing.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE schedules (key TEXT PRIMARY KEY, width, cores, threads, updated)")
+        db.execute("INSERT INTO schedules VALUES ('old', 4, 32, 128, 0)")
+    assert schedule_cache.lookup(path, "old") is None
+    schedule_cache.store(path, "new", (4, 32, 128, 4))
+    schedule_cache.discard(path, "new", (4, 32, 128, 1))
+    assert schedule_cache.lookup(path, "new") == (4, 32, 128, 4)

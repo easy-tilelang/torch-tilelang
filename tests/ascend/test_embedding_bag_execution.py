@@ -55,3 +55,28 @@ def test_native_embedding_bag_preserves_values_and_weights(model):
             w.mul_(2)
     (report,) = reports
     assert not report.partitions
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
+    from torch_tilelang import build_runner, fx_to_relax
+
+    def model(ids, offsets, a, b):
+        return tuple(torch.nn.functional.embedding_bag(ids, w, offsets, mode="sum") for w in (a, b))
+
+    gm = torch.fx.symbolic_trace(model)
+    ids = torch.tensor([7, 0, 0, 3, 4, 1], dtype=torch.int32, device="npu")
+    offsets = torch.tensor([0, 0, 2, 5, 6], dtype=torch.int32, device="npu")
+    # Exact small integers isolate indexing errors from accumulation rounding.
+    tables = [torch.randint(-4, 5, (8, dim), device="npu").to(dtype) for dim in (12, 7)]
+    args = (ids, offsets, *tables)
+    mod = fx_to_relax(gm, args, fuse_bags=True)
+    runner = build_runner(mod, _config("ascend", "tvm_ffi", vector_width=4))
+    # Only FP32 is eligible for grouping in the FX importer. Low precision
+    # must still execute both original calls when vector width is requested.
+    assert runner.kernel_count == (1 if dtype == torch.float32 else 2)
+    torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
+    offsets.copy_(torch.tensor([0, 1, 4, 4, 4], dtype=offsets.dtype, device="npu"))
+    ids.fill_(2)
+    torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)

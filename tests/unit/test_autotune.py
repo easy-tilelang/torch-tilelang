@@ -34,7 +34,7 @@ def test_only_horizontal_functions_get_overrides():
 
     args = (torch.arange(4), torch.arange(4), torch.randn(5, 4), torch.randn(5, 4))
     mod = fx_to_relax(torch.fx.symbolic_trace(model), args, fuse_bags=True)
-    tuned = at.schedule_module(mod, ("tl.bag_group",), at.Schedule(2, 1, 64))
+    tuned = at.schedule_module(mod, {"tl.bag_group": None}, at.Schedule(2, 1, 64))
     assert tuned["grouped_embedding_bag"].attrs["tl.horizontal_threads"] == 64
     assert not mod["grouped_embedding_bag"].attrs.get("tl.horizontal_threads")
     assert all(not f.attrs or not f.attrs.get("tl.horizontal_cores") for gv, f in tuned.functions.items()
@@ -151,7 +151,7 @@ def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch
         return [(10,)*3, (8,)*3, (7,)*3]
 
     monkeypatch.setattr(at, "_key", lambda *_: "cache-hit")
-    monkeypatch.setattr(at.schedule_cache, "lookup", lambda *_: (3, 16, 128))
+    monkeypatch.setattr(at.schedule_cache, "lookup", lambda *_: (3, 16, 128, 0))
     monkeypatch.setattr(at.schedule_cache, "cache_path", lambda: "test")
     monkeypatch.setattr(at, "measure_kernel_plans", profile)
     monkeypatch.setattr(at, "validate_runner", lambda runner, *args, **kw: checked.append(runner))
@@ -234,3 +234,42 @@ def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatc
     compiled.clear()
     assert "disk cache hit chose w3" in run()
     assert compiled == [3]
+
+
+def test_bag_search_covers_scalar_and_vector_threads_and_respects_pinned_width():
+    default = at.Schedule(4, 32, 128, 4)
+    choices = list(at.search_space(default))
+    assert choices[0] == default
+    assert len(choices) == len(set(choices)) == 9
+    for lanes in (1, 4):
+        for threads in (64, 128, 256):
+            assert at.Schedule(4, 32, threads, lanes) in choices
+    assert at.Schedule(4, 16, 128, 4) in choices
+    assert all(s.vector_width == 4 for s in at.search_space(default, auto_vector=False))
+    assert all(s.vector_width == 1 for s in at.search_space(at.Schedule(4, 32, 128, 1)))
+
+
+def test_horizontal_rules_isolate_vector_capabilities_in_one_plan():
+    from tilelang import tvm
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    mod = fx_to_relax(gm, (torch.ones(4),))
+    func = mod["relu"]
+    mod["wide"] = func.with_attr("test.wide", 2)
+    mod["narrow"] = func.with_attr("test.narrow", 3)
+    mod["plain"] = func.with_attr("test.plain", 2)
+    rules = {
+        "test.wide": lambda f, requested: requested or 4,
+        "test.narrow": lambda f, requested: 1,
+        "test.plain": None,
+    }
+    assert at.group_vector_width(mod, rules, 0) == 4
+    assert at.group_vector_width(mod, rules, 1) == 1
+    assert at.group_vector_width(mod, {"test.plain": None}, 0) == 0
+    tuned = at.schedule_module(mod, rules, at.Schedule(3, 16, 64, 4))
+    assert tuned["wide"].attrs["tl.horizontal_vector_width"] == 4
+    assert tuned["narrow"].attrs["tl.horizontal_vector_width"] == 1
+    assert tuned["plain"].attrs["tl.horizontal_threads"] == 64
+    assert "tl.horizontal_vector_width" not in tuned["plain"].attrs
+    assert tvm.ir.structural_equal(tuned["relu"], func)
+    assert "tl.horizontal_threads" not in mod["wide"].attrs

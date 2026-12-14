@@ -22,8 +22,10 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     try_schedule rules return None. Errors from a matching rule propagate.
     """
     if func.attrs is not None and func.attrs.get("tl.horizontal_threads"):
+        config = config or GraphConfig()
         config = replace(
-            config or GraphConfig(), threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"])
+            config, threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"]),
+            vector_width=int(func.attrs.get("tl.horizontal_vector_width", config.vector_width)),
         )
     # Explicit rewrite markers restrict dispatch. An invalid marked program
     # must not fall through to a different family based on its buffer shapes.

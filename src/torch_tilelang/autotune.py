@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, astuple, dataclass, replace
 import json
 import sys
@@ -35,12 +36,20 @@ class Schedule:
     width: int
     cores: int
     threads: int
+    vector_width: int = 0
 
     def __str__(self):
-        return f"w{self.width}/c{self.cores}/t{self.threads}"
+        suffix = f"/v{self.vector_width}" if self.vector_width else ""
+        return f"w{self.width}/c{self.cores}/t{self.threads}{suffix}"
 
 
-def search_space(default):
+def _thread_variants(default):
+    for threads in (default.threads // 2, default.threads * 2):
+        if 32 <= threads <= 1024 and threads % 32 == 0:
+            yield replace(default, threads=threads)
+
+
+def _base_schedules(default):
     """Vary one axis at a time to bound compilation cost across operator families."""
     yield default
     if default.width > 2:
@@ -48,9 +57,18 @@ def search_space(default):
     # Limit the grid below the group width to test sharing cores across calls.
     if default.width > 1:
         yield replace(default, cores=max(1, default.width // 2))
-    for threads in (default.threads // 2, default.threads * 2):
-        if 32 <= threads <= 1024 and threads % 32 == 0:
-            yield replace(default, threads=threads)
+    yield from _thread_variants(default)
+
+
+def search_space(default, *, auto_vector=True):
+    """Cover scalar/thread interactions without multiplying all search axes."""
+    yield from _base_schedules(default)
+    if default.vector_width > 1 and auto_vector:
+        if default.cores >= 2 * default.width:
+            yield replace(default, cores=default.cores // 2)
+        scalar = replace(default, vector_width=1)
+        yield scalar
+        yield from _thread_variants(scalar)
 
 
 def _recovery_schedules(default):
@@ -69,11 +87,31 @@ def group_width(mod, attributes):
     ), default=0)
 
 
-def schedule_module(mod, attributes, schedule):
-    """Attach overrides only to participating PrimFuncs, preserving other kernels."""
+# Each opted-in rule owns the legality check for its own PrimFunc ABI.
+VectorWidth = Callable[[tvm.tirx.PrimFunc, int], int]
+HorizontalRules = Mapping[str, VectorWidth | None]
+
+
+def group_vector_width(mod, rules: HorizontalRules, requested):
+    """Return zero for plans with no vector-aware horizontal rules."""
+    return max((
+        resolve(func, requested)
+        for func in mod.functions.values() if func.attrs is not None
+        for attr, resolve in rules.items() if resolve is not None and func.attrs.get(attr)
+    ), default=0)
+
+
+def schedule_module(mod, rules: HorizontalRules, schedule):
+    """Apply the shared resource budget and each operator's legal lane count."""
     def annotate(func):
-        if func.attrs is not None and any(func.attrs.get(attr) for attr in attributes):
-            return func.with_attr({"tl.horizontal_cores": schedule.cores, "tl.horizontal_threads": schedule.threads})
+        if func.attrs is None:
+            return func
+        for attr, resolve in rules.items():
+            if func.attrs.get(attr):
+                overrides = {"tl.horizontal_cores": schedule.cores, "tl.horizontal_threads": schedule.threads}
+                if resolve is not None and schedule.vector_width:
+                    overrides["tl.horizontal_vector_width"] = resolve(func, schedule.vector_width)
+                return func.with_attr(overrides)
         return func
 
     return tvm.IRModule({gv: annotate(func) for gv, func in mod.functions.items()}, attrs=mod.attrs)
@@ -86,7 +124,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 5
+_CACHE_VERSION = 7
 
 
 def _key(runner, args, config, default):
@@ -133,7 +171,7 @@ def _clear_cache_win(samples, config):
 
 
 def tune(baseline, initial, labels, args, config, reference, default, compile_variant, *, comparison=None):
-    regular = tuple(search_space(default))
+    regular = tuple(search_space(default, auto_vector=config.vector_width == 0))
     schedules = (*regular, *_recovery_schedules(default))
     path = schedule_cache.cache_path() if args[0].device.type == "npu" else None
     digest = _key(initial, args, config, default)
@@ -143,8 +181,8 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
     source = "memory"
     if cached is None and path is not None:
         values = schedule_cache.lookup(path, digest)
-        if values and all(type(v) is int for v in values) and Schedule(*values) in schedules:
-            cached = Schedule(*values)
+        if values and all(type(v) is int for v in values):
+            cached = next((choice for choice in schedules if astuple(choice) == values), None)
             source = "disk"
     if comparison is None:
         validate_runner(baseline, reference, args, config=config)
