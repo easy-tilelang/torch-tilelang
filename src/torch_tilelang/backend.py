@@ -349,7 +349,7 @@ class _CompiledPartition(torch.nn.Module):
                 if self.config.benchmark_backend == "kernel" and args[0].device.type == "npu":
                     selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
                     try:
-                        validate_runner(candidate, self.original, args, config=self.config, check_aliases=baseline.has_transpose_views)
+                        validate_runner(candidate, self.original, args, config=self.config)
                     except GraphValidationError as error:
                         selected.fusion_decision = FusionDecision(False, str(error))
                     else:

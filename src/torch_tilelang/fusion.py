@@ -177,11 +177,13 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None, check_aliases: bool = False) -> None:
+def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None, check_aliases: bool = True) -> None:
     """Check a pure inference runner on real inputs, before accepting it.
 
     Runtime/device errors intentionally escape. Only numerical or output-contract
     mismatches become GraphValidationError, which permits a safe eager fallback.
+    The legacy check_aliases keyword is accepted for compatibility. Output
+    storage and layout are always checked, even when a caller passes False.
     """
     with torch.no_grad():
         # Run guarded plans first so invalid initial indices raise before
@@ -190,21 +192,15 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
         if guarded:
             actual = runner(*inputs)
         expected = reference(*inputs)
-        check_aliases = (
-            check_aliases or getattr(runner, "has_transpose_views", False) or getattr(runner, "has_reshape_views", False)
-        )
-        aliases = _storage_groups(inputs, expected) if check_aliases else None
-        layouts = None
-        if check_aliases or getattr(runner, "has_transposed_inputs", False):
-            # Cloning for the numerical check can normalize a view. Capture
-            # its visible layout from eager before taking that snapshot.
-            layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
-                       for v in _pytree.tree_leaves(expected)]
+        # Even a plan with no view instructions can accidentally expose an
+        # input or reuse an output. Cloning loses those aliases and may also
+        # normalize strides and offsets, so capture both contracts first.
+        aliases = _storage_groups(inputs, expected)
+        layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
+                   for v in _pytree.tree_leaves(expected)]
         expected = _snapshot(expected)
         if not guarded:
             actual = runner(*inputs)
-        if check_aliases and _storage_groups(inputs, actual) != aliases:
-            raise GraphValidationError("Compiled graph changed output storage aliasing")
         _assert_outputs_close(
             actual,
             expected,
@@ -212,6 +208,8 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
             output_reductions=getattr(runner, "output_reductions", None),
             expected_layouts=layouts,
         )
+        if _storage_groups(inputs, actual) != aliases:
+            raise GraphValidationError("Compiled graph changed output storage aliasing")
 
 
 @dataclass(frozen=True)
@@ -314,7 +312,7 @@ def select_fusion(
     reference = baseline if reference is None else reference
     validate_runner(baseline, reference, example_inputs, config=config)
     try:
-        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=getattr(baseline, "has_transpose_views", False))
+        validate_runner(candidate, reference, example_inputs, config=config)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
 

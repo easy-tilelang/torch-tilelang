@@ -177,7 +177,7 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             if runner is None:
                 continue
             try:
-                validate_runner(runner, reference, args, config=config, check_aliases=baseline.has_transpose_views)
+                validate_runner(runner, reference, args, config=config)
             except GraphValidationError as error:
                 notes.append(f"{choice} invalid: {error}")
                 continue
