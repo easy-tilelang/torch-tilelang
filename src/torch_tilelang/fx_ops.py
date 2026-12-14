@@ -237,26 +237,51 @@ def example_value(node: torch.fx.Node, placeholders):
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
 
 
-def transpose_view_input(node: torch.fx.Node) -> torch.fx.Node | None:
-    """Bind the explicit Torch matrix transpose forms, including negative axes."""
-    if node.op == "call_method" and node.target in ("t", "transpose"):
-        names = ("self",) if node.target == "t" else ("self", "dim0", "dim1")
-    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
-        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
-        names = (arg,) if node.target in (torch.t, torch.ops.aten.t.default) else (arg, "dim0", "dim1")
-    else:
-        return None
+def _bind_exact_args(node: torch.fx.Node, names: tuple[str, ...]):
+    """Bind a fixed signature without discarding unrecognized or repeated arguments."""
     supplied = dict(zip(names, node.args))
     if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
         return None
     supplied.update(node.kwargs)
-    if supplied.keys() != set(names) or not isinstance(supplied[names[0]], torch.fx.Node):
+    if supplied.keys() != set(names):
         return None
-    if len(names) == 3:
-        a, b = supplied["dim0"], supplied["dim1"]
-        if any(type(i) is not int or i not in (-2, -1, 0, 1) for i in (a, b)) or a % 2 == b % 2:
-            return None
-    return supplied[names[0]]
+    return tuple(supplied[name] for name in names)
+
+
+def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node | None:
+    """Bind a last-two-axis swap. The caller verifies the actual input rank."""
+    if node.op == "call_method" and node.target in ("t", "transpose") and node.args:
+        arg, short = "self", node.target == "t"
+    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
+        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
+        short = node.target in (torch.t, torch.ops.aten.t.default)
+    elif rank == 3 and node.op == "call_function" and node.target is torch.Tensor.transpose and node.args:
+        arg, short = "self", False
+    else:
+        return None
+    args = _bind_exact_args(node, (arg,) if short else (arg, "dim0", "dim1"))
+    if args is None or not isinstance(args[0], torch.fx.Node):
+        return None
+    if short:
+        return args[0] if rank == 2 else None
+    a, b = args[1:]
+    if any(type(i) is not int or not -rank <= i < rank for i in (a, b)):
+        return None
+    return args[0] if {a % rank, b % rank} == {rank - 2, rank - 1} else None
+
+
+def bmm_read_operands(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node] | None:
+    """Only a plain BMM with two read operands can consume an elided view."""
+    if node.op == "call_method" and node.target == "bmm" and node.args:
+        arg = "self"
+    elif node.op == "call_function" and node.target in (torch.bmm, torch.ops.aten.bmm.default):
+        arg = "input" if node.target is torch.bmm else "self"
+    else:
+        return None
+    args = _bind_exact_args(node, (arg, "mat2"))
+    if args is None or not all(isinstance(value, torch.fx.Node) for value in args):
+        return None
+    return args
 
 
 def is_plain_tensor(value) -> bool:

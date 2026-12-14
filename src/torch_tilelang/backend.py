@@ -21,9 +21,9 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, example_value,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, bmm_read_operands, example_value,
     function_name, gelu_partition_reason, paired_index, paired_index_args,
-    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, matmul_args, native_function_reason,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
@@ -410,40 +410,46 @@ def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
         gm.recompile()
 
 
+def _bmm_transpose_operands(node: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
+    """Prove a rank-three view is read only by the immediately following BMM."""
+    source = transpose_view_input(node, rank=3)
+    if source is None or len(node.users) != 1 or node.next not in node.users:
+        # A copy before an intervening write would capture stale values.
+        return None
+    # Only BMM admits rank-three operands in the graph backend. In particular,
+    # a view used as out= must keep pointing at its original storage.
+    operands = bmm_read_operands(node.next)
+    if operands is None:
+        return None
+    lhs, rhs = operands
+    if lhs is rhs:  # One FX user can still read the same view twice.
+        return None
+    value = example_value(source, {})
+    if not is_plain_tensor(value) or value.ndim != 3 or value.layout != torch.strided:
+        return None
+    peer = example_value(lhs if rhs is node else rhs, {})
+    if not is_plain_tensor(peer) or peer.ndim != 3 or peer.dtype != value.dtype:
+        return None
+    if rhs is node and node.next.op == "call_method" and "bmm" in vars(peer):
+        return None
+    if (any(type(dim) is not int for dim in value.shape) or not value.is_contiguous()
+            or value.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+        return None
+    return source, lhs, rhs
+
+
 def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
-    """Fold a single-use RHS swap without changing any observable transpose alias."""
+    """Absorb a last-two-axis swap of the right operand into BMM."""
     graph = gm.graph
     changed = False
     for node in list(graph.nodes):
-        method = node.op == "call_method" and node.target == "transpose"
-        function = node.op == "call_function" and node.target in (
-            torch.transpose, torch.Tensor.transpose, torch.ops.aten.transpose.int,
-        )
-        if not (method or function) or len(node.users) != 1 or len(node.args) != 3:
+        match = _bmm_transpose_operands(node)
+        if match is None:
             continue
-        source, a, b = node.args
-        if not isinstance(source, fx.Node) or type(a) is not int or type(b) is not int:
+        source, lhs, rhs = match
+        if rhs is not node or example_value(source, {}).shape[-1] <= 1:
             continue
-        if min(a, b) < -3 or max(a, b) >= 3 or {a % 3, b % 3} != {1, 2}:
-            continue
-        user = next(iter(node.users))
-        if not (
-            (user.op == "call_method" and user.target == "bmm")
-            or (user.op == "call_function" and user.target in (torch.bmm, torch.ops.aten.bmm.default))
-        ):
-            continue
-        lhs, rhs = matmul_args(user)
-        if rhs is not node or lhs is node or not isinstance(lhs, fx.Node) or not has_default_matmul_output(user):
-            continue
-        value = example_value(source, {})
-        if not isinstance(value, torch.Tensor) or value.ndim != 3 or not value.is_contiguous():
-            continue
-        if (any(type(dim) is not int for dim in value.shape) or value.shape[-1] <= 1
-                or value.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
-            continue
-        # Do not move a view across another operation that could mutate its source.
-        if node.next is not user:
-            continue
+        user = node.next
         user.meta["folded_transpose"] = node.name
         user.op, user.target, user.args, user.kwargs = "call_function", bmm_nt, (lhs, source), {}
         graph.erase_node(node)
@@ -453,69 +459,26 @@ def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
         gm.recompile()
 
 
-def _is_last_two_axis_transpose(node: fx.Node) -> bool:
-    if node.op != "call_function":
-        return False
-    target = node.target
-    transpose = (
-        target is torch.transpose
-        or target is torch.Tensor.transpose
-        or (isinstance(target, torch._ops.OpOverload) and target.__name__ == "transpose")
-    )
-    if not transpose or len(node.args) < 3:
-        return False
-    dim0, dim1 = node.args[1], node.args[2]
-    if not (isinstance(dim0, int) and isinstance(dim1, int)):
-        return False
-    return {dim0, dim1} in ({1, 2}, {-2, -1})
-
-
-def _is_matmul_consumer(node: fx.Node) -> bool:
-    if node.op != "call_function":
-        return False
-    target = node.target
-    return (
-        target is torch.bmm
-        or target is torch.matmul
-        or (isinstance(target, torch._ops.OpOverload) and target.__name__ in ("bmm", "matmul", "mm"))
-    )
-
-
 def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
-    """Replace a rank-3 ``transpose(x, 1, 2)`` feeding matmul with a dense copy.
-
-    The GEMM schedule consumes dense buffers; a transposed view is rejected by
-    the layout contract.  Materializing the transpose into a contiguous copy
-    (compiled by the elementwise family) lets the following matmul compile as a
-    regular GEMM instead of falling back to eager.
-    """
-    graph = gm.graph
+    """Make a remaining read-only transpose dense for the GEMM schedule."""
     changed = False
-    for node in list(graph.nodes):
-        if not _is_last_two_axis_transpose(node):
+    for node in gm.graph.nodes:
+        match = _bmm_transpose_operands(node)
+        if match is None:
             continue
-        if len(node.users) != 1 or not _is_matmul_consumer(next(iter(node.users))):
-            continue
-        source = node.args[0]
-        if not isinstance(source, fx.Node):
-            continue
-        value = node.meta.get("example_value", node.meta.get("val"))
-        if value is None or getattr(value, "ndim", None) != 3:
+        source, _, _ = match
+        value = example_value(node, {})
+        if not is_plain_tensor(value) or value.ndim != 3 or value.is_contiguous():
             continue
         try:
             dense = value.contiguous()
-        except Exception:
+        except RuntimeError:
             continue
-        with graph.inserting_before(node):
-            fused = graph.call_function(transpose_contiguous, (source,))
-        fused.meta = dict(node.meta)
-        fused.meta["val"] = dense
-        fused.meta["example_value"] = dense
-        node.replace_all_uses_with(fused)
-        graph.erase_node(node)
+        node.op, node.target, node.args, node.kwargs = "call_function", transpose_contiguous, (source,), {}
+        node.meta["val"] = node.meta["example_value"] = dense
         changed = True
     if changed:
-        graph.lint()
+        gm.graph.lint()
         gm.recompile()
 
 

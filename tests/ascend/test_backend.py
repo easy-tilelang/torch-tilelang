@@ -1121,6 +1121,29 @@ def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("fusion", ["off", "profile"])
+def test_bmm_transpose_reads_updated_storage(fusion):
+    def interaction(x, y):
+        rhs = torch.transpose(y, 1, 2)
+        y.add_(1)
+        return torch.relu(torch.bmm(x, rhs))
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered", fusion=fusion))
+    compiled = torch.compile(interaction, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.ones(2, 3, 16, device="npu")
+    y = torch.zeros(2, 5, 16, device="npu")
+    reference = y.clone()
+    with torch.inference_mode():
+        for _ in range(2):
+            torch.testing.assert_close(compiled(x, y), interaction(x, reference))
+            torch.testing.assert_close(y, reference)
+    (report,) = reports
+    assert any("transpose" in n.target for n in report.native_nodes)
+    assert report.partitions and all(p.compiled_calls == 2 and not p.fallback_calls for p in report.partitions)
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("same_input", [True, False])
 def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input):
     def interaction(x, y):
