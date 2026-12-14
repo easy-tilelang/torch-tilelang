@@ -5,8 +5,8 @@ import math
 from tilelang.ascend import language as T
 from tvm import tirx
 
+from ...ops.matching import matches_te
 from ...softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
-from .matching import matches_te
 from .operators import _finish, _settings, _shape
 
 

@@ -184,6 +184,11 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
     mismatches become GraphValidationError, which permits a safe eager fallback.
     """
     with torch.no_grad():
+        # Run guarded plans first so invalid initial indices raise before
+        # launching the eager device implementation, even for intermediates.
+        guarded = getattr(runner, "has_runtime_guards", False)
+        if guarded:
+            actual = runner(*inputs)
         expected = reference(*inputs)
         check_aliases = (
             check_aliases or getattr(runner, "has_transpose_views", False) or getattr(runner, "has_reshape_views", False)
@@ -196,7 +201,8 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
             layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
                        for v in _pytree.tree_leaves(expected)]
         expected = _snapshot(expected)
-        actual = runner(*inputs)
+        if not guarded:
+            actual = runner(*inputs)
         if check_aliases and _storage_groups(inputs, actual) != aliases:
             raise GraphValidationError("Compiled graph changed output storage aliasing")
         _assert_outputs_close(

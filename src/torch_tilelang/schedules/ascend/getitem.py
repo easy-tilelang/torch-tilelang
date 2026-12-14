@@ -1,10 +1,7 @@
-"""Ascend graph schedule for the advanced-index gather ``x[:, i, j]``.
+"""Ascend SIMT schedules for paired advanced indexing and indexed dot products.
 
-The FX importer lowers ``getitem(x, (slice(None), i, j))`` to
-``out[b, t] = x[b, i[t], j[t]]`` with integer index vectors.  Both index
-tensors are data-dependent, so the elementwise family cannot prove bounds; this
-family rebuilds the gather as a SIMT kernel that reads the int index buffers
-and performs the indirect load directly.
+The graph runner checks each live index vector against the corresponding
+extent before launch. Both schedules use the canonical negative-index rule.
 """
 
 from __future__ import annotations
@@ -13,21 +10,16 @@ import math
 
 from tvm import tirx
 
-from ...ops.indexing import gather, indexed_dot
+from ...ops.indexing import match_gather, match_indexed_dot, normalize_index
 from .elementwise import make_simt_kernel
-from .matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
-
-_INDICES = (1, INDEX_DTYPES)
 
 
 def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     """Schedule ``out[b, t] = x[b, i[t], j[t]]``; return None when not a match."""
-    buffers = match_buffers(func, (3, FLOAT_DTYPES), _INDICES, _INDICES, (2, FLOAT_DTYPES))
+    buffers = match_gather(func)
     if buffers is None:
         return None
     data, first, second, output = buffers
-    if int(first.shape[0]) != int(second.shape[0]) or not matches_te(func, gather):
-        return None
     batch, count = map(int, output.shape)
 
     tile_size = int(getattr(config, "tile_size", 1024))
@@ -53,8 +45,8 @@ def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     row = linear // count
     position = linear % count
 
-    i_index = tirx.BufferLoad(first, [position])
-    j_index = tirx.BufferLoad(second, [position])
+    i_index = normalize_index(tirx.BufferLoad(first, [position]), int(data.shape[1]))
+    j_index = normalize_index(tirx.BufferLoad(second, [position]), int(data.shape[2]))
     value = tirx.BufferLoad(data, [row, i_index, j_index])
     store = tirx.BufferStore(output, value, [row, position])
     guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
@@ -71,19 +63,12 @@ def try_schedule_indexed_dot(func, config):
     """Compute only the requested FP32 dot products, without a [B,M,N] temporary."""
     from .operators import _finish
 
-    marker = func.attrs.get("tl.indexed_dot") if func.attrs is not None else None
-    if not isinstance(marker, (int, tirx.IntImm)) or int(marker) != 1:
-        return None
-    operand = (3, ("float32",))
-    buffers = match_buffers(func, operand, operand, _INDICES, _INDICES, (2, ("float32",)))
+    buffers = match_indexed_dot(func)
     if buffers is None:
         return None
     x, y, ii, jj, output = buffers
     batch, rows, width = map(int, x.shape)
-    batch_y, cols, width_y = map(int, y.shape)
-    count = int(ii.shape[0])
-    if (batch, width, count) != (batch_y, width_y, int(jj.shape[0])) or not matches_te(func, indexed_dot):
-        return None
+    cols, count = int(y.shape[1]), int(ii.shape[0])
     threads = int(getattr(config, "threads", 128))
     grid = min(int(getattr(config, "num_cores", 32)), math.ceil(batch * count / threads))
     if not 0 < threads <= 1024 or grid < 1:
@@ -94,11 +79,8 @@ def try_schedule_indexed_dot(func, config):
     linear = (tirx.Cast("int64", step) * grid + core) * threads + lane
     b, t = linear // count, linear % count
 
-    def wrap(index, extent):
-        v = tirx.BufferLoad(index, [t])
-        return tirx.Select(v < 0, v + extent, v)
-
-    i, j = wrap(ii, rows), wrap(jj, cols)
+    i = normalize_index(tirx.BufferLoad(ii, [t]), rows)
+    j = normalize_index(tirx.BufferLoad(jj, [t]), cols)
     acc = tirx.decl_buffer((1,), "float32", name="dot_acc", scope="local")
     k = tirx.Var("k", "int32")
     product = tirx.BufferLoad(x, [b, i, k]) * tirx.BufferLoad(y, [b, j, k])

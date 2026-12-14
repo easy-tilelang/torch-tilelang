@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import logging
-import operator
 
 from torch import fx
 from tvm import relax
@@ -16,7 +15,7 @@ from .config import GraphConfig
 from .horizontal import vector_core_budget
 from .frontend import BAG_RULE, fx_to_relax
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
-from .fx_ops import bmm_nt
+from .fx_ops import bmm_nt, paired_index_args
 from .runtime import KernelPool, build_runner
 
 logger = logging.getLogger(__name__)
@@ -33,7 +32,7 @@ class Rewrite:
 
 def _has_indexed_dot(nodes):
     return any(
-        n.target is bmm_nt and len(n.users) == 1 and next(iter(n.users)).target is operator.getitem
+        n.target is bmm_nt and len(n.users) == 1 and paired_index_args(next(iter(n.users))) is not None
         for n in nodes
     )
 

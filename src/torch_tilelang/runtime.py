@@ -18,6 +18,7 @@ from tvm import relax, tirx
 from .config import GraphConfig
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, UnsupportedGraphError
 from .fx_ops import is_plain_tensor
+from .guards import GuardPlan
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
@@ -270,7 +271,10 @@ class TorchGraphRunner:
 
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
-        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu))
+        guards = GuardPlan(pending_kernels, len(self.input_specs))
+        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu), guards)
+        self._input_guards = guards.input_guards
+        self.has_runtime_guards = guards.has_guards
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
         for (name, transpose_indices), alignment in variants.items():
@@ -291,7 +295,7 @@ class TorchGraphRunner:
             label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
             self.kernels[label] = kernel
 
-    def _build_execution_plan(self, kernels, transposed_returns):
+    def _build_execution_plan(self, kernels, transposed_returns, guards):
         """Resolve IR once into Python operations and integer value slots."""
         variables = {param: index for index, param in enumerate(self.main.params)}
         constants = {}
@@ -319,6 +323,7 @@ class TorchGraphRunner:
                     width = min(width or 4, layout.alignment)
             variants[key] = width
 
+            local_guards = guards.bind(key[0], inputs)
             allocations = []
             for i, spec in enumerate(specs):
                 shape = spec.shape
@@ -330,6 +335,8 @@ class TorchGraphRunner:
             returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
 
             def launch(values, device):
+                for guard in local_guards:
+                    guard.check(values)
                 outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
                 if transposed_inputs:
                     operands = [values[index] for index in inputs]
@@ -499,6 +506,8 @@ class TorchGraphRunner:
                     # Producer/consumer stream ordering still follows Torch's
                     # usual explicit wait_stream/event protocol.
                     value.record_stream(stream)
+            for guard in self._input_guards:
+                guard.check(values)
             for destination, execute, releases in self._execution_plan:
                 values[destination] = execute(values, device)
                 for slot in releases:

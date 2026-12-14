@@ -16,8 +16,8 @@ import math
 
 from tvm import tirx, topi
 
+from ...ops.matching import matches_te
 from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
-from .matching import matches_te
 
 
 class ConcatScheduleError(ValueError):

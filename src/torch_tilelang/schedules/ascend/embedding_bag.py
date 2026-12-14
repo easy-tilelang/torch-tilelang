@@ -20,8 +20,8 @@ from tvm import tirx
 
 from ...horizontal import core_ranges
 from ...ops.embedding_bag import embedding_bag, grouped_embedding_bag
+from ...ops.matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
 from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
-from .matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
 
 _INDICES = (1, INDEX_DTYPES)
 _TABLE = (2, FLOAT_DTYPES)

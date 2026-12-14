@@ -47,6 +47,7 @@ FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
     "bmm_nt",
     "transpose_contiguous",
     "getitem",
+    "paired_index",
     "reshape_contiguous",
     "embedding_bag_sum",
 }
@@ -75,6 +76,22 @@ def getitem_reason(node):
         return "getitem supports a full leading slice only"
     if not isinstance(first, torch.fx.Node) or not isinstance(second, torch.fx.Node):
         return "getitem requires two tensor index operands"
+    return None
+
+
+def paired_index(x, rows, cols):
+    """Tensor advanced indexing, distinct from selecting a tuple result."""
+    return x[:, rows, cols]
+
+
+def paired_index_args(node):
+    """Bind only the supported tensor syntax, including before FX normalization."""
+    if node.target is paired_index:
+        return node.args
+    if (node.target is operator.getitem and len(node.args) == 2 and not node.kwargs
+            and isinstance(node.args[1], tuple) and getitem_reason(node) is None):
+        x, (_, rows, cols) = node.args
+        return x, rows, cols
     return None
 
 
@@ -323,6 +340,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     elif (
         target is not pow
         and target is not torch._C._nn.linear
+        and target is not paired_index
         and target is not bmm_nt
         and target is not transpose_contiguous
         and target is not reshape_contiguous

@@ -21,7 +21,7 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum, example_value,
-    function_name, gelu_partition_reason,
+    function_name, gelu_partition_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, matmul_args, native_function_reason,
     rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
@@ -396,6 +396,19 @@ def _fallback(original: Callable, reason: str, report: GraphReport | None = None
     return run
 
 
+def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
+    # FX's capability partitioner assigns operator.getitem to its tuple
+    # producer. A tensor gather instead depends on three independent tensors.
+    changed = False
+    for node in gm.graph.nodes:
+        if node.target is operator.getitem and (args := paired_index_args(node)) is not None:
+            node.target, node.args = paired_index, args
+            changed = True
+    if changed:
+        gm.graph.lint()
+        gm.recompile()
+
+
 def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
     """Fold a single-use RHS swap without changing any observable transpose alias."""
     graph = gm.graph
@@ -640,6 +653,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         _materialize_matmul_transposes(partitioned)
         _materialize_views(partitioned)
         _materialize_embedding_bag_outputs(partitioned)
+        _normalize_paired_indexing(partitioned)
         _expand_rms_norm_modules(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a

@@ -5,7 +5,7 @@ from __future__ import annotations
 from tilelang import tvm
 from tvm import te, tirx
 
-from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
+from ..layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 
 FLOAT_DTYPES = ("float16", "bfloat16", "float32")
 INDEX_DTYPES = ("int32", "int64")

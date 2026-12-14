@@ -7,6 +7,7 @@ import tilelang.testing
 from torch_tilelang import fx_to_relax
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
 from torch_tilelang.layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
+from torch_tilelang.ops.indexing import gather, indexed_dot
 from torch_tilelang.schedules.ascend import UnsupportedScheduleError, schedule_primfunc
 from torch_tilelang.schedules.ascend.concat import try_schedule_concat
 from torch_tilelang.schedules.ascend.getitem import try_schedule_getitem
@@ -93,7 +94,9 @@ def test_gather_checks_the_indirect_load():
     x = te.placeholder((2, 3, 5), "float32")
     i = te.placeholder((4,), "int32", name="i")
     j = te.placeholder((4,), "int32", name="j")
-    result = te.compute((2, 4), lambda b, t: x[b, i[t], j[t]], name="getitem")
+    raw = te.compute((2, 4), lambda b, t: x[b, i[t], j[t]], name="getitem")
+    assert try_schedule_getitem(te.create_prim_func([x, i, j, raw])) is None
+    result = gather(x, i, j)
     assert try_schedule_getitem(te.create_prim_func([x, i, j, result])) is not None
     assert try_schedule_getitem(te.create_prim_func([x, j, i, result])) is None
 
@@ -108,7 +111,11 @@ def test_indexed_dot_marker_requires_the_exact_contraction():
     def contract(b, t):
         return te.sum(x[b, tirx.floormod(i[t], 5), k] * y[b, tirx.floormod(j[t], 5), k], axis=k)
 
-    dot = te.compute((2, 3), contract, name="indexed_dot")
+    modulo = te.compute((2, 3), contract, name="indexed_dot")
+    old = te.create_prim_func([x, y, i, j, modulo]).with_attr("tl.indexed_dot", 1)
+    with pytest.raises(UnsupportedScheduleError, match="tl.indexed_dot"):
+        schedule_primfunc(old)
+    dot = indexed_dot(x, y, i, j)
     func = te.create_prim_func([x, y, i, j, dot]).with_attr("tl.indexed_dot", 1)
     assert schedule_primfunc(func).attrs["tl.graph_schedule"] == "indexed_dot"
     swapped = te.create_prim_func([x, y, j, i, dot]).with_attr("tl.indexed_dot", 1)

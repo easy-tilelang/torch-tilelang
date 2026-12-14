@@ -16,7 +16,7 @@ from .config import GraphConfig
 from .errors import UnsupportedGraphError
 from .fx_ops import (
     BAG_SUM_TARGETS, FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum,
-    function_name, gelu_argument_reason, gemm_shape_reason,
+    function_name, gelu_argument_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
 )
@@ -28,7 +28,7 @@ from .layout import (
     has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
-from .ops.indexing import gather, indexed_dot
+from .ops.indexing import gather, indexed_dot, validate_pair
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -149,6 +149,7 @@ class _AscendFXImporter(TorchFXImporter):
                 "mm": self._matmul,
                 "bmm": self._matmul,
                 "bmm_nt": self._bmm_nt,
+                "paired_index": self._getitem,
                 "sum": self._sum,
                 "mean": self._mean,
                 "amax": self._amax,
@@ -276,35 +277,23 @@ class _AscendFXImporter(TorchFXImporter):
                     if index == 0:
                         return base
                     raise UnsupportedGraphError("only the primary output of a multi-output operator is supported")
-        advanced = (
-            isinstance(index, tuple) and len(index) == 3
-            and isinstance(index[0], slice) and index[0].start is None and index[0].stop is None and index[0].step is None
-            and isinstance(index[1], torch.fx.Node) and isinstance(index[2], torch.fx.Node)
-        )
-        if advanced:
-            first = self.env[index[1]]
-            second = self.env[index[2]]
-            z_shape = [int(dim) for dim in base.struct_info.shape.values]
-            first_shape = [int(dim) for dim in first.struct_info.shape.values]
-            second_shape = [int(dim) for dim in second.struct_info.shape.values]
-            if len(z_shape) == 3 and len(first_shape) == 1 and first_shape == second_shape:
-                count = first_shape[0]
-
-                producer = node.args[0]
-                if (
-                    self.fuse_gather and producer.target is bmm_nt and len(producer.users) == 1
-                    and base.struct_info.dtype == "float32"
-                    and all(v.struct_info.dtype in ("int32", "int64") for v in (first, second))
-                ):
-                    x, y = (self.env[arg] for arg in producer.args)
-                    width = int(x.struct_info.shape.values[-1])
-                    if width <= 32 and count <= z_shape[1] * z_shape[2]:
-                        return self.block_builder.emit_te(
-                            indexed_dot, x, y, first, second, primfunc_name_hint="indexed_dot",
-                            primfunc_attrs={"tl.indexed_dot": 1},
-                        )
-
-                return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
+        if (operands := paired_index_args(node)) is not None:
+            producer, rows_index, cols_index = operands
+            first, second = self.env[rows_index], self.env[cols_index]
+            validate_pair(base.struct_info, first.struct_info, second.struct_info)
+            if (
+                self.fuse_gather and producer.target is bmm_nt and len(producer.users) == 1
+                and base.struct_info.dtype == "float32"
+            ):
+                x, y = (self.env[arg] for arg in producer.args)
+                width = int(x.struct_info.shape.values[-1])
+                _, rows, cols = map(int, base.struct_info.shape.values)
+                if width <= 32 and int(first.struct_info.shape[0]) <= rows * cols:
+                    return self.block_builder.emit_te(
+                        indexed_dot, x, y, first, second, primfunc_name_hint="indexed_dot",
+                        primfunc_attrs={"tl.indexed_dot": 1},
+                    )
+            return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
         return super()._getitem(node)
 
     def _reshape_contiguous(self, node):
