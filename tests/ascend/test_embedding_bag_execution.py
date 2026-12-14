@@ -1,0 +1,57 @@
+"""Exercise both sides of the EmbeddingBag capability boundary on Ascend."""
+
+import pytest
+import torch
+
+import tilelang.testing
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _capture_backend, _config
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("fusion", ["off", "profile"])
+def test_aten_primary_with_keyword_last_offset_uses_one_kernel(policy, fusion):
+    def model(w, i, o):
+        return torch.ops.aten.embedding_bag.default(w, i, o, include_last_offset=True)[0]
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy, fusion=fusion))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    w = torch.randn(16, 16, device="npu")
+    i = torch.tensor([0, 15, 3, 3], device="npu")
+    o = torch.tensor([0, 2, 2, 4], device="npu")
+    with torch.inference_mode():
+        for _ in range(2):
+            expected = model(w, i, o)
+            torch.testing.assert_close(compiled(w, i, o), expected, rtol=1e-4, atol=1e-5)
+            w.add_(1)
+            o[1] = 1
+    (report,) = reports
+    (part,) = report.partitions
+    assert not report.native_nodes and not part.fallback_calls
+    assert part.compiled and part.kernel_count == 1 and part.compiled_calls == 2
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("model", [
+    lambda w, i, o: torch.ops.aten.embedding_bag.default(w, i, o, mode=1)[0],
+    lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", padding_idx=-1),
+    lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", max_norm=1.0),
+], ids=["aten-mean", "last-row-padding", "renorm"])
+def test_native_embedding_bag_preserves_values_and_weights(model):
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(partition_policy="ordered", fusion="profile"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    w = torch.arange(1, 65, device="npu", dtype=torch.float32).reshape(4, 16)
+    i = torch.tensor([0, 3, 1, 3], device="npu")
+    o = torch.tensor([0, 2], device="npu")
+    with torch.inference_mode():
+        for _ in range(2):
+            reference = w.clone()
+            expected = model(reference, i, o)
+            torch.testing.assert_close(compiled(w, i, o), expected)
+            torch.testing.assert_close(w, reference)
+            w.mul_(2)
+    (report,) = reports
+    assert not report.partitions

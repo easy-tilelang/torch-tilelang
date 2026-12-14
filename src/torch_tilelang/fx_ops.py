@@ -8,6 +8,9 @@ from typing import NamedTuple
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from .errors import UnsupportedGraphError
+from .fx_embedding_bag import BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, embedding_bag_sum as embedding_bag_sum
+
 
 _BINARY = ("Tensor", "Scalar")
 _ATEN_OVERLOADS = {
@@ -34,22 +37,19 @@ _ATEN_OVERLOADS = {
     "bmm": ("default",),
     "linear": ("default",),
     "addmm": ("default",),
-    "embedding_bag": ("default",),
-    "_embedding_bag": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | BAG_NAMES | {
     "truediv",
     "bmm_nt",
     "transpose_contiguous",
     "getitem",
     "paired_index",
     "reshape_contiguous",
-    "embedding_bag_sum",
 }
 
 
@@ -110,21 +110,6 @@ def transpose_contiguous(x):
     return x.transpose(1, 2).contiguous()
 
 
-def embedding_bag_sum(indices, weight, offsets, include_last_offset=False):
-    """Primary-output marker for a multi-output ATen ``embedding_bag``.
-
-    ATen ``embedding_bag`` returns four tensors, which the graph partitioner
-    cannot place in a partition. The backend rewrites a primary-output
-    ``getitem(op, 0)`` into this single-output marker (functional, input-first
-    order) so the bag-sum result can be compiled. The eager body keeps fallback
-    numerically identical to the selected ATen output.
-    """
-    return torch.nn.functional.embedding_bag(
-        indices, weight, offsets, mode="sum", include_last_offset=bool(include_last_offset)
-    )
-
-
-BAG_SUM_TARGETS = (torch.nn.functional.embedding_bag, embedding_bag_sum)
 GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
@@ -323,6 +308,18 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     name = function_name(target)
     if transpose_view_input(node) is not None:
         return None
+    if name in BAG_NAMES:
+        if target not in BAG_SUM_TARGETS:
+            return "native embedding_bag target or observable ATen tuple"
+        try:
+            spec = EmbeddingBagSpec.bind(node)
+            if placeholders is not None:
+                values = [example_value(arg, placeholders) for arg in (spec.indices, spec.weight, spec.offsets)]
+                if all(isinstance(v, torch.Tensor) for v in values):
+                    spec.validate_tensors(*values)
+        except UnsupportedGraphError as error:
+            return str(error)
+        return None
     if isinstance(target, torch._ops.OpOverload):
         schema = target._schema
         if schema.is_mutable or any(result.alias_info is not None for result in schema.returns):
@@ -344,7 +341,6 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         and target is not bmm_nt
         and target is not transpose_contiguous
         and target is not reshape_contiguous
-        and target is not embedding_bag_sum
         and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
     ):
         return "native external or opaque callable"

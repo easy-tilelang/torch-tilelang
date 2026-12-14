@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import deepcopy
 
 import math
 
@@ -14,8 +15,9 @@ from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .config import GraphConfig
 from .errors import UnsupportedGraphError
+from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
-    BAG_SUM_TARGETS, FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum,
+    FUNCTION_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt,
     function_name, gelu_argument_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
@@ -178,7 +180,6 @@ class _AscendFXImporter(TorchFXImporter):
                 "transpose": self._matrix_transpose,
                 "transpose_contiguous": self._transpose_contiguous,
                 "embedding_bag": self._embedding_bag,
-                "_embedding_bag": self._embedding_bag,
                 "embedding_bag_sum": self._embedding_bag,
                 "reshape_contiguous": self._reshape_contiguous,
             }
@@ -202,47 +203,17 @@ class _AscendFXImporter(TorchFXImporter):
         return self.block_builder.emit(relax.op.call_pure_packed(TRANSPOSE_VIEW_SYMBOL, value, sinfo_args=info))
 
     def _embedding_args(self, node):
-        def arg(index, name, default=None):
-            if len(node.args) > index:
-                return node.args[index]
-            return node.kwargs.get(name, default)
-
-        if node.target is embedding_bag_sum:
-            return (self.env[arg(0, "indices")], self.env[arg(2, "offsets")],
-                    self.env[arg(1, "weight")], bool(arg(3, "include_last_offset", False)))
-        if isinstance(node.target, torch._ops.OpOverload):
-            weight = self.env[arg(0, "weight")]
-            indices = self.env[arg(1, "indices")]
-            offsets = self.env[arg(2, "offsets")]
-            mode = arg(4, "mode", 0)
-            per_sample = arg(6, "per_sample_weights", None)
-            include_last = arg(7, "include_last_offset", False)
-            padding_idx = arg(8, "padding_idx", -1)
-            mode_ok = mode == 0
-            padding_ok = padding_idx in (-1, None)
-        else:
-            indices = self.env[arg(0, "input")]
-            weight = self.env[arg(1, "weight")]
-            offsets = self.env[arg(2, "offsets")]
-            mode = arg(6, "mode", "sum")
-            per_sample = arg(8, "per_sample_weights", None)
-            include_last = arg(9, "include_last_offset", False)
-            padding_idx = arg(10, "padding_idx", None)
-            mode_ok = mode == "sum"
-            padding_ok = padding_idx in (-1, None)
-        # ``sparse`` only affects gradients, so it does not change the forward
-        # bag sum (DLRM constructs its EmbeddingBags with sparse=True).
-        if not mode_ok or per_sample is not None:
-            raise UnsupportedGraphError("embedding_bag supports mode='sum' without per_sample_weights")
-        if not padding_ok:
-            raise UnsupportedGraphError("embedding_bag does not support padding_idx")
-        return indices, offsets, weight, bool(include_last)
+        spec = EmbeddingBagSpec.bind(node)
+        indices, weight, offsets = (self.env[arg] for arg in (spec.indices, spec.weight, spec.offsets))
+        operands = (indices, weight, offsets)
+        if not all(isinstance(getattr(v, "struct_info", None), relax.TensorStructInfo) for v in operands):
+            raise UnsupportedGraphError("embedding_bag requires tensor operands")
+        spec.validate_tensors(*(v.struct_info for v in operands))
+        return indices, offsets, weight, spec.include_last_offset
 
     def _match_bag(self, node):
         idx, off, table, last = self._embedding_args(node)
-        if last or table.struct_info.dtype != "float32" or any(
-            v.struct_info.dtype not in ("int32", "int64") for v in (idx, off)
-        ):
+        if last or table.struct_info.dtype != "float32":
             return None
         return idx, off, table
 
@@ -736,6 +707,10 @@ def fx_to_relax(
     transposes = tuple(i for i, value in enumerate(example_inputs) if is_dense_transpose(value))
     if _has_forward_hooks(gm):
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
+    # Direct imports can receive an unpartitioned ATen graph. Keep the caller's FX graph intact.
+    if any(n.op == "call_function" and n.target in ATEN_BAGS for n in gm.graph.nodes):
+        gm = torch.fx.GraphModule(gm, deepcopy(gm.graph))
+        materialize_embedding_bag_outputs(gm)
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only, horizontal_capacity=horizontal_capacity)
     importer.fuse_bags = fuse_bags
@@ -763,8 +738,9 @@ def fx_to_relax(
         base = function_name(target)
         if node.kwargs.get("out") is not None:
             raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
-        if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)) or base in FUNCTION_NAMES or base in ("t", "transpose"):
-            reason = native_function_reason(node)
+        if (isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket))
+                or base in FUNCTION_NAMES or base in ("t", "transpose")):
+            reason = native_function_reason(node, inputs if base in BAG_NAMES else None)
             if reason is not None:
                 raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
         if isinstance(target, torch._ops.OpOverload):

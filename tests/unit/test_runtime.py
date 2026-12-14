@@ -712,7 +712,7 @@ def test_aten_embedding_bag_uses_weight_first_signature():
     def model(weight, indices, offsets):
         return torch.ops.aten._embedding_bag.default(
             weight, indices, offsets, False, 0, False, None, False, -1
-        )
+        )[0]
 
     weight = torch.empty((10, 4), dtype=torch.float32)
     indices = torch.empty((6,), dtype=torch.int64)

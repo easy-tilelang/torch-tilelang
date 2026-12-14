@@ -19,8 +19,9 @@ from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
+from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, embedding_bag_sum, example_value,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, example_value,
     function_name, gelu_partition_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, matmul_args, native_function_reason,
     rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
@@ -556,61 +557,6 @@ def _materialize_views(gm: fx.GraphModule) -> None:
             continue
         node.op, node.target = "call_function", reshape_contiguous
         node.args, node.kwargs = (source, shape), {}
-        changed = True
-    if changed:
-        graph.lint()
-        gm.recompile()
-
-
-_EMBEDDING_BAG_ATEN_NAMES = frozenset({"embedding_bag", "_embedding_bag", "_embedding_bag_forward_only"})
-
-
-def _materialize_embedding_bag_outputs(gm: fx.GraphModule) -> None:
-    """Lower a multi-output ATen ``embedding_bag`` primary output to a marker.
-
-    ATen ``embedding_bag`` returns four tensors, so it cannot join a partition
-    and the partitioner leaves it native. When every consumer selects output 0,
-    replace those ``getitem(op, 0)`` nodes with a single-output
-    ``embedding_bag_sum`` marker carrying the functional operand order. The
-    marker keeps eager fallback returning exactly the selected tensor.
-    """
-    graph = gm.graph
-    changed = False
-    for node in list(graph.nodes):
-        if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
-            continue
-        if function_name(node.target) not in _EMBEDDING_BAG_ATEN_NAMES:
-            continue
-        value = node.meta.get("example_value", node.meta.get("val"))
-        if not isinstance(value, (tuple, list)) or not value:
-            continue
-        users = list(node.users)
-        if not users or not all(
-            user.op == "call_function"
-            and user.target is operator.getitem
-            and len(user.args) == 2
-            and user.args[1] == 0
-            for user in users
-        ):
-            continue
-        args = node.args
-        if len(args) < 3:
-            continue
-        weight, indices, offsets = args[0], args[1], args[2]
-        mode = args[4] if len(args) > 4 else 0
-        per_sample = args[6] if len(args) > 6 else None
-        include_last = args[7] if len(args) > 7 else False
-        if mode != 0 or per_sample is not None:
-            continue
-        with graph.inserting_before(node):
-            primary = graph.call_function(embedding_bag_sum, (indices, weight, offsets, include_last))
-        primary.meta = dict(node.meta)
-        primary.meta["example_value"] = value[0]
-        primary.meta["val"] = value[0]
-        for user in users:
-            user.replace_all_uses_with(primary)
-            graph.erase_node(user)
-        graph.erase_node(node)
         changed = True
     if changed:
         graph.lint()

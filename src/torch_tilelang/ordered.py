@@ -10,6 +10,7 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
+from .fx_embedding_bag import BAG_SUM_TARGETS
 from .fx_ops import (
     GEMM_NAMES, reshape_contiguous, example_value, function_name, gelu_partition_reason, gemm_shape_reason, getitem_reason, matmul_args,
     native_function_reason, softmax_args, transpose_view_input,
@@ -87,7 +88,8 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
     view = transpose_view_input(node)
     if (
-        (not node.args and view is None and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
+        (not node.args and view is None and target not in BAG_SUM_TARGETS
+         and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"

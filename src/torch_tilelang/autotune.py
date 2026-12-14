@@ -86,7 +86,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 
 
 def _key(runner, args, config, default):
