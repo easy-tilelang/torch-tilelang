@@ -131,11 +131,13 @@ def backend(gm, example_inputs, **kwargs):
 | `vector_width` | 0 | 0 自动 / 1 / 4 |
 | `fusion` | `off` | `off/profile` |
 | `min_speedup` | 0.05 | 融合接受阈值 |
-| `max_regression` | 0.02 | 稳定性/端到端回退阈值 |
+| `max_regression` | 0.02 | 切换保守收益判断的波动率阈值，同时限制子图墙钟中位耗时回退 |
 | `benchmark_repeats` | 3 | ≥3 |
 | `benchmark_backend` | `event` | `event/msprof` |
 | `strict` | `False` | 为 `True` 时传播整图拒绝和基线分区编译、校验错误 |
 | `partition_policy` | `conservative` | `conservative` 使用能力分区器，`ordered` 保留 FX 顺序，`fusion` 按候选切分，`regional` 在连通区域内选择融合组 |
+
+在 `fusion="profile"` 下，候选必须通过正确性校验，且每轮设备耗时都低于配对基线。分别计算基线和候选的设备、墙钟耗时波动率（极差除以中位数）。四组波动率均不超过 `max_regression` 时，按设备耗时中位数计算降幅。任一组超过阈值时，按 `1 - 候选最大设备耗时 / 基线最小设备耗时` 计算保守降幅。两条路径都要求降幅至少达到 `min_speedup`，且子图墙钟中位耗时回退不超过 `max_regression`。报告中的 `speedup` 始终为基线与候选的设备耗时中位数之比。
 
 #### 4.3.3 backend context 解析
 

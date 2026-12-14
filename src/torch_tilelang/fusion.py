@@ -269,13 +269,20 @@ def select_fusion(
     # A noisy median must not override inconsistent paired results.
     if any(candidate >= base for base, candidate in zip(baseline_device, candidate_device)):
         return SelectedRunner(baseline, FusionDecision(False, "device speedup is not repeatable", **evidence))
-    noise_limit = getattr(config, "max_regression", 0.02)
-    for samples in values.values():
-        if (max(samples) - min(samples)) / statistics.median(samples) > noise_limit:
-            return SelectedRunner(baseline, FusionDecision(False, "timing variability exceeds the acceptance boundary", **evidence))
-    improvement = 1 - statistics.median(candidate_device) / statistics.median(baseline_device)
-    if improvement < getattr(config, "min_speedup", 0.05):
-        return SelectedRunner(baseline, FusionDecision(False, "device improvement is below the configured threshold", **evidence))
-    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + noise_limit):
+    limit = getattr(config, "max_regression", 0.02)
+    # With noisy device or wall samples, require separation even across rounds.
+    conservative = any(
+        (max(samples) - min(samples)) / statistics.median(samples) > limit
+        for samples in values.values()
+    )
+    base_time = min(baseline_device) if conservative else statistics.median(baseline_device)
+    candidate_time = max(candidate_device) if conservative else statistics.median(candidate_device)
+    if candidate_time > base_time * (1 - getattr(config, "min_speedup", 0.05)):
+        reason = ("conservative device improvement is below the configured threshold" if conservative
+                  else "device improvement is below the configured threshold")
+        return SelectedRunner(baseline, FusionDecision(False, reason, **evidence))
+    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + limit):
         return SelectedRunner(baseline, FusionDecision(False, "end-to-end graph regression", **evidence))
-    return SelectedRunner(candidate, FusionDecision(True, "correct with repeatable device and graph timing", **evidence))
+    reason = ("correct with conservative device improvement despite timing variability" if conservative
+              else "correct with repeatable device and graph timing")
+    return SelectedRunner(candidate, FusionDecision(True, reason, **evidence))
