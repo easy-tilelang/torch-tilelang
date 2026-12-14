@@ -17,7 +17,7 @@ from tvm import relax, tirx
 
 from .config import GraphConfig
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, UnsupportedGraphError
-from .fx_ops import is_plain_tensor
+from .fx_ops import is_plain_reshape_source, is_plain_tensor
 from .guards import GuardPlan
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
@@ -396,9 +396,13 @@ class TorchGraphRunner:
                     if slot_layouts.get(source, _DENSE) != _DENSE:
                         raise UnsupportedGraphError("Reshape view requires a dense contiguous input")
                     shape = _TensorSpec.from_struct_info(expr.struct_info).shape
+                    external = source < len(self.input_specs)
 
                     def reshape(values, device):
-                        return values[source].view(shape)
+                        value = values[source]
+                        if external and not is_plain_reshape_source(value):
+                            raise ValueError("Reshape views require standard tensor dispatch")
+                        return value.view(shape)
 
                     return emit((source,), reshape)
                 if is_transpose_view_call(expr):

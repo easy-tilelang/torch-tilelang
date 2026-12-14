@@ -660,54 +660,6 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     assert gemm.buffer_map[gemm.params[-1]].dtype == "float32"
 
 
-@pytest.mark.parametrize(
-    ("target", "args"),
-    [
-        ("method", None),
-        ("torch", None),
-        ("aten_view", None),
-        ("aten_reshape", None),
-        ("aten_unsafe_view", None),
-    ],
-)
-def test_static_view_reshape_materialization(target, args):
-    from torch_tilelang.backend import _materialize_views
-
-    if target == "method":
-        gm = torch.fx.symbolic_trace(lambda x: x.view(2, -1))
-    elif target == "torch":
-        gm = torch.fx.symbolic_trace(lambda x: torch.reshape(x, (2, -1)))
-    elif target == "aten_view":
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        value = graph.call_function(torch.ops.aten.view.default, (x, (2, -1)))
-        graph.output(value)
-        gm = torch.fx.GraphModule({}, graph)
-    elif target == "aten_reshape":
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        value = graph.call_function(torch.ops.aten.reshape.default, (x, (2, -1)))
-        graph.output(value)
-        gm = torch.fx.GraphModule({}, graph)
-    else:
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        value = graph.call_function(torch.ops.aten._unsafe_view.default, (x, (2, -1)))
-        graph.output(value)
-        gm = torch.fx.GraphModule({}, graph)
-
-    source = next(node for node in gm.graph.nodes if node.op == "placeholder")
-    source.meta["example_value"] = torch.empty(2, 3, 4)
-    output = next(node for node in gm.graph.nodes if node.op == "call_function" or node.op == "call_method")
-    output.meta["example_value"] = torch.empty(2, 12)
-    _materialize_views(gm)
-    markers = [
-        node for node in gm.graph.nodes
-        if node.op == "call_function" and node.target.__name__ == "reshape_contiguous"
-    ]
-    assert len(markers) == 1
-
-
 def test_aten_embedding_bag_uses_weight_first_signature():
     def model(weight, indices, offsets):
         return torch.ops.aten._embedding_bag.default(

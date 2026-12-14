@@ -300,7 +300,8 @@ assert activated[2, 1].item() == 5
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
    - 对 `torch.bmm(x, y.transpose(1, 2))`，若连续的三维右操作数只在紧随其后的 BMM 中使用该转置，且收缩维度大于 1，后端可将最后两维的转置折入 `bmm_nt`。该内核直接读取 `y[b, j, k]`，无需转置拷贝。分区报告保留被折叠的 FX 节点。
-   - 静态连续的 `view/reshape` 在输入存储偏移为零、类型及元素数不变时由运行器共享存储，只更新形状。只有视图操作的有序区域留在 PyTorch。非连续输入需要拷贝时保留原始语义。
+   - 对普通 `view` 和 `reshape`，后端按实际重载和参数绑定判断能否共享存储。输入连续、存储偏移为零且类型、元素数不变时，运行器只更新形状。每次重新编译都按当前输入解析 `-1`。回退时，`view` 仍要求布局兼容，`reshape` 必要时可以复制。只有视图操作的有序区域留在 PyTorch。
+   - `view_copy` 要求独立存储，`out=` 要写入指定缓冲区，`view(dtype)` 重新解释类型，`_unsafe_view` 与源张量使用不同的版本计数器。这些调用由 PyTorch 执行。直接调用 `fx_to_relax` 时，不支持的存储语义会触发 `UnsupportedGraphError`。
    - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
    - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，CPU 注入的参考运行器会在执行内核前拒绝这类图，原生后端只执行 NPU 输入。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；

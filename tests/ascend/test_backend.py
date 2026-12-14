@@ -1067,6 +1067,37 @@ def test_ordered_decode_steps_share_mutated_cache(target, execution_backend, mon
     _assert_kernel_backends(kernels, execution_backend)
 
 
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("use_out", [False, True], ids=["default", "out"])
+def test_view_copy_preserves_independent_storage_and_writes(use_out):
+    def model(x, buf):
+        if use_out:
+            copied = torch.ops.aten.view_copy.out(x, [2, 16], out=buf)
+        else:
+            copied = torch.ops.aten.view_copy.default(x, [2, 16])
+            copied.add_(1)
+        # A standalone view can bypass partitioning and hide a lost write.
+        return copied, torch.relu(x)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        for shift in range(2):
+            x = torch.arange(-16 + shift, 16 + shift, device="npu", dtype=torch.float32).view(4, 8)
+            buf = torch.full((2, 16), -99.0, device="npu")
+            ref_x, ref_buf = x.clone(), buf.clone()
+            expected = model(ref_x, ref_buf)
+            actual = compiled(x, buf)
+            torch.testing.assert_close((x, buf), (ref_x, ref_buf))
+            torch.testing.assert_close(actual, expected, check_stride=True)
+            assert actual[0].untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+            if use_out:
+                assert actual[0].data_ptr() == buf.data_ptr()
+    (report,) = reports
+    assert report.partitions and all(p.compiled and p.compiled_calls == 2 and not p.fallback_calls for p in report.partitions)
+
+
 @pytest.mark.parametrize("bias", [True, False])
 def test_linear_nt_single_call(bias):
     def linear(x, w, b):

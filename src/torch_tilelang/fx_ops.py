@@ -53,9 +53,9 @@ FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | BAG_NAMES | {
 }
 
 
-def reshape_contiguous(x, shape):
-    """Static, storage-sharing reshape of a contiguous input."""
-    return x.reshape(tuple(shape))
+def reshape_contiguous(x, shape, *, require_view=False):
+    """Shared-storage marker with the original Torch behavior on fallback."""
+    return x.view(tuple(shape)) if require_view else x.reshape(tuple(shape))
 
 
 def getitem_reason(node):
@@ -237,7 +237,7 @@ def example_value(node: torch.fx.Node, placeholders):
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
 
 
-def _bind_exact_args(node: torch.fx.Node, names: tuple[str, ...]):
+def bind_exact_args(node: torch.fx.Node, names: tuple[str, ...]):
     """Bind a fixed signature without discarding unrecognized or repeated arguments."""
     supplied = dict(zip(names, node.args))
     if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
@@ -259,7 +259,7 @@ def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node
         arg, short = "self", False
     else:
         return None
-    args = _bind_exact_args(node, (arg,) if short else (arg, "dim0", "dim1"))
+    args = bind_exact_args(node, (arg,) if short else (arg, "dim0", "dim1"))
     if args is None or not isinstance(args[0], torch.fx.Node):
         return None
     if short:
@@ -278,7 +278,7 @@ def bmm_read_operands(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node
         arg = "input" if node.target is torch.bmm else "self"
     else:
         return None
-    args = _bind_exact_args(node, (arg, "mat2"))
+    args = bind_exact_args(node, (arg, "mat2"))
     if args is None or not all(isinstance(value, torch.fx.Node) for value in args):
         return None
     return args
@@ -287,6 +287,10 @@ def bmm_read_operands(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node
 def is_plain_tensor(value) -> bool:
     """Only standard Torch tensors and their tracing stand-ins have known view dispatch."""
     return type(value) in (torch.Tensor, torch.nn.Parameter, FakeTensor) and not {"t", "transpose"}.intersection(vars(value))
+
+
+def is_plain_reshape_source(value):
+    return is_plain_tensor(value) and not {"view", "reshape"}.intersection(vars(value))
 
 
 def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:

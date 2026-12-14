@@ -22,6 +22,7 @@ from .fx_ops import (
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     native_function_reason, rms_norm_args, rms_norm_argument_reason, softmax_args, transpose_view_input,
 )
+from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
 from .gelu import gelu_exact_bf16
 from .horizontal import HorizontalGroups, HorizontalRule
 from .layout import (
@@ -269,9 +270,11 @@ class _AscendFXImporter(TorchFXImporter):
 
     def _reshape_contiguous(self, node):
         value = self.env[node.args[0]]
-        shape = tuple(int(dim) for dim in node.args[1])
-        input_shape = [int(dim) for dim in value.struct_info.shape.values]
-        if math.prod(input_shape) != math.prod(shape):
+        if node.args[0].op == "get_attr" or isinstance(value, relax.Constant):
+            raise UnsupportedGraphError("Pass the reshape source as an input to preserve its shared storage")
+        numel = math.prod(int(dim) for dim in value.struct_info.shape.values)
+        shape = resolve_view_shape(node.args[1], numel)
+        if shape is None:
             raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
 
         info = relax.TensorStructInfo(shape, value.struct_info.dtype)
@@ -708,8 +711,11 @@ def fx_to_relax(
     if _has_forward_hooks(gm):
         raise UnsupportedGraphError("Graph conversion does not support modules with forward hooks")
     # Direct imports can receive an unpartitioned ATen graph. Keep the caller's FX graph intact.
-    if any(n.op == "call_function" and n.target in ATEN_BAGS for n in gm.graph.nodes):
+    has_bags = any(n.op == "call_function" and n.target in ATEN_BAGS for n in gm.graph.nodes)
+    has_reshapes = any(is_reshape_call(n) for n in gm.graph.nodes)
+    if has_bags or has_reshapes:
         gm = torch.fx.GraphModule(gm, deepcopy(gm.graph))
+    if has_bags:
         materialize_embedding_bag_outputs(gm)
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only, horizontal_capacity=horizontal_capacity)
@@ -720,6 +726,12 @@ def fx_to_relax(
     custom_map = {}
     submodules = dict(gm.named_modules())
     inputs = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
+    if has_reshapes:
+        materialize_views(gm, inputs)
+        # TVM's generic reshape lowering allocates a fresh result, which
+        # cannot stand in for an unproven Torch view or a dtype reinterpretation.
+        if any(is_reshape_call(n) for n in gm.graph.nodes):
+            raise UnsupportedGraphError("Cannot prove a static, storage-sharing view or reshape")
     for node, value in inputs.items():
         if value.storage_offset() and any(not accepts_offset_input(user, submodules) for user in node.users):
             raise UnsupportedGraphError(f"Nonzero storage offset requires a read-only elementwise consumer of {node.name}")

@@ -24,8 +24,9 @@ from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, bmm_nt, bmm_read_operands, example_value,
     function_name, gelu_partition_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    rms_norm_argument_reason, reshape_contiguous, transpose_contiguous, transpose_view_input,
+    rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
 )
+from .fx_views import materialize_views as _materialize_views
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
@@ -482,50 +483,6 @@ def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
         gm.recompile()
 
 
-def _materialize_views(gm: fx.GraphModule) -> None:
-    """Keep static contiguous reshapes in the partition as metadata-only views."""
-    graph = gm.graph
-    changed = False
-    for node in list(graph.nodes):
-        is_method = node.op == "call_method" and node.target in ("view", "reshape")
-        is_torch_reshape = (
-            node.op == "call_function"
-            and node.target in (torch.reshape, torch.Tensor.reshape)
-        )
-        is_aten_view = (
-            node.op == "call_function"
-            and isinstance(node.target, torch._ops.OpOverload)
-            and (
-                node.target.name().startswith("aten::reshape")
-                or node.target.name().startswith("aten::view")
-                or node.target.name().startswith("aten::_unsafe_view")
-            )
-        )
-        if not (is_method or is_torch_reshape or is_aten_view):
-            continue
-        source = node.args[0] if node.args else None
-        if not isinstance(source, fx.Node):
-            continue
-        value = node.meta.get("example_value", node.meta.get("val"))
-        source_value = source.meta.get("example_value", source.meta.get("val"))
-        if not isinstance(value, torch.Tensor) or not isinstance(source_value, torch.Tensor):
-            continue
-        if any(type(dim) is not int for dim in (*source_value.shape, *value.shape)):
-            continue
-        shape = tuple(value.shape)
-        if (
-            source_value.numel() != value.numel() or source_value.dtype != value.dtype
-            or not source_value.is_contiguous() or not value.is_contiguous() or source_value.storage_offset() != 0
-        ):
-            continue
-        node.op, node.target = "call_function", reshape_contiguous
-        node.args, node.kwargs = (source, shape), {}
-        changed = True
-    if changed:
-        graph.lint()
-        gm.recompile()
-
-
 def make_backend(config: GraphConfig | None = None) -> Callable:
     """Create a Dynamo backend with an immutable compilation configuration."""
     def backend(gm: fx.GraphModule, example_inputs, **kwargs):
@@ -560,11 +517,11 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         _fold_bmm_transposes(partitioned)
         _materialize_matmul_transposes(partitioned)
-        _materialize_views(partitioned)
+        placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
+        _materialize_views(partitioned, placeholders)
         _materialize_embedding_bag_outputs(partitioned)
         _normalize_paired_indexing(partitioned)
         _expand_rms_norm_modules(partitioned)
-        placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
         # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a
         # transpose. NPU eager allocates canonical rows for both. Correct the
         # planning facts so a later reduction can consume that fresh result.
