@@ -10,6 +10,7 @@ import torch
 from torch import fx
 
 from .errors import UnsupportedGraphError
+from .fx_reference import record_collapse
 from .ops.matching import FLOAT_DTYPES, INDEX_DTYPES
 
 
@@ -131,6 +132,7 @@ def materialize_embedding_bag_outputs(gm: fx.GraphModule) -> None:
         except UnsupportedGraphError:
             continue
         source = node.target
+        record_collapse(node, (node, *users), users)
         node.target = embedding_bag_sum
         node.args = (spec.indices, spec.weight, spec.offsets, spec.include_last_offset)
         node.kwargs = dict(source=source, scale_grad_by_freq=spec.scale_grad_by_freq, sparse=spec.sparse)

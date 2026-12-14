@@ -111,7 +111,8 @@ def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool
             options["horizontal_capacity"] = smaller
 
 
-def profile_rewrites(original, selected, args, config, *, rules=REWRITES, pool=None, comparison=None):
+def profile_rewrites(original, selected, args, config, *, reference=None, rules=REWRITES, pool=None, comparison=None):
+    reference = original if reference is None else reference
     nodes = tuple(original.graph.nodes)
     active = tuple(rule for rule in rules if rule.applicable(nodes))
     if not active:
@@ -152,14 +153,14 @@ def profile_rewrites(original, selected, args, config, *, rules=REWRITES, pool=N
                 return _compile_plan(original, args, config, plan, attempts, schedule=schedule, pool=pool)
 
             stage = comparison or KernelComparison(selected)
-            result, labels = tune(selected.runner, candidate, labels, args, config, original, default, compile_variant, comparison=stage)
+            result, labels = tune(selected.runner, candidate, labels, args, config, reference, default, compile_variant, comparison=stage)
             selected = stage.finish(args, config)
             comparison = None
         else:
             if comparison:
                 selected = comparison.finish(args, config)
                 comparison = None
-            result = select_fusion(selected.runner, candidate, args, config, reference=original)
+            result = select_fusion(selected.runner, candidate, args, config, reference=reference)
         label = " + ".join(labels)
         decision = result.fusion_decision
         if decision.accepted:

@@ -27,6 +27,7 @@ from .fx_ops import (
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
     rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
 )
+from .fx_reference import PartitionSources, record_collapse
 from .fx_views import materialize_views as _materialize_views
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
@@ -137,7 +138,7 @@ def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
             module = gm.get_submodule(str(node.target))
             # An opaque module may mutate its inputs or internal state. Keep
             # it in its original graph instead of moving partitions across it.
-            if type(module) not in _MODULE_TYPES and not is_plain_module(module, torch.nn.RMSNorm, torch.nn.GELU):
+            if not is_plain_module(module, *_MODULE_TYPES, torch.nn.RMSNorm, torch.nn.GELU):
                 return True
             if getattr(module, "inplace", False):
                 return True
@@ -250,7 +251,7 @@ class _SupportedOperators(OperatorSupportBase):
             module = submodules[node.target]
             if type(module) is torch.nn.GELU:
                 return is_plain_module(module, torch.nn.GELU) and gelu_partition_reason(node, self.placeholders, module) is None
-            return type(module) in _MODULE_TYPES
+            return is_plain_module(module, *_MODULE_TYPES)
         if node.op != "call_function":
             return False
         if _is_dtype_query(node):
@@ -299,9 +300,10 @@ def _build_fusion_runner(mod, config, pool):
 
 
 class _CompiledPartition(torch.nn.Module):
-    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport):
+    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, *, reference=None):
         super().__init__()
         self.original = original
+        self.reference = original if reference is None else reference
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
@@ -324,16 +326,16 @@ class _CompiledPartition(torch.nn.Module):
             if self.config.strict:
                 raise
             logger.debug("Ascend partition %s uses Torch: %s", self.report.name, error, exc_info=True)
-            return self.original.forward, f"{type(error).__name__}: {error}"
+            return self.reference.forward, f"{type(error).__name__}: {error}"
 
         from .fusion import GraphValidationError, validate_runner
 
         try:
-            validate_runner(baseline, self.original, args, config=self.config)
+            validate_runner(baseline, self.reference, args, config=self.config)
         except GraphValidationError as error:
             if self.config.strict:
                 raise
-            return self.original.forward, str(error)
+            return self.reference.forward, str(error)
         selected = baseline
         if self.config.fusion == "profile":
             from .fusion import FusionDecision, KernelComparison, SelectedRunner, select_fusion
@@ -349,13 +351,13 @@ class _CompiledPartition(torch.nn.Module):
                 if self.config.benchmark_backend == "kernel" and args[0].device.type == "npu":
                     selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
                     try:
-                        validate_runner(candidate, self.original, args, config=self.config)
+                        validate_runner(candidate, self.reference, args, config=self.config)
                     except GraphValidationError as error:
                         selected.fusion_decision = FusionDecision(False, str(error))
                     else:
                         comparison = KernelComparison(selected, candidate, full_failure)
                 else:
-                    selected = select_fusion(baseline, candidate, args, self.config, reference=self.original)
+                    selected = select_fusion(baseline, candidate, args, self.config, reference=self.reference)
                     if full_failure:
                         decision = selected.fusion_decision
                         selected.fusion_decision = replace(
@@ -363,7 +365,7 @@ class _CompiledPartition(torch.nn.Module):
                         )
             from .candidates import profile_rewrites
 
-            selected = profile_rewrites(self.original, selected, args, self.config, pool=pool, comparison=comparison)
+            selected = profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
         return selected, None
 
     def forward(self, *args):
@@ -457,6 +459,7 @@ def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
         if rhs is not node or example_value(source, {}).shape[-1] <= 1:
             continue
         user = node.next
+        record_collapse(user, (node, user), (user,))
         user.meta["folded_transpose"] = node.name
         user.op, user.target, user.args, user.kwargs = "call_function", bmm_nt, (lhs, source), {}
         graph.erase_node(node)
@@ -521,6 +524,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
+        sources = PartitionSources(gm, partitioned)
         _fold_bmm_transposes(partitioned)
         _materialize_matmul_transposes(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
@@ -564,7 +568,16 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
                                      node_names=node_names, targets=targets)
             report.partitions.append(status)
-            partitioned.set_submodule(name, _CompiledPartition(partitioned.get_submodule(name), local_config, status))
+            region = partitioned.get_submodule(name)
+            try:
+                reference = sources.reference(region)
+            except UnsupportedGraphError as error:
+                if local_config.strict:
+                    raise
+                # No graph operation has run yet. Discard the entire rewrite
+                # if its original inputs and outputs cannot be reconstructed.
+                return _fallback(original, str(error))
+            partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))
 
         def run(*args):
             # A global hook can also be registered after this graph was cached.
