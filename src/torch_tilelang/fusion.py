@@ -20,6 +20,7 @@ from torch.utils import _pytree
 from tilelang import tvm
 from tvm import relax, tirx
 
+from .diagnostics import record
 from .compat.profiler import measure as _measure
 from .compat.profiler import measure_kernel_pair
 from .errors import MeasurementUnavailableError
@@ -39,14 +40,10 @@ def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
     Unsupported fused groups are rejected by target scheduling and the caller
     retains its independently compiled baseline.
     """
-    return tvm.transform.Sequential(
-        [
-            relax.transform.AnnotateTIROpPattern(),
-            relax.transform.FuseOps(),
-            relax.transform.FuseTIR(),
-            relax.transform.DeadCodeElimination(),
-        ]
-    )(mod)
+    grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)
+    fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)
+    record("fused", mod, grouped, fused, "FuseOps + FuseTIR")
+    return fused
 
 
 def linear_relu_candidate(mod: tvm.IRModule) -> tvm.IRModule | None:
@@ -70,6 +67,7 @@ def linear_relu_candidate(mod: tvm.IRModule) -> tvm.IRModule | None:
         return None
     grouped = relax.transform.FuseOpsByPattern(patterns)(mod)
     fused = relax.transform.DeadCodeElimination()(relax.transform.FuseTIR()(grouped))
+    record("fused", mod, grouped, fused, "Linear + ReLU")
     return fused if kernel_count(fused) < kernel_count(mod) else None
 
 
@@ -301,6 +299,7 @@ class KernelComparison:
             decision = _kernel_decision(base, samples[1], config)
             if self.retry_reason:
                 decision = replace(decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})")
+            record("event", "initial fusion", runner=self.candidate, decision=decision)
             if decision.accepted:
                 base = samples[1]
                 self.selected = SelectedRunner(self.candidate, decision)

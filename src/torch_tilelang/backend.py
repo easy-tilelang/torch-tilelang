@@ -18,6 +18,7 @@ from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .compat.tilelang import KernelReport, gemm_dma_reason
+from .diagnostics import Diagnostics, record
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
@@ -59,6 +60,7 @@ class GraphReport:
     partitions: list[PartitionReport] = field(default_factory=list)
     fallback_reason: str | None = None
     native_nodes: list[NativeNodeReport] = field(default_factory=list)
+    diagnostics_path: str | None = None
 
 
 _METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
@@ -293,6 +295,7 @@ def _build_fusion_runner(mod, config, pool):
     except Exception as error:
         # A different producer (e.g. a reduction) can block whole-partition
         # fusion even though all the GEMM epilogues are schedulable.
+        record("event", "FuseOps + FuseTIR", error=f"{type(error).__name__}: {error}")
         logger.debug("Full fusion failed, checking Linear + ReLU pairs", exc_info=True)
         targeted = linear_relu_candidate(mod)
         if targeted is None:
@@ -310,6 +313,7 @@ class _CompiledPartition(torch.nn.Module):
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._signature = None
         self._runner = None
+        self.diagnostics = None
         self._compile_lock = threading.Lock()
 
     def _prepare(self, args):
@@ -337,15 +341,18 @@ class _CompiledPartition(torch.nn.Module):
             if self.config.strict:
                 raise
             return self.reference.forward, str(error)
+        record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
         selected = baseline
         if self.config.fusion == "profile":
             from .fusion import FusionDecision, KernelComparison, SelectedRunner, select_fusion
 
             comparison = None
+            candidate = None
 
             try:
                 candidate, full_failure = _build_fusion_runner(mod, self.config, pool)
             except Exception as error:
+                record("event", "fusion compilation", error=f"{type(error).__name__}: {error}")
                 logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
                 selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
             else:
@@ -364,6 +371,8 @@ class _CompiledPartition(torch.nn.Module):
                         selected.fusion_decision = replace(
                             decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
                         )
+            if comparison is None:
+                record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
             from .candidates import profile_rewrites
 
             selected = profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
@@ -375,7 +384,13 @@ class _CompiledPartition(torch.nn.Module):
         run_with_storage_formats = None
         with self._compile_lock:
             if signature != self._signature:
-                runner, fallback_reason = self._prepare(args)
+                if self.diagnostics is None:
+                    runner, fallback_reason = self._prepare(args)
+                else:
+                    with self.diagnostics.capture(self.report.name, args):
+                        runner, fallback_reason = self._prepare(args)
+                        record("event", "final", fallback=fallback_reason, decision=getattr(runner, "fusion_decision", None))
+                        record("finish", runner)
                 self.report.kernel_count = getattr(runner, "kernel_count", 0)
                 self.report.compiled = self.report.kernel_count > 0
                 self.report.kernels = getattr(runner, "kernel_reports", ())
@@ -503,8 +518,39 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Resolve environment defaults when Dynamo compiles the graph, even
         # if the named entry point was already loaded earlier in the process.
         local_config = GraphConfig(**options) if config is None else replace(config, **options)
+        diagnostics = local_config.diagnostics
+        if diagnostics:
+            # Reporting must never change pool keys, schedule cache hits or generated code.
+            local_config = replace(local_config, diagnostics=False)
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
+        if not diagnostics:
+            return compile_graph(gm, example_inputs, local_config, context)
+        try:
+            dump = Diagnostics(diagnostics, gm, example_inputs, local_config)
+        except Exception:
+            logger.warning("Cannot initialize graph diagnostics", exc_info=True)
+            return compile_graph(gm, example_inputs, local_config, context)
+        try:
+            return compile_graph(gm, example_inputs, local_config, context, dump)
+        except Exception as error:
+            dump.data["error"] = f"{type(error).__name__}: {error}"
+            try:
+                dump.save()
+                logger.warning("Compilation failed. Diagnostics in %s", dump.root)
+            except Exception:
+                logger.warning("Cannot write graph diagnostics", exc_info=True)
+            raise
+
+    def compile_graph(gm, example_inputs, local_config, context, dump=None):
+        def publish(run, graph=None, sources=None):
+            if dump is not None:
+                try:
+                    dump.plan(run, graph, sources)
+                except Exception:
+                    logger.warning("Cannot publish graph diagnostics", exc_info=True)
+            return run
+
         ordered = local_config.partition_policy == "ordered"
         # Exported graphs retain their original compile ID. Only a graph from
         # the active Dynamo callback has a synthetic root whose hooks we skip.
@@ -518,11 +564,11 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if unsafe:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph contains mutation, aliases, or opaque effects")
-            return _fallback(original, "Graph contains mutation, aliases, or opaque effects")
+            return publish(_fallback(original, "Graph contains mutation, aliases, or opaque effects"))
         if not ordered and any(not isinstance(value, torch.Tensor) for value in example_inputs):
             if local_config.strict:
                 raise UnsupportedGraphError("Graph requires tensor-only static inputs")
-            return _fallback(original, "Graph requires tensor-only static inputs")
+            return publish(_fallback(original, "Graph requires tensor-only static inputs"))
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
@@ -565,7 +611,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if not planned:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")
-            return _fallback(original, "Graph has no supported Ascend partitions", report)
+            return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():
             status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
                                      node_names=node_names, targets=targets)
@@ -578,7 +624,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                     raise
                 # No graph operation has run yet. Discard the entire rewrite
                 # if its original inputs and outputs cannot be reconstructed.
-                return _fallback(original, str(error))
+                return publish(_fallback(original, str(error)))
             if not ordered:
                 # Use the recovered FX operations before any many-to-one rewrites.
                 ops = [n for n in reference.graph.nodes if n.op.startswith("call_")]
@@ -597,7 +643,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             return partitioned(*args)
 
         run.graph_report = report
-        return run
+        return publish(run, partitioned, sources)
 
     return backend
 

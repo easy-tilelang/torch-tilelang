@@ -38,6 +38,11 @@ class PartitionSources:
         for i, node in enumerate(working.graph.nodes):
             node.meta[_KEY] = _Origin((i,), (i,))
 
+    def names(self, partition):
+        """Original FX call sites, including operations absorbed by earlier rewrites."""
+        return {node.name: [self.nodes[i].name for i in node.meta[_KEY].operations]
+                for node in partition.graph.nodes if node.op.startswith("call_")}
+
     def reference(self, partition: fx.GraphModule) -> fx.GraphModule:
         """Bind original operations to the partition ABI, without following external producers."""
         graph = fx.Graph()

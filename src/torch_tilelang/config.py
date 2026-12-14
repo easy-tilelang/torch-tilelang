@@ -33,6 +33,7 @@ class GraphConfig:
     strict: bool = False
     partition_policy: str = "conservative"
     horizontal_autotune: bool = True
+    diagnostics: bool | str = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, str) or not self.target.strip():
@@ -57,6 +58,8 @@ class GraphConfig:
                 raise ValueError(f"{name} must be finite and in [0, 1)")
         if not isinstance(self.horizontal_autotune, bool):
             raise ValueError("horizontal_autotune must be a bool")
+        if not isinstance(self.diagnostics, (bool, str)) or isinstance(self.diagnostics, str) and not self.diagnostics.strip():
+            raise ValueError("diagnostics must be a bool or a nonempty output directory")
         if not isinstance(self.strict, bool):
             raise ValueError("strict must be a bool")
         if self.partition_policy not in ("conservative", "ordered"):

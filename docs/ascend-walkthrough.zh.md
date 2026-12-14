@@ -6,6 +6,28 @@
 
 示例使用同一 NPU 上的静态浮点张量。运行时需要已注册的 `tilelang` Dynamo 后端，以及支持所选 AscendC 或 PTO 路径的 TileLang 构建。只跟读 FX、Relax 和调度代码时，可以使用 CPU 或 Meta 样例生成 IR。
 
+### 一键查看编译诊断
+
+在传给 `torch.compile` 的 `options` 中加入 `"diagnostics": True`，其余选项保持原样。以下示例启用有序分区和实测选优。
+
+```python
+compiled = torch.compile(
+    model.eval(), backend="tilelang", dynamic=False,
+    options={"diagnostics": True, "partition_policy": "ordered", "fusion": "profile"},
+)
+with torch.inference_mode():
+    output = compiled(*inputs)
+```
+
+第一次调用时，终端打印 `[torch-tilelang] .../index.html`。执行完成后在浏览器打开它。默认根目录是当前工作目录的 `torch_tilelang_debug`，也可将 `True` 换为目录字符串，例如 `"diagnostics": "./reports/dlrm"`。每次 Dynamo 提交图都会创建独立的 `graph-*` 目录。同图同规格重复运行不重复导出。输入规格变化导致分区重新编译时，保留各版执行计划。使用 `make_backend` 的调用者也可从 `run.graph_report.diagnostics_path` 获取入口。
+
+- **FX 与分区断点** 展示 Dynamo 传给后端的节点、输入依赖、模块路径、源码栈和张量规格。模块路径和源码取决于 FX 元数据。点击 Kernel 名称可跳到对应启动位置。原生边界和编译回退分开记录。后端看不到 Dynamo 捕获前的代码或图间断点原因，排查图间中断可另开 `TORCH_LOGS=graph_breaks`。
+- **执行计划** 按启动顺序列出来源节点、实际符号、缓冲区 ABI、调度和 TIR。映射通过 FX 原始节点、导入时的 Relax 变量及融合前后数据依赖恢复。共享存储视图单独列出，无法核对的映射保留为空。相同符号的多次启动分别展示。源码中相邻的算子未合并，并不能说明已尝试过该组合。
+- **候选与调优记录** 可查看候选分组、失败的 PrimFunc、失败 IR、正确性与时间判定、缓存和最终选择。调优时间是分区测量结果，原始样本为毫秒，页面显示中位数微秒。通过收益阈值的方案可能在后续择优中被替换。未执行的候选没有测量值。逐算子时间需用实际 Kernel 名称及启动次序关联 msprof。
+- **文件** 包括 `report.json`、原始及分区后的 FX 代码、各分区改写前后的 FX、基线与最终 Relax、调度前 IR，以及按启动编号保存的 `launch-*.tir.txt`。TIR 来自交给 TileLang 编译的调度后 PrimFunc，包含实际 global_symbol。下载离线报告时保留整个子目录以使用相对链接。
+
+诊断默认关闭。开启后会增加编译和文件写入开销，复用原有候选和计时流程，不额外运行模型。报告可能包含本地路径、源码片段、形状及 IR 常量，分享前请检查内容。
+
 ## 2. 系统定位与架构
 
 ### 2.1 定位
@@ -133,6 +155,7 @@ def backend(gm, example_inputs, **kwargs):
 | `min_speedup` | 0.05 | 融合接受阈值 |
 | `max_regression` | 0.02 | 默认模式下单轮降幅相对最低目标的允许偏差 |
 | `benchmark_repeats` | 3 | ≥3 |
+| `diagnostics` | `False` | `True` 启用离线报告，也可指定目录字符串 |
 | `horizontal_autotune` | `True` | 在 NPU 上配合 `fusion="profile"` 和 `benchmark_backend="kernel"` 启用水平融合调优 |
 | `benchmark_backend` | `kernel` | `kernel` 累计设备内核时长，也可显式选用原有的 `event` 或 `msprof` |
 | `strict` | `False` | 为 `True` 时传播整图拒绝和基线分区编译、校验错误 |

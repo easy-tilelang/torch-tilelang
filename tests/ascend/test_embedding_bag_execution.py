@@ -80,3 +80,29 @@ def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
     offsets.copy_(torch.tensor([0, 1, 4, 4, 4], dtype=offsets.dtype, device="npu"))
     ids.fill_(2)
     torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+def test_one_click_diagnostics_tracks_grouped_launch(tmp_path):
+    import json
+
+    def model(idx, off, a, b):
+        return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum") for w in (a, b))
+
+    torch._dynamo.reset()
+    compiled = torch.compile(model, backend="tilelang", fullgraph=True, dynamic=False, options={
+        "partition_policy": "ordered", "fusion": "profile", "diagnostics": str(tmp_path),
+    })
+    args = (torch.arange(1280, device="npu"), torch.arange(256, device="npu") * 5,
+            torch.randn(1300, 16, device="npu"), torch.randn(1400, 16, device="npu"))
+    with torch.inference_mode():
+        torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
+    path, = tmp_path.glob("graph-*/report.json")
+    part, = json.loads(path.read_text())["partitions"].values()
+    version, = part["versions"]
+    assert not version["warnings"] and not version["unmapped"]
+    # Selection depends on load. Check the grouped candidate even if the baseline wins.
+    assert any(len(op["fx"]) == 2 and op["primitive"] == "grouped_embedding_bag"
+               for plan in version["plans"] for op in plan["operations"])
+    for launch in version["launches"]:
+        assert launch["kernel"]["kernel_id"] in (path.parent / launch["tir"]).read_text()

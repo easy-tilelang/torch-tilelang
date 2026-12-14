@@ -10,6 +10,7 @@ import logging
 from torch import fx
 from tvm import relax
 
+from .diagnostics import record
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig
 from .horizontal import vector_core_budget
@@ -137,10 +138,12 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
         try:
             candidate, labels = _compile_plan(original, args, config, plan, attempts, pool=pool, defer=enabled)
             if candidate is None:
+                record("event", "rewrite", rules=[r.option for r in plan], result="no applicable lowering")
                 continue
         except Exception as error:
             logger.debug("Rewrite compilation failed", exc_info=True)
             name = "+".join(rule.option for rule in plan)
+            record("event", "rewrite", rules=name, error=str(error))
             attempts.append(f"{name} compilation failed: {error}")
             continue
 
@@ -171,6 +174,7 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
             result = select_fusion(selected.runner, candidate, args, config, reference=reference)
         label = " + ".join(labels)
         decision = result.fusion_decision
+        record("event", "rewrite", rules=[r.option for r in plan], applied=labels, decision=decision)
         if decision.accepted:
             result.fusion_decision = replace(decision, reason=f"{label}: {decision.reason}")
             selected = result

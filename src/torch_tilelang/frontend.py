@@ -13,6 +13,7 @@ from tilelang import tvm
 from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
+from .diagnostics import record
 from .config import GraphConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
@@ -262,10 +263,12 @@ class _AscendFXImporter(TorchFXImporter):
                 width = int(x.struct_info.shape.values[-1])
                 _, rows, cols = map(int, base.struct_info.shape.values)
                 if width <= 32 and int(first.struct_info.shape[0]) <= rows * cols:
-                    return self.block_builder.emit_te(
+                    result = self.block_builder.emit_te(
                         indexed_dot, x, y, first, second, primfunc_name_hint="indexed_dot",
                         primfunc_attrs={"tl.indexed_dot": 1},
                     )
+                    record("merge", result, producer, node)
+                    return result
             return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
         return super()._getitem(node)
 
@@ -800,4 +803,5 @@ def fx_to_relax(
         mod["main"] = mod["main"].with_attr(TRANSPOSE_VIEWS_ATTR, 1)
     if importer.requires_ascend_scalar_rounding:
         mod["main"] = mod["main"].with_attr(ASCEND_SCALAR_ROUNDING_ATTR, 1)
+    record("lowered", mod, importer.env, [k for k, v in (("fuse_bags", fuse_bags), ("fuse_gather", fuse_gather)) if v])
     return mod

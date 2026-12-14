@@ -8,3 +8,4 @@ dist/
 *.egg-info/
 .vscode/
 tmp/
+torch_tilelang_debug/

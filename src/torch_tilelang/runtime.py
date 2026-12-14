@@ -15,6 +15,7 @@ import torch
 from tilelang import tvm
 from tvm import relax, tirx
 
+from .diagnostics import record
 from .config import GraphConfig
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, UnsupportedGraphError
 from .fx_ops import is_plain_reshape_source, is_plain_tensor
@@ -285,7 +286,11 @@ class TorchGraphRunner:
                 func = func.with_attr(KERNEL_ALIGNMENT_ATTR, alignment)
             if transpose_indices:
                 func = func.with_attr(TIR_TRANSPOSE_ATTR, transpose_indices)
-            kernel = compiler(func, self.config)
+            try:
+                kernel = compiler(func, self.config)
+            except Exception as exc:
+                record("candidate", self, failed=name, error=f"{type(exc).__name__}: {exc}")
+                raise
             actual_context = getattr(kernel, "backend_context", None)
             if actual_context is not None:
                 actual_pair = (actual_context.module.name, actual_context.execution_backend.name)
@@ -298,6 +303,7 @@ class TorchGraphRunner:
             self.kernels[label] = kernel
         # One compiled variant can be launched repeatedly. Keep plan order.
         self._launches = tuple(compiled_kernels[key] for key in launches)
+        record("candidate", self)
 
     @property
     def kernel_reports(self):
@@ -328,6 +334,7 @@ class TorchGraphRunner:
             buffer_indices = transposed_inputs + tuple(len(inputs) + i for i in transposed_outputs)
             key = (expr.args[0].name_hint, buffer_indices)
             launches.append(key)
+            record("launch", self, expr)
             width = variants.get(key, 0)
             for layout in input_layouts:
                 if layout.alignment:

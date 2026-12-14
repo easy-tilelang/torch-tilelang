@@ -16,6 +16,7 @@ import tilelang
 import torch
 from tilelang import tvm
 
+from .diagnostics import record
 from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
 from .config import GraphConfig
@@ -134,7 +135,9 @@ def _key(runner, args, config, default):
     inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in tensors]
     versions = (torch.__version__, getattr(sys.modules.get("torch_npu"), "__version__", None),
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
-    signature = (_CACHE_VERSION, versions, name, inputs, asdict(config), astuple(default),
+    options = asdict(config)
+    options.pop("diagnostics", None)
+    signature = (_CACHE_VERSION, versions, name, inputs, options, astuple(default),
                  runner.mod.script(), str(getattr(runner, "config", "")))
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
@@ -210,6 +213,7 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
                 else:
                     runner, applied = compile_variant(choice)
             except Exception as error:
+                record("event", "schedule", schedule=choice, error=str(error))
                 notes.append(f"{choice} compile failed: {error}")
                 continue
             if runner is None:
@@ -217,6 +221,7 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             try:
                 validate_runner(runner, reference, args, config=config)
             except GraphValidationError as error:
+                record("event", "schedule", runner=runner, schedule=choice, validation=str(error))
                 notes.append(f"{choice} invalid: {error}")
                 continue
             validated[choice] = (choice, runner, applied)
@@ -238,11 +243,14 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             break
         decisions = [_kernel_decision(samples[0], values, config) for values in samples[1:]]
         for (choice, runner, _), decision in zip(trials, decisions, strict=True):
+            record("event", "schedule", runner=runner, schedule=choice, decision=decision,
+                   kernels=runner.kernel_count, cache=source if choices is not schedules else None)
             status = "" if decision.accepted else f" ({decision.reason})"
             notes.append(f"{choice}={median(decision.candidate_device_ms) * 1000:.3f}us/{runner.kernel_count}K{status}")
         index = _winner(decisions, config.max_regression)
         if index is not None:
             choice, runner, applied = trials[index]
+            record("event", "winner", runner=runner, schedule=choice)
             _remember(key, choice)
             if path is not None and choices is schedules:
                 schedule_cache.store(path, digest, astuple(choice))
