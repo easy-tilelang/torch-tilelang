@@ -25,6 +25,7 @@ from .layout import (
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
+    describe_kernel,
     resolve_graph_context as _resolve_graph_context,
     resolved_config as _resolved_config,
 )
@@ -234,7 +235,7 @@ class TorchGraphRunner:
 
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
-        variants = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu))
+        variants, launches = self._build_execution_plan(compiled_kernels, _transposed_return_buffers(self.main, native=self._requires_npu))
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
         for (name, transpose_indices), alignment in variants.items():
@@ -254,6 +255,8 @@ class TorchGraphRunner:
             compiled_kernels[name, transpose_indices] = kernel
             label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
             self.kernels[label] = kernel
+        reports = {key: describe_kernel(kernel) for key, kernel in compiled_kernels.items()}
+        self.kernel_reports = tuple(reports[key] for key in launches if reports[key] is not None)
 
     def _build_execution_plan(self, kernels, transposed_returns):
         """Resolve IR once into Python operations and integer value slots."""
@@ -270,6 +273,8 @@ class TorchGraphRunner:
             steps.append((destination, reads, execute))
             return destination
 
+        launches = []
+
         def compile_call(expr, inputs):
             specs = self.output_specs[expr]
             input_layouts = tuple(slot_layouts.get(index, _DENSE) for index in inputs)
@@ -277,6 +282,7 @@ class TorchGraphRunner:
             transposed_outputs = tuple(i for i in range(len(specs)) if (expr, i) in transposed_returns)
             buffer_indices = transposed_inputs + tuple(len(inputs) + i for i in transposed_outputs)
             key = (expr.args[0].name_hint, buffer_indices)
+            launches.append(key)
             width = variants.get(key, 0)
             for layout in input_layouts:
                 if layout.alignment:
@@ -386,7 +392,7 @@ class TorchGraphRunner:
         self._execution_plan = tuple((destination, execute, tuple(releases[index]))
                                      for index, (destination, _, execute) in enumerate(steps))
         self._num_slots = len(self.input_specs) + len(steps)
-        return variants
+        return variants, launches
 
     def _check_device(self, device):
         if self._requires_npu and device.type != "npu":

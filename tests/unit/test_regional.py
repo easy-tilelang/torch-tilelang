@@ -6,6 +6,7 @@ from torch import fx
 
 from torch_tilelang import GraphConfig, backend, fusion, regional, selection
 from torch_tilelang.ordered import Proposal
+from torch_tilelang.compat.tilelang import KernelReport
 
 
 def test_interval_selection():
@@ -16,6 +17,7 @@ def test_interval_selection():
 
 def _build(gm, args, config):
     gm.kernel_count = 1
+    gm.kernel_reports = (KernelReport('test_kernel', 'test', (), ()),)
     return gm
 
 
@@ -50,7 +52,8 @@ def test_overlapping_and_native_gap(monkeypatch, reject):
     for size in (2, 2, 4):
         inputs = (torch.randn(size), torch.randn(size))
         torch.testing.assert_close(part(*inputs), gm(*inputs))
-        assert report.kernel_count == (0 if reject else 2)
+        assert report.kernel_count == len(report.kernels) == (0 if reject else 2)
+        assert all(bool(g.kernels) == g.selected for g in report.groups)
         assert [g.selected for g in report.groups] == [not reject, False, not reject]
         assert "overlap" in report.groups[1].rejection
         assert report.fusion_decision.accepted != reject

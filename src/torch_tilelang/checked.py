@@ -3,7 +3,7 @@
 import torch
 from torch.utils import _pytree
 
-from .compat.tilelang import compile_kernel
+from .compat.tilelang import compile_kernel, describe_kernel
 from .frontend import UnsupportedGraphError
 from .fx_ops import is_plain_tensor
 from .layout import input_offset_alignment
@@ -33,6 +33,8 @@ class CheckedReduction:
         self.structure = structure
         self._flat_tuple = structure.type is tuple and structure.num_nodes == structure.num_leaves + 1
         self.kernel = compile_kernel(func, config)
+        report = describe_kernel(self.kernel)
+        self.kernel_reports = (report,) if report is not None else ()
 
     def __call__(self, *inputs):
         outputs = [inputs[slot].new_empty(shape) for slot, shape in self.outputs]

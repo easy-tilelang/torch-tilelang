@@ -11,6 +11,7 @@ import torch
 from torch import fx
 from torch.fx.passes.utils.fuser_utils import fuse_as_graphmodule
 
+from .compat.tilelang import KernelReport
 from .fusion import FusionDecision, SelectedRunner, select_fusion
 from .ordered import Proposal
 from .tuning import Trial, Tunable, select_schedule
@@ -25,6 +26,7 @@ class GroupReport:
     rejection: str | None = None
     schedule: str = "configured"
     trials: tuple[Trial, ...] = ()
+    kernels: tuple[KernelReport, ...] = ()
 
 
 @dataclass
@@ -100,6 +102,9 @@ def _compose(original, nodes, choices):
             reduced[node] = any(reduced[n] for n in node.all_input_nodes)
     runner = fx.GraphModule(modules, graph)
     runner.kernel_count = sum(c.runner.kernel_count for c in choices)
+    runner.kernel_reports = tuple(
+        kernel for choice in choices for kernel in getattr(choice.runner, "kernel_reports", ())
+    )
     output = next(n for n in original.graph.nodes if n.op == "output")
     runner.output_reductions = tuple(reduced[n] for n in torch.utils._pytree.tree_leaves(output.args[0]))
     runner.has_transpose_views = any(getattr(c.runner, "has_transpose_views", False) for c in choices)
@@ -154,7 +159,9 @@ def select_region(original, args, config, report, proposals):
     decision = result.fusion_decision
     for choice in selected:
         choice.report.selected = decision.accepted
-        if not decision.accepted:
+        if decision.accepted:
+            choice.report.kernels = getattr(choice.runner, "kernel_reports", ())
+        else:
             choice.report.rejection = f"region rejected: {decision.reason}"
     report.groups = groups
     return result, None if decision.accepted else decision.reason

@@ -228,7 +228,7 @@ compiled = torch.compile(model, backend="tilelang", options=options, fullgraph=T
 
 [间接寻址归约](../src/torch_tilelang/checked.py) 为每个独立检查范围写入一个字节的状态。每次调用都在返回结果前读取本次状态，保证越界错误先于后续原生写操作抛出。此处仍有设备到主机的同步开销，测量时应同时报告主机延迟和设备 kernel 耗时。
 
-下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。`native_nodes`、分区的 `node_names` 和 `targets` 由有序策略填写。默认策略也提供内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
+下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。有序策略填写 `native_nodes`。分区的 `node_names` 和 `targets` 记录 FX 来源。[报告结构](../src/torch_tilelang/backend.py)
 
 ```python
 import torch
@@ -253,7 +253,15 @@ torch.testing.assert_close(compiled(x, bias, scale), model(x, bias, scale))
 report, = reports
 print([node.target for node in report.native_nodes])
 print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.partitions])
+for part in report.partitions:
+    for owner in part.groups or [part]:
+        for kernel in owner.kernels:
+            print(part.name, owner.node_names, kernel.name, kernel.buffer_shapes, kernel.buffer_dtypes)
 ```
+
+AscendC 编译时自动生成形如 `relu_3af1d272_kernel` 的设备名称。可将 msprof 的 `Op Name` 或 `kernel_details.csv` 的 `Name` 与 `kernel.name` 对照。`kernel_id` 取自调度后 PrimFunc（排除全局符号）、目标及执行后端的 SHA-256 前 8 位十六进制字符。它用于分析，同一实现可在多个位置复用，编译缓存仍由 TileLang 管理。升级后首次编译可能重新生成缓存。
+
+`kernels` 按当前执行计划的调用顺序列出 TileLang 内核，保留重复调用，跳过原生回退与未采纳候选。形状和类型按内核参数顺序排列，包含输出及检查状态缓冲区。多内核分区中的 `node_names` 表示整个分区或选中组的来源，不能与内核列表逐项配对。区分同名调用时还需结合分区、组和调用顺序。
 
 本例应看到一个 `sin` 原生节点，以及按执行顺序计数的两个分区 `[(2, 1, 0), (1, 1, 0)]`。若直接向 `make_backend` 提供已有 FX 图，应在建图前注册模块级 hook。后来替换根模块上的 buffer，或在分区编译后新加局部 hook 时，需要从更新后的 FX 模块重新构造运行器，旧运行器可能继续读取原 buffer 或跳过新 hook。
 

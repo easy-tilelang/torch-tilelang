@@ -17,6 +17,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
+from .compat.tilelang import KernelReport
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_ops import (
@@ -25,7 +26,7 @@ from .fx_ops import (
     rms_norm_argument_reason, transpose_view_input,
 )
 from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose, make_static_guard
-from .ordered import NativeNodeReport, PartitionPlan, partition_in_order
+from .ordered import NativeNodeReport, PartitionPlan, partition_in_order, target_name
 from .regional import partition_regions
 from .selection import GroupReport, select_region
 from .horizontal import horizontal_regions
@@ -52,6 +53,7 @@ class PartitionReport:
     node_names: tuple[str, ...] = ()
     targets: tuple[str, ...] = ()
     groups: list[GroupReport] = field(default_factory=list)
+    kernels: tuple[KernelReport, ...] = ()
 
 
 @dataclass
@@ -374,6 +376,7 @@ class _CompiledPartition(torch.nn.Module):
                 runner, fallback_reason = self._prepare(args)
                 self.report.kernel_count = getattr(runner, "kernel_count", 0)
                 self.report.compiled = self.report.kernel_count > 0
+                self.report.kernels = getattr(runner, "kernel_reports", ())
                 self.report.fallback_reason = fallback_reason
                 self.report.fusion_decision = getattr(runner, "fusion_decision", None)
                 self.report.target_backend = getattr(runner, "target_backend", None) or self.report.target_backend
@@ -487,10 +490,12 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
             if partitions:
                 partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
-            planned = {
-                str(node.target): PartitionPlan() for node in partitioned.graph.nodes
-                if node.op == "call_module" and str(node.target).startswith("tilelang_partition_")
-            } if partitions else {}
+            planned = {}
+            for node in partitioned.graph.nodes:
+                if partitions and node.op == "call_module" and str(node.target).startswith("tilelang_partition_"):
+                    subgraph = partitioned.get_submodule(node.target).graph
+                    ops = [n for n in subgraph.nodes if n.op.startswith("call_")]
+                    planned[node.target] = PartitionPlan(tuple(n.name for n in ops), tuple(map(target_name, ops)))
         if not planned:
             if local_config.strict:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")

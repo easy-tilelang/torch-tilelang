@@ -212,6 +212,9 @@ def test_native_kernel_compiler_forwards_the_selected_execution_mode(monkeypatch
     output = torch.empty_like(x)
     kernel(x, y, output)
     torch.testing.assert_close(output, x + y)
+    symbol = str(seen[0][0].attrs["global_symbol"])
+    assert symbol.startswith("add_") and len(symbol) == len("add_") + 8
+    assert str(func.attrs["global_symbol"]) == "add"
     assert seen[0][1].module.name == target
     assert seen[0][1].execution_backend.name == execution
 
@@ -2221,3 +2224,34 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
     assert set(part.node_names) == {n.name for n in gm.graph.nodes if n.target in ("half", torch.relu)}
     assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
     assert [n.name for n in run.graph_report.native_nodes] == [n.name for n in gm.graph.nodes if n.target in (op, "float", torch.sin)]
+
+
+def test_kernel_symbols_describe_implementation_and_preserve_launch_order(monkeypatch):
+    import json
+    from dataclasses import asdict
+    from torch_tilelang.compat.tilelang import named_primfunc
+
+    def compiler(func, cfg):
+        kernel = _cpu_kernel_compiler(func, cfg)
+        kernel.prim_func = named_primfunc(func, cfg)
+        return kernel
+
+    backend = _cpu_backend(monkeypatch, compiler=compiler)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.relu(x)))
+    ids = []
+    for size, dtype in [(4, torch.float32), (8, torch.float32), (4, torch.float16), (4, torch.float32)]:
+        x = torch.randn(2, size, dtype=dtype)
+        run = backend(gm, (x,))
+        torch.testing.assert_close(run(x), gm(x))
+        report, = run.graph_report.partitions
+        assert report.node_names == ("relu", "relu_1")
+        assert report.kernel_count == len(report.kernels) == 2
+        first, second = report.kernels
+        assert first == second
+        assert first.name == f"relu_{first.kernel_id}_kernel"
+        assert len(first.kernel_id) == 8
+        assert first.buffer_shapes == ((2, size), (2, size))
+        assert first.buffer_dtypes == (str(dtype).removeprefix("torch."),) * 2
+        ids.append(first.kernel_id)
+        json.dumps(asdict(run.graph_report))
+    assert ids[0] == ids[-1] and len(set(ids)) == 3
