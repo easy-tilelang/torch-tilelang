@@ -1,0 +1,443 @@
+# from tvm.script import tirx as T
+
+@T.prim_func
+def fused_linear_nt_relu(A_handle: T.handle, B_handle: T.handle, inp_2: T.Buffer((T.int64(64),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 13), strides=(13, 1))
+    B = T.match_buffer(B_handle, (64, 13), strides=(13, 1))
+    C = T.match_buffer(C_handle, (4, 64), strides=(64, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 64), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 16), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((64, 16), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 64), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 64), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(1, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 16], 1, 16, 16), T.region(a_l1[0, 0], 2, 16, 16))
+                            T.ascend_copy(T.region(B[0, kt * 16], 1, 64, 16), T.region(b_l1[0, 0], 2, 64, 16))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 16), T.region(b_l1[0, 0], 1, 64, 16), T.region(accumulator[0, 0], 3, 16, 64), T.bool(False), T.bool(True), 16, 64, 16, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 64), T.region(accumulator_ub[0, 0], 2, 16, 64), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16, annotations={"coalesced_width": 1}):
+                                for j in T.parallel(64):
+                                    if m_start + i < 4 and j < 64:
+                                        C[m_start + i, j] = T.Select(accumulator_ub[i, j] + inp_2[T.Cast("int64", j)] <= T.float32(0.0), T.float32(0.0), accumulator_ub[i, j] + inp_2[T.Cast("int64", j)])
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def fused_linear_nt1_relu(A_handle: T.handle, B_handle: T.handle, inp_4: T.Buffer((T.int64(64),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 64), strides=(64, 1))
+    B = T.match_buffer(B_handle, (64, 64), strides=(64, 1))
+    C = T.match_buffer(C_handle, (4, 64), strides=(64, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 64), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 64), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((64, 64), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 64), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 64), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(1, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 64], 1, 16, 64), T.region(a_l1[0, 0], 2, 16, 64))
+                            T.ascend_copy(T.region(B[0, kt * 64], 1, 64, 64), T.region(b_l1[0, 0], 2, 64, 64))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 64), T.region(b_l1[0, 0], 1, 64, 64), T.region(accumulator[0, 0], 3, 16, 64), T.bool(False), T.bool(True), 16, 64, 64, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 64), T.region(accumulator_ub[0, 0], 2, 16, 64), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16, annotations={"coalesced_width": 1}):
+                                for j in T.parallel(64):
+                                    if m_start + i < 4 and j < 64:
+                                        C[m_start + i, j] = T.Select(accumulator_ub[i, j] + inp_4[T.Cast("int64", j)] <= T.float32(0.0), T.float32(0.0), accumulator_ub[i, j] + inp_4[T.Cast("int64", j)])
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def fused_linear_nt2_relu1(A_handle: T.handle, B_handle: T.handle, inp_6: T.Buffer((T.int64(16),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 64), strides=(64, 1))
+    B = T.match_buffer(B_handle, (16, 64), strides=(64, 1))
+    C = T.match_buffer(C_handle, (4, 16), strides=(16, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 16), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 64), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((16, 64), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 16), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 16), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(1, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 64], 1, 16, 64), T.region(a_l1[0, 0], 2, 16, 64))
+                            T.ascend_copy(T.region(B[0, kt * 64], 1, 16, 64), T.region(b_l1[0, 0], 2, 16, 64))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 64), T.region(b_l1[0, 0], 1, 16, 64), T.region(accumulator[0, 0], 3, 16, 16), T.bool(False), T.bool(True), 16, 16, 64, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 16), T.region(accumulator_ub[0, 0], 2, 16, 16), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16, annotations={"coalesced_width": 1}):
+                                for j in T.parallel(16):
+                                    if m_start + i < 4 and j < 16:
+                                        C[m_start + i, j] = T.Select(accumulator_ub[i, j] + inp_6[T.Cast("int64", j)] <= T.float32(0.0), T.float32(0.0), accumulator_ub[i, j] + inp_6[T.Cast("int64", j)])
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def grouped_embedding_bag(inp_7: T.Buffer((T.int64(20),), "int64"), inp_9: T.Buffer((T.int64(4),), "int64"), inp_8: T.Buffer((T.int64(1000), T.int64(16)), "float32"), inp_10: T.Buffer((T.int64(20),), "int64"), inp_12: T.Buffer((T.int64(4),), "int64"), inp_11: T.Buffer((T.int64(1200), T.int64(16)), "float32"), inp_13: T.Buffer((T.int64(20),), "int64"), inp_15: T.Buffer((T.int64(4),), "int64"), inp_14: T.Buffer((T.int64(800), T.int64(16)), "float32"), inp_16: T.Buffer((T.int64(20),), "int64"), inp_18: T.Buffer((T.int64(4),), "int64"), inp_17: T.Buffer((T.int64(2000), T.int64(16)), "float32"), embedding_bag_0: T.Buffer((T.int64(4), T.int64(16)), "float32"), embedding_bag_1: T.Buffer((T.int64(4), T.int64(16)), "float32"), embedding_bag_2: T.Buffer((T.int64(4), T.int64(16)), "float32"), embedding_bag_3: T.Buffer((T.int64(4), T.int64(16)), "float32")):
+    T.func_attr({"op_pattern": 4, "tirx.is_scheduled": True, "tirx.is_tilelang_kernel": True, "tirx.noalias": True, "tl.bag_group": 4, "tl.graph_schedule": "grouped_embedding_bag"})
+    core = T.launch_thread("blockIdx.x", 4)
+    with T.sblock("tilelang_root", no_realize=True):
+        T.reads()
+        T.writes()
+        if core >= 0 and core < 1:
+            with T.sblock("SIMT_VF", no_realize=True):
+                T.reads()
+                T.writes()
+                T.sblock_attr({"tl.vf_source_index": 0})
+                eb_acc = T.sblock_alloc_buffer((1,), scope="local")
+                thread_0 = T.launch_thread("threadIdx.x", 128)
+                thread_y = T.launch_thread("threadIdx.y", 1)
+                thread_z = T.launch_thread("threadIdx.z", 1)
+                T.attr("simtvf", "tl.simtvf_scope", 1)
+                for step_0 in range(1):
+                    if (T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0) < T.int64(64):
+                        eb_acc[0] = T.float32(0.0)
+                        for eb_k in range(T.Cast("int32", T.Select(((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) // T.int64(16) + T.int64(1) < T.int64(4), inp_9[T.min(((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) // T.int64(16) + T.int64(1), T.int64(3))], T.int64(20)) - inp_9[((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) // T.int64(16)])):
+                            eb_acc[0] = eb_acc[0] + inp_8[inp_7[T.min(inp_9[((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) // T.int64(16)] + T.Cast("int64", eb_k), T.int64(19))], ((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) % T.int64(16)]
+                        embedding_bag_0[((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) // T.int64(16), ((T.Cast("int64", step_0) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", thread_0)) % T.int64(16)] = eb_acc[0]
+        if core >= 1 and core < 2:
+            with T.sblock("SIMT_VF", no_realize=True):
+                T.reads()
+                T.writes()
+                T.sblock_attr({"tl.vf_source_index": 1})
+                eb_acc = T.sblock_alloc_buffer((1,), scope="local")
+                thread_1 = T.launch_thread("threadIdx.x", 128)
+                thread_y = T.launch_thread("threadIdx.y", 1)
+                thread_z = T.launch_thread("threadIdx.z", 1)
+                T.attr("simtvf", "tl.simtvf_scope", 1)
+                for step_1 in range(1):
+                    if (T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1) < T.int64(64):
+                        eb_acc[0] = T.float32(0.0)
+                        for eb_k in range(T.Cast("int32", T.Select(((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) // T.int64(16) + T.int64(1) < T.int64(4), inp_12[T.min(((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) // T.int64(16) + T.int64(1), T.int64(3))], T.int64(20)) - inp_12[((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) // T.int64(16)])):
+                            eb_acc[0] = eb_acc[0] + inp_11[inp_10[T.min(inp_12[((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) // T.int64(16)] + T.Cast("int64", eb_k), T.int64(19))], ((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) % T.int64(16)]
+                        embedding_bag_1[((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) // T.int64(16), ((T.Cast("int64", step_1) + T.Cast("int64", core - 1)) * T.int64(128) + T.Cast("int64", thread_1)) % T.int64(16)] = eb_acc[0]
+        if core >= 2 and core < 3:
+            with T.sblock("SIMT_VF", no_realize=True):
+                T.reads()
+                T.writes()
+                T.sblock_attr({"tl.vf_source_index": 2})
+                eb_acc = T.sblock_alloc_buffer((1,), scope="local")
+                thread_2 = T.launch_thread("threadIdx.x", 128)
+                thread_y = T.launch_thread("threadIdx.y", 1)
+                thread_z = T.launch_thread("threadIdx.z", 1)
+                T.attr("simtvf", "tl.simtvf_scope", 1)
+                for step_2 in range(1):
+                    if (T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2) < T.int64(64):
+                        eb_acc[0] = T.float32(0.0)
+                        for eb_k in range(T.Cast("int32", T.Select(((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) // T.int64(16) + T.int64(1) < T.int64(4), inp_15[T.min(((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) // T.int64(16) + T.int64(1), T.int64(3))], T.int64(20)) - inp_15[((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) // T.int64(16)])):
+                            eb_acc[0] = eb_acc[0] + inp_14[inp_13[T.min(inp_15[((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) // T.int64(16)] + T.Cast("int64", eb_k), T.int64(19))], ((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) % T.int64(16)]
+                        embedding_bag_2[((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) // T.int64(16), ((T.Cast("int64", step_2) + T.Cast("int64", core - 2)) * T.int64(128) + T.Cast("int64", thread_2)) % T.int64(16)] = eb_acc[0]
+        if core >= 3 and core < 4:
+            with T.sblock("SIMT_VF", no_realize=True):
+                T.reads()
+                T.writes()
+                T.sblock_attr({"tl.vf_source_index": 3})
+                eb_acc = T.sblock_alloc_buffer((1,), scope="local")
+                thread_3 = T.launch_thread("threadIdx.x", 128)
+                thread_y = T.launch_thread("threadIdx.y", 1)
+                thread_z = T.launch_thread("threadIdx.z", 1)
+                T.attr("simtvf", "tl.simtvf_scope", 1)
+                for step_3 in range(1):
+                    if (T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3) < T.int64(64):
+                        eb_acc[0] = T.float32(0.0)
+                        for eb_k in range(T.Cast("int32", T.Select(((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) // T.int64(16) + T.int64(1) < T.int64(4), inp_18[T.min(((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) // T.int64(16) + T.int64(1), T.int64(3))], T.int64(20)) - inp_18[((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) // T.int64(16)])):
+                            eb_acc[0] = eb_acc[0] + inp_17[inp_16[T.min(inp_18[((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) // T.int64(16)] + T.Cast("int64", eb_k), T.int64(19))], ((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) % T.int64(16)]
+                        embedding_bag_3[((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) // T.int64(16), ((T.Cast("int64", step_3) + T.Cast("int64", core - 3)) * T.int64(128) + T.Cast("int64", thread_3)) % T.int64(16)] = eb_acc[0]
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def concatenate(lv5: T.Buffer((T.int64(4), T.int64(16)), "float32"), lv6: T.Buffer((T.int64(4), T.int64(16)), "float32"), lv7: T.Buffer((T.int64(4), T.int64(16)), "float32"), lv8: T.Buffer((T.int64(4), T.int64(16)), "float32"), lv9: T.Buffer((T.int64(4), T.int64(16)), "float32"), T_concat: T.Buffer((T.int64(4), T.int64(80)), "float32")):
+    T.func_attr({"op_pattern": 2, "tirx.is_scheduled": True, "tirx.is_tilelang_kernel": True, "tirx.noalias": True, "tl.graph_vector_width": 1})
+    concat_core = T.launch_thread("blockIdx.x", 1)
+    with T.sblock("tilelang_root", no_realize=True):
+        T.reads()
+        T.writes()
+        with T.sblock("SIMT_VF", no_realize=True):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"tl.vf_source_index": 0})
+            concat_thread = T.launch_thread("threadIdx.x", 128)
+            thread_y = T.launch_thread("threadIdx.y", 1)
+            thread_z = T.launch_thread("threadIdx.z", 1)
+            T.attr("simtvf", "tl.simtvf_scope", 1)
+            for concat_tile, concat_lane in T.grid(1, 8):
+                if concat_lane * 128 + concat_thread < 1024 and T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread) < T.int64(320):
+                    T_concat[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80)] = T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) >= T.int64(0) and (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) < T.int64(16), lv5[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80)))], T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) >= T.int64(16) and (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) < T.int64(32), lv6[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(16) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(16) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(16)))], T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) >= T.int64(32) and (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) < T.int64(48), lv7[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(32) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(32) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(32)))], T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) >= T.int64(48) and (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) < T.int64(64), lv8[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(48) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(48) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(48)))], lv9[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(80) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(64) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(64) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(80) - T.int64(64)))]))))
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def indexed_dot(lv12: T.Buffer((T.int64(4), T.int64(5), T.int64(16)), "float32"), lv12_1: T.Buffer((T.int64(4), T.int64(5), T.int64(16)), "float32"), inp_19: T.Buffer((T.int64(10),), "int64"), inp_20: T.Buffer((T.int64(10),), "int64"), indexed_dot: T.Buffer((T.int64(4), T.int64(10)), "float32")):
+    T.func_attr({"op_pattern": 3, "tirx.is_scheduled": True, "tirx.is_tilelang_kernel": True, "tirx.noalias": True, "tl.graph_schedule": "indexed_dot", "tl.indexed_dot": 1})
+    core = T.launch_thread("blockIdx.x", 1)
+    with T.sblock("tilelang_root", no_realize=True):
+        T.reads()
+        T.writes()
+        with T.sblock("SIMT_VF", no_realize=True):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"tl.vf_source_index": 0})
+            dot_acc = T.sblock_alloc_buffer((1,), scope="local")
+            lane = T.launch_thread("threadIdx.x", 128)
+            thread_y = T.launch_thread("threadIdx.y", 1)
+            thread_z = T.launch_thread("threadIdx.z", 1)
+            T.attr("simtvf", "tl.simtvf_scope", 1)
+            for step in range(1):
+                if (T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane) < T.int64(40):
+                    dot_acc[0] = T.float32(0.0)
+                    for k in T.unroll(16):
+                        dot_acc[0] = dot_acc[0] + lv12[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) // T.int64(10), T.Select(inp_19[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)] < T.int64(0), inp_19[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)] + T.int64(5), inp_19[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)]), k] * lv12_1[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) // T.int64(10), T.Select(inp_20[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)] < T.int64(0), inp_20[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)] + T.int64(5), inp_20[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)]), k]
+                    indexed_dot[((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) // T.int64(10), ((T.Cast("int64", step) + T.Cast("int64", core)) * T.int64(128) + T.Cast("int64", lane)) % T.int64(10)] = dot_acc[0]
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def concatenate1(lv5: T.Buffer((T.int64(4), T.int64(16)), "float32"), lv13: T.Buffer((T.int64(4), T.int64(10)), "float32"), T_concat: T.Buffer((T.int64(4), T.int64(26)), "float32")):
+    T.func_attr({"op_pattern": 2, "tirx.is_scheduled": True, "tirx.is_tilelang_kernel": True, "tirx.noalias": True, "tl.graph_vector_width": 1})
+    concat_core = T.launch_thread("blockIdx.x", 1)
+    with T.sblock("tilelang_root", no_realize=True):
+        T.reads()
+        T.writes()
+        with T.sblock("SIMT_VF", no_realize=True):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"tl.vf_source_index": 0})
+            concat_thread = T.launch_thread("threadIdx.x", 128)
+            thread_y = T.launch_thread("threadIdx.y", 1)
+            thread_z = T.launch_thread("threadIdx.z", 1)
+            T.attr("simtvf", "tl.simtvf_scope", 1)
+            for concat_tile, concat_lane in T.grid(1, 8):
+                if concat_lane * 128 + concat_thread < 1024 and T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread) < T.int64(104):
+                    T_concat[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(26) % T.int64(4), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26)] = T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) >= T.int64(0) and (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) < T.int64(16), lv5[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(26) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) > T.int64(15), T.int64(15), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26)))], lv13[(T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) // T.int64(26) % T.int64(4), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) - T.int64(16) < T.int64(0), T.int64(0), T.Select((T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) - T.int64(16) > T.int64(9), T.int64(9), (T.Cast("int64", concat_tile + concat_core) * T.int64(1024) + T.Cast("int64", concat_lane * 128 + concat_thread)) % T.int64(26) - T.int64(16)))])
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def fused_linear_nt3_relu(A_handle: T.handle, B_handle: T.handle, inp_22: T.Buffer((T.int64(64),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 26), strides=(26, 1))
+    B = T.match_buffer(B_handle, (64, 26), strides=(26, 1))
+    C = T.match_buffer(C_handle, (4, 64), strides=(64, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 64), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 16), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((64, 16), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 64), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 64), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(2, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 16], 1, 16, 16), T.region(a_l1[0, 0], 2, 16, 16))
+                            T.ascend_copy(T.region(B[0, kt * 16], 1, 64, 16), T.region(b_l1[0, 0], 2, 64, 16))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 16), T.region(b_l1[0, 0], 1, 64, 16), T.region(accumulator[0, 0], 3, 16, 64), T.bool(False), T.bool(True), 16, 64, 16, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 64), T.region(accumulator_ub[0, 0], 2, 16, 64), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16, annotations={"coalesced_width": 1}):
+                                for j in T.parallel(64):
+                                    if m_start + i < 4 and j < 64:
+                                        C[m_start + i, j] = T.Select(accumulator_ub[i, j] + inp_22[T.Cast("int64", j)] <= T.float32(0.0), T.float32(0.0), accumulator_ub[i, j] + inp_22[T.Cast("int64", j)])
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def fused_linear_nt4_relu2(A_handle: T.handle, B_handle: T.handle, inp_24: T.Buffer((T.int64(32),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 64), strides=(64, 1))
+    B = T.match_buffer(B_handle, (32, 64), strides=(64, 1))
+    C = T.match_buffer(C_handle, (4, 32), strides=(32, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 32), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 64), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((32, 64), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 32), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 32), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(1, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 64], 1, 16, 64), T.region(a_l1[0, 0], 2, 16, 64))
+                            T.ascend_copy(T.region(B[0, kt * 64], 1, 32, 64), T.region(b_l1[0, 0], 2, 32, 64))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 64), T.region(b_l1[0, 0], 1, 32, 64), T.region(accumulator[0, 0], 3, 16, 32), T.bool(False), T.bool(True), 16, 32, 64, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 32), T.region(accumulator_ub[0, 0], 2, 16, 32), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16, annotations={"coalesced_width": 1}):
+                                for j in T.parallel(32):
+                                    if m_start + i < 4 and j < 32:
+                                        C[m_start + i, j] = T.Select(accumulator_ub[i, j] + inp_24[T.Cast("int64", j)] <= T.float32(0.0), T.float32(0.0), accumulator_ub[i, j] + inp_24[T.Cast("int64", j)])
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def linear_nt5(A_handle: T.handle, B_handle: T.handle, inp_26: T.Buffer((T.int64(1),), "float32"), C_handle: T.handle):
+    T.func_attr({"tirx.is_scheduled": True, "tirx.noalias": True, "tl.graph_schedule": "gemm_epilogue"})
+    A = T.match_buffer(A_handle, (4, 32), strides=(32, 1))
+    B = T.match_buffer(B_handle, (1, 32), strides=(32, 1))
+    C = T.match_buffer(C_handle, (4, 1), strides=(1, 1))
+    # with T.sblock("root"):
+    for bx in T.thread_binding(1, thread="blockIdx.x"):
+        for sid in T.thread_binding(1, thread="cthread"):
+            tx: T.int32 = T.launch_thread_idx(0)
+            ty: T.int32 = T.launch_thread_idx(1)
+            tz: T.int32 = T.launch_thread_idx(2)
+            with T.sblock("tilelang_root"):
+                T.reads()
+                T.writes()
+                accumulator = T.Buffer((16, 16), scope="shared.l0c")
+                T.sblock_attr({"layout_map": {accumulator: metadata["tl.AscendFractalLayout"][0]}, "vector_count": 1})
+                a_l1 = T.sblock_alloc_buffer((16, 32), scope="shared.l1")
+                b_l1 = T.sblock_alloc_buffer((16, 32), scope="shared.l1")
+                accumulator = T.sblock_alloc_buffer((16, 16), data=accumulator.data, scope="shared.l0c")
+                accumulator_ub = T.sblock_alloc_buffer((16, 16), scope="shared.dyn")
+                for tile in range(1):
+                    batch: T.int32 = tile + bx
+                    if batch < 1:
+                        m_start: T.int32 = batch * 16
+                        for kt in T.serial(1, annotations={"num_stages": 2}):
+                            T.ascend_copy(T.region(A[m_start, kt * 32], 1, 16, 32), T.region(a_l1[0, 0], 2, 16, 32))
+                            T.ascend_copy(T.region(B[0, kt * 32], 1, 16, 32), T.region(b_l1[0, 0], 2, 16, 32))
+                            T.gemm(T.region(a_l1[0, 0], 1, 16, 32), T.region(b_l1[0, 0], 1, 16, 32), T.region(accumulator[0, 0], 3, 16, 16), T.bool(False), T.bool(True), 16, 16, 32, 0, kt == 0, 0, 0, 0)
+                        T.ascend_copy(T.region(accumulator[0, 0], 1, 16, 16), T.region(accumulator_ub[0, 0], 2, 16, 16), sub_blockid=0)
+                        with T.sblock("SIMT_VF", no_realize=True):
+                            T.reads()
+                            T.writes()
+                            T.sblock_attr({"tl.vf_source_index": T.int64(0)})
+                            simtvf_tx = T.launch_thread("threadIdx.x", 128)
+                            simtvf_ty = T.launch_thread("threadIdx.y", 1)
+                            simtvf_tz = T.launch_thread("threadIdx.z", 1)
+                            T.attr("simtvf", "tl.simtvf_scope", 1)
+                            for i in T.parallel(16):
+                                for j in T.parallel(16):
+                                    if m_start + i < 4 and j < 1:
+                                        C[m_start + i, j] = accumulator_ub[i, j] + inp_26[T.Cast("int64", j)]
+
+# Metadata omitted. Use show_meta=True in script() method to show it.
+
+# from tvm.script import tirx as T
+
+@T.prim_func
+def sigmoid(lv19: T.Buffer((T.int64(4), T.int64(1)), "float32"), sigmoid: T.Buffer((T.int64(4), T.int64(1)), "float32")):
+    T.func_attr({"op_pattern": 0, "tirx.is_scheduled": True, "tirx.is_tilelang_kernel": True, "tirx.noalias": True, "tl.graph_vector_width": 1})
+    core = T.launch_thread("blockIdx.x", 1)
+    with T.sblock("tilelang_root", no_realize=True):
+        T.reads()
+        T.writes()
+        with T.sblock("SIMT_VF", no_realize=True):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"tl.vf_source_index": 0})
+            thread = T.launch_thread("threadIdx.x", 128)
+            thread_y = T.launch_thread("threadIdx.y", 1)
+            thread_z = T.launch_thread("threadIdx.z", 1)
+            T.attr("simtvf", "tl.simtvf_scope", 1)
+            for tile_loop, lane_loop in T.grid(1, 8):
+                if lane_loop * 128 + thread < 1024 and T.Cast("int64", tile_loop + core) * T.int64(1024) + T.Cast("int64", lane_loop * 128 + thread) < T.int64(4):
+                    sigmoid[(T.Cast("int64", tile_loop + core) * T.int64(1024) + T.Cast("int64", lane_loop * 128 + thread)) % T.int64(4), T.int64(0)] = T.float32(1.0) / (T.float32(1.0) + T.exp(lv19[T.Cast("int64", (T.Cast("int64", tile_loop + core) * T.int64(1024) + T.Cast("int64", lane_loop * 128 + thread)) % T.int64(4)), T.Cast("int64", T.int64(0))] * T.float32(-1.0)))

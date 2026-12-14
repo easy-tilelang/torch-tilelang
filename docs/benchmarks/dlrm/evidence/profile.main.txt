@@ -1,0 +1,23 @@
+# from tvm.script import relax as R
+
+@R.function
+def main(inp_0: R.Tensor((4, 13), dtype="float32"), inp_1: R.Tensor((64, 13), dtype="float32"), inp_2: R.Tensor((64,), dtype="float32"), inp_3: R.Tensor((64, 64), dtype="float32"), inp_4: R.Tensor((64,), dtype="float32"), inp_5: R.Tensor((16, 64), dtype="float32"), inp_6: R.Tensor((16,), dtype="float32"), inp_7: R.Tensor((20,), dtype="int64"), inp_8: R.Tensor((1000, 16), dtype="float32"), inp_9: R.Tensor((4,), dtype="int64"), inp_10: R.Tensor((20,), dtype="int64"), inp_11: R.Tensor((1200, 16), dtype="float32"), inp_12: R.Tensor((4,), dtype="int64"), inp_13: R.Tensor((20,), dtype="int64"), inp_14: R.Tensor((800, 16), dtype="float32"), inp_15: R.Tensor((4,), dtype="int64"), inp_16: R.Tensor((20,), dtype="int64"), inp_17: R.Tensor((2000, 16), dtype="float32"), inp_18: R.Tensor((4,), dtype="int64"), inp_19: R.Tensor((10,), dtype="int64"), inp_20: R.Tensor((10,), dtype="int64"), inp_21: R.Tensor((64, 26), dtype="float32"), inp_22: R.Tensor((64,), dtype="float32"), inp_23: R.Tensor((32, 64), dtype="float32"), inp_24: R.Tensor((32,), dtype="float32"), inp_25: R.Tensor((1, 32), dtype="float32"), inp_26: R.Tensor((1,), dtype="float32")) -> R.Tensor((4, 1), dtype="float32"):
+    with R.dataflow():
+        lv = R.call_tir(fused_linear_nt_relu, (inp_0, inp_1, inp_2), out_sinfo=R.Tensor((4, 64), dtype="float32"))
+        lv1 = R.call_tir(fused_linear_nt1_relu, (lv, inp_3, inp_4), out_sinfo=R.Tensor((4, 64), dtype="float32"))
+        lv2 = R.call_tir(fused_linear_nt2_relu1, (lv1, inp_5, inp_6), out_sinfo=R.Tensor((4, 16), dtype="float32"))
+        lv6 = R.call_tir(grouped_embedding_bag, (inp_7, inp_9, inp_8, inp_10, inp_12, inp_11, inp_13, inp_15, inp_14, inp_16, inp_18, inp_17), out_sinfo=[R.Tensor((4, 16), dtype="float32"), R.Tensor((4, 16), dtype="float32"), R.Tensor((4, 16), dtype="float32"), R.Tensor((4, 16), dtype="float32")])
+        lv7: R.Tensor((4, 16), dtype="float32") = lv6[0]
+        lv8: R.Tensor((4, 16), dtype="float32") = lv6[1]
+        lv9: R.Tensor((4, 16), dtype="float32") = lv6[2]
+        lv10: R.Tensor((4, 16), dtype="float32") = lv6[3]
+        lv11 = R.call_tir(concatenate, (lv2, lv7, lv8, lv9, lv10), out_sinfo=R.Tensor((4, 80), dtype="float32"))
+        lv12: R.Tensor((4, 5, 16), dtype="float32") = R.call_pure_packed("torch_tilelang.reshape_view", lv11, sinfo_args=(R.Tensor((4, 5, 16), dtype="float32"),))
+        lv14 = R.call_tir(indexed_dot, (lv12, lv12, inp_19, inp_20), out_sinfo=R.Tensor((4, 10), dtype="float32"))
+        lv15 = R.call_tir(concatenate1, (lv2, lv14), out_sinfo=R.Tensor((4, 26), dtype="float32"))
+        lv3 = R.call_tir(fused_linear_nt3_relu, (lv15, inp_21, inp_22), out_sinfo=R.Tensor((4, 64), dtype="float32"))
+        lv4 = R.call_tir(fused_linear_nt4_relu2, (lv3, inp_23, inp_24), out_sinfo=R.Tensor((4, 32), dtype="float32"))
+        lv20 = R.call_tir(linear_nt5, (lv4, inp_25, inp_26), out_sinfo=R.Tensor((4, 1), dtype="float32"))
+        gv = R.call_tir(sigmoid, (lv20,), out_sinfo=R.Tensor((4, 1), dtype="float32"))
+        R.output(gv)
+    return gv

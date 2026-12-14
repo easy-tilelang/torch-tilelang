@@ -1,0 +1,169 @@
+Loading tilelang libs from dev root: <tilelang>/build
+Dynamo source <snapshot>/src/torch_tilelang/backend.py
+torch 2.12.0+cpu torch_npu 2.12.0.post2 tilelang 0.1.16+gitc61f2b13
+model sha256 d7b4d33b976ffc6bcb8540b8d277c01550f1b7326b68aa3f1ed8ce8137ead04a
+command run_inference.py --device npu:0 --benchmark --verbose --fusion profile
+device=Ascend950DT_9574 batch=4 policy=ordered fusion=profile warmup=10 rounds=5 iterations=100
+=== Original model ===
+[W1213 16:29:44.921462926 ToKernelNpu.cpp:40] Warning: Device do not support double dtype now, dtype cast replace with float. (function operator())
+DLRM(
+  (bottom): Sequential(
+    (0): Linear(in_features=13, out_features=64, bias=True)
+    (1): ReLU()
+    (2): Linear(in_features=64, out_features=64, bias=True)
+    (3): ReLU()
+    (4): Linear(in_features=64, out_features=16, bias=True)
+    (5): ReLU()
+  )
+  (embeddings): ModuleList(
+    (0): EmbeddingBag(1000, 16, mode='sum')
+    (1): EmbeddingBag(1200, 16, mode='sum')
+    (2): EmbeddingBag(800, 16, mode='sum')
+    (3): EmbeddingBag(2000, 16, mode='sum')
+  )
+  (top): Sequential(
+    (0): Linear(in_features=26, out_features=64, bias=True)
+    (1): ReLU()
+    (2): Linear(in_features=64, out_features=32, bias=True)
+    (3): ReLU()
+    (4): Linear(in_features=32, out_features=1, bias=True)
+    (5): Sigmoid()
+  )
+)
+
+=== FX graph before partitioning (compute nodes) ===
+00 input_1              bottom.0 (Linear)            linear  [4, 13] float32, [64, 13] float32, [64] float32 -> [4, 64] float32
+   inputs: l_dense_x_, l_self_modules_bottom_modules_0_parameters_weight_, l_self_modules_bottom_modules_0_parameters_bias_  users: input_2
+01 input_2              bottom.1 (ReLU)              relu  [4, 64] float32 -> [4, 64] float32
+   inputs: input_1  users: input_3
+02 input_3              bottom.2 (Linear)            linear  [4, 64] float32, [64, 64] float32, [64] float32 -> [4, 64] float32
+   inputs: input_2, l_self_modules_bottom_modules_2_parameters_weight_, l_self_modules_bottom_modules_2_parameters_bias_  users: input_4
+03 input_4              bottom.3 (ReLU)              relu  [4, 64] float32 -> [4, 64] float32
+   inputs: input_3  users: input_5
+04 input_5              bottom.4 (Linear)            linear  [4, 64] float32, [16, 64] float32, [16] float32 -> [4, 16] float32
+   inputs: input_4, l_self_modules_bottom_modules_4_parameters_weight_, l_self_modules_bottom_modules_4_parameters_bias_  users: input_6
+05 input_6              bottom.5 (ReLU)              relu  [4, 16] float32 -> [4, 16] float32
+   inputs: input_5  users: cat, z
+06 embedding_bag        embeddings.0 (EmbeddingBag)  embedding_bag  [20] int64, [1000, 16] float32, [4] int64 -> [4, 16] float32
+   inputs: l_sparse_indices_0_, l_self_modules_embeddings_modules_0_parameters_weight_, l_sparse_offsets_0_  users: cat
+07 embedding_bag_1      embeddings.1 (EmbeddingBag)  embedding_bag  [20] int64, [1200, 16] float32, [4] int64 -> [4, 16] float32
+   inputs: l_sparse_indices_1_, l_self_modules_embeddings_modules_1_parameters_weight_, l_sparse_offsets_1_  users: cat
+08 embedding_bag_2      embeddings.2 (EmbeddingBag)  embedding_bag  [20] int64, [800, 16] float32, [4] int64 -> [4, 16] float32
+   inputs: l_sparse_indices_2_, l_self_modules_embeddings_modules_2_parameters_weight_, l_sparse_offsets_2_  users: cat
+09 embedding_bag_3      embeddings.3 (EmbeddingBag)  embedding_bag  [20] int64, [2000, 16] float32, [4] int64 -> [4, 16] float32
+   inputs: l_sparse_indices_3_, l_self_modules_embeddings_modules_3_parameters_weight_, l_sparse_offsets_3_  users: cat
+10 cat                  forward                      cat  [4, 16] float32, [4, 16] float32, [4, 16] float32, [4, 16] float32, [4, 16] float32 -> [4, 80] float32
+   inputs: input_6, embedding_bag, embedding_bag_1, embedding_bag_2, embedding_bag_3  users: features
+11 features             forward                      view  [4, 80] float32 -> [4, 5, 16] float32
+   inputs: cat  users: transpose, interactions
+12 transpose            forward                      transpose  [4, 5, 16] float32 -> [4, 16, 5] float32
+   inputs: features  users: interactions
+13 interactions         forward                      bmm  [4, 5, 16] float32, [4, 16, 5] float32 -> [4, 5, 5] float32
+   inputs: features, transpose  users: interactions_1
+14 interactions_1       forward                      getitem  [4, 5, 5] float32, [10] int64, [10] int64 -> [4, 10] float32
+   inputs: interactions, l_self_buffers_li_, l_self_buffers_lj_  users: z
+15 z                    forward                      cat  [4, 16] float32, [4, 10] float32 -> [4, 26] float32
+   inputs: input_6, interactions_1  users: input_7
+16 input_7              top.0 (Linear)               linear  [4, 26] float32, [64, 26] float32, [64] float32 -> [4, 64] float32
+   inputs: z, l_self_modules_top_modules_0_parameters_weight_, l_self_modules_top_modules_0_parameters_bias_  users: input_8
+17 input_8              top.1 (ReLU)                 relu  [4, 64] float32 -> [4, 64] float32
+   inputs: input_7  users: input_9
+18 input_9              top.2 (Linear)               linear  [4, 64] float32, [32, 64] float32, [32] float32 -> [4, 32] float32
+   inputs: input_8, l_self_modules_top_modules_2_parameters_weight_, l_self_modules_top_modules_2_parameters_bias_  users: input_10
+19 input_10             top.3 (ReLU)                 relu  [4, 32] float32 -> [4, 32] float32
+   inputs: input_9  users: input_11
+20 input_11             top.4 (Linear)               linear  [4, 32] float32, [1, 32] float32, [1] float32 -> [4, 1] float32
+   inputs: input_10, l_self_modules_top_modules_4_parameters_weight_, l_self_modules_top_modules_4_parameters_bias_  users: input_12
+21 input_12             top.5 (Sigmoid)              sigmoid  [4, 1] float32 -> [4, 1] float32
+   inputs: input_11  users: output
+
+=== Partition boundaries (Dynamo fullgraph=True) ===
+Nodes=22  partitions=1  planned TileLang coverage=100.0%  native=0
+  tilelang_partition_0
+
+=== tilelang_partition_0 ===
+backend=tvm_ffi compiled=True compiled_calls=1 fallback_calls=0 fallback=None
+  00 input_1  bottom.0 (Linear)  torch._C._nn.linear
+  01 input_2  bottom.1 (ReLU)  torch.nn.functional.relu
+  02 input_3  bottom.2 (Linear)  torch._C._nn.linear
+  03 input_4  bottom.3 (ReLU)  torch.nn.functional.relu
+  04 input_5  bottom.4 (Linear)  torch._C._nn.linear
+  05 input_6  bottom.5 (ReLU)  torch.nn.functional.relu
+  06 embedding_bag  embeddings.0 (EmbeddingBag)  torch.nn.functional.embedding_bag
+  07 embedding_bag_1  embeddings.1 (EmbeddingBag)  torch.nn.functional.embedding_bag
+  08 embedding_bag_2  embeddings.2 (EmbeddingBag)  torch.nn.functional.embedding_bag
+  09 embedding_bag_3  embeddings.3 (EmbeddingBag)  torch.nn.functional.embedding_bag
+  10 cat  forward  torch._VariableFunctionsClass.cat
+  11 features  forward  torch_tilelang.fx_ops.reshape_contiguous
+  12 transpose  forward  transpose (folded into bmm_nt)
+  13 interactions  forward  torch_tilelang.fx_ops.bmm_nt
+  14 interactions_1  forward  _operator.getitem
+  15 z  forward  torch._VariableFunctionsClass.cat
+  16 input_7  top.0 (Linear)  torch._C._nn.linear
+  17 input_8  top.1 (ReLU)  torch.nn.functional.relu
+  18 input_9  top.2 (Linear)  torch._C._nn.linear
+  19 input_10  top.3 (ReLU)  torch.nn.functional.relu
+  20 input_11  top.4 (Linear)  torch._C._nn.linear
+  21 input_12  top.5 (Sigmoid)  torch._VariableFunctionsClass.sigmoid
+  Inputs:
+    l_dense_x_ (graph input)
+    l_self_modules_bottom_modules_0_parameters_weight_ (graph input)
+    l_self_modules_bottom_modules_0_parameters_bias_ (graph input)
+    l_self_modules_bottom_modules_2_parameters_weight_ (graph input)
+    l_self_modules_bottom_modules_2_parameters_bias_ (graph input)
+    l_self_modules_bottom_modules_4_parameters_weight_ (graph input)
+    l_self_modules_bottom_modules_4_parameters_bias_ (graph input)
+    l_sparse_indices_0_ (graph input)
+    l_self_modules_embeddings_modules_0_parameters_weight_ (graph input)
+    l_sparse_offsets_0_ (graph input)
+    l_sparse_indices_1_ (graph input)
+    l_self_modules_embeddings_modules_1_parameters_weight_ (graph input)
+    l_sparse_offsets_1_ (graph input)
+    l_sparse_indices_2_ (graph input)
+    l_self_modules_embeddings_modules_2_parameters_weight_ (graph input)
+    l_sparse_offsets_2_ (graph input)
+    l_sparse_indices_3_ (graph input)
+    l_self_modules_embeddings_modules_3_parameters_weight_ (graph input)
+    l_sparse_offsets_3_ (graph input)
+    l_self_buffers_li_ (graph input)
+    l_self_buffers_lj_ (graph input)
+    l_self_modules_top_modules_0_parameters_weight_ (graph input)
+    l_self_modules_top_modules_0_parameters_bias_ (graph input)
+    l_self_modules_top_modules_2_parameters_weight_ (graph input)
+    l_self_modules_top_modules_2_parameters_bias_ (graph input)
+    l_self_modules_top_modules_4_parameters_weight_ (graph input)
+    l_self_modules_top_modules_4_parameters_bias_ (graph input)
+  Outputs: input_12 -> ['output']
+  Fusion (profile): accepted
+  Reason: grouped_embedding_bag(4) + indexed_dot: autotune search chose w4/c32/t128, w4/c32/t128=15.997us/11K, w2/c32/t128=18.899us/12K, w4/c2/t128=18.192us/11K, w4/c32/t64=15.973us/11K, w4/c32/t256=16.010us/11K, kernel reuse 72, compiler calls 31
+  device median: 0.025531 -> 0.015997 ms (1.596x)
+
+=== Compilation summary after first call ===
+Partition                  Ops  Kernels  Execution    Fusion
+tilelang_partition_0        22       11  TileLang     accepted
+Total kernels=11  accepted fusion decisions=1/1
+Fused JIT attempts (selection unconfirmed by logs, cache hits may be absent): N/A
+compiled first call including compilation: 3900.50 ms
+max_abs_error=5.96046e-08
+eager: 0.5076 ms/batch, 7880.2 samples/s
+tilelang: 1.2699 ms/batch, 3149.8 samples/s
+Host wall speedup=0.400x
+[2026-12-13 16:29:49] [WARNING] [1351263] profiler.py: Please use level1 or level2 if you want to collect aic metrics, reset aic metrics to None!
+[2026-12-13 16:29:49] [WARNING] [1351263] profiler.py: Please use level1 or level2 if you want to collect aic metrics, reset aic metrics to None!
+[WARN]FormatFeatureList,feature_mgr.cpp:55:Do not support feature: AICORE_SHAPE, log is: It not support feature: AICORE_SHAPE!
+[2026-12-13 16:29:49] [WARNING] [1351263] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-13 16:29:50] [INFO] [1351535] profiler.py: Start parsing profiling data in sync mode at: <temporary-trace>
+[2026-12-13 16:29:55] [INFO] [1351544] profiler.py: CANN profiling data parsed in a total time of 0:00:05.031321
+[2026-12-13 16:29:56] [INFO] [1351535] profiler.py: All profiling data parsed in a total time of 0:00:05.698903
+[2026-12-13 16:29:56] [WARNING] [1351263] profiler.py: Please use level1 or level2 if you want to collect aic metrics, reset aic metrics to None!
+[2026-12-13 16:29:56] [WARNING] [1351263] profiler.py: Please use level1 or level2 if you want to collect aic metrics, reset aic metrics to None!
+[WARN]FormatFeatureList,feature_mgr.cpp:55:Do not support feature: AICORE_SHAPE, log is: It not support feature: AICORE_SHAPE!
+[2026-12-13 16:29:57] [WARNING] [1351263] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-13 16:29:57] [INFO] [1351798] profiler.py: Start parsing profiling data in sync mode at: <temporary-trace>
+[2026-12-13 16:30:03] [INFO] [1351807] profiler.py: CANN profiling data parsed in a total time of 0:00:05.037100
+[2026-12-13 16:30:03] [INFO] [1351798] profiler.py: All profiling data parsed in a total time of 0:00:05.707005
+=== NPU kernel time (100 batches per model) ===
+eager: 38.785 us/batch, 20 kernels/batch
+tilelang: 16.050 us/batch, 11 kernels/batch
+device speedup=2.417x  delta=-22.735 us/batch  target=PASS
+post-benchmark partition calls 611 fallback 0

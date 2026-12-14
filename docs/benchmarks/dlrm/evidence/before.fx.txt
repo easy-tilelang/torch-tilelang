@@ -1,0 +1,51 @@
+graph():
+    %l_self_modules_bottom_modules_0_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_0_parameters_weight_]
+    %l_self_modules_bottom_modules_0_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_0_parameters_bias_]
+    %l_dense_x_ : torch.Tensor [num_users=1] = placeholder[target=L_dense_x_]
+    %l_self_modules_bottom_modules_2_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_2_parameters_weight_]
+    %l_self_modules_bottom_modules_2_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_2_parameters_bias_]
+    %l_self_modules_bottom_modules_4_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_4_parameters_weight_]
+    %l_self_modules_bottom_modules_4_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_bottom_modules_4_parameters_bias_]
+    %l_self_modules_embeddings_modules_0_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_embeddings_modules_0_parameters_weight_]
+    %l_sparse_indices_0_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_indices_0_]
+    %l_sparse_offsets_0_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_offsets_0_]
+    %l_self_modules_embeddings_modules_1_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_embeddings_modules_1_parameters_weight_]
+    %l_sparse_indices_1_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_indices_1_]
+    %l_sparse_offsets_1_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_offsets_1_]
+    %l_self_modules_embeddings_modules_2_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_embeddings_modules_2_parameters_weight_]
+    %l_sparse_indices_2_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_indices_2_]
+    %l_sparse_offsets_2_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_offsets_2_]
+    %l_self_modules_embeddings_modules_3_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_embeddings_modules_3_parameters_weight_]
+    %l_sparse_indices_3_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_indices_3_]
+    %l_sparse_offsets_3_ : torch.Tensor [num_users=1] = placeholder[target=L_sparse_offsets_3_]
+    %l_self_buffers_li_ : torch.Tensor [num_users=1] = placeholder[target=L_self_buffers_li_]
+    %l_self_buffers_lj_ : torch.Tensor [num_users=1] = placeholder[target=L_self_buffers_lj_]
+    %l_self_modules_top_modules_0_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_0_parameters_weight_]
+    %l_self_modules_top_modules_0_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_0_parameters_bias_]
+    %l_self_modules_top_modules_2_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_2_parameters_weight_]
+    %l_self_modules_top_modules_2_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_2_parameters_bias_]
+    %l_self_modules_top_modules_4_parameters_weight_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_4_parameters_weight_]
+    %l_self_modules_top_modules_4_parameters_bias_ : torch.nn.parameter.Parameter [num_users=1] = placeholder[target=L_self_modules_top_modules_4_parameters_bias_]
+    %input_1 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%l_dense_x_, %l_self_modules_bottom_modules_0_parameters_weight_, %l_self_modules_bottom_modules_0_parameters_bias_), kwargs = {})
+    %input_2 : [num_users=1] = call_function[target=torch.nn.functional.relu](args = (%input_1,), kwargs = {inplace: False})
+    %input_3 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%input_2, %l_self_modules_bottom_modules_2_parameters_weight_, %l_self_modules_bottom_modules_2_parameters_bias_), kwargs = {})
+    %input_4 : [num_users=1] = call_function[target=torch.nn.functional.relu](args = (%input_3,), kwargs = {inplace: False})
+    %input_5 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%input_4, %l_self_modules_bottom_modules_4_parameters_weight_, %l_self_modules_bottom_modules_4_parameters_bias_), kwargs = {})
+    %input_6 : [num_users=2] = call_function[target=torch.nn.functional.relu](args = (%input_5,), kwargs = {inplace: False})
+    %embedding_bag : [num_users=1] = call_function[target=torch.nn.functional.embedding_bag](args = (%l_sparse_indices_0_, %l_self_modules_embeddings_modules_0_parameters_weight_, %l_sparse_offsets_0_, None, 2.0, False, sum, False, None, False, None), kwargs = {})
+    %embedding_bag_1 : [num_users=1] = call_function[target=torch.nn.functional.embedding_bag](args = (%l_sparse_indices_1_, %l_self_modules_embeddings_modules_1_parameters_weight_, %l_sparse_offsets_1_, None, 2.0, False, sum, False, None, False, None), kwargs = {})
+    %embedding_bag_2 : [num_users=1] = call_function[target=torch.nn.functional.embedding_bag](args = (%l_sparse_indices_2_, %l_self_modules_embeddings_modules_2_parameters_weight_, %l_sparse_offsets_2_, None, 2.0, False, sum, False, None, False, None), kwargs = {})
+    %embedding_bag_3 : [num_users=1] = call_function[target=torch.nn.functional.embedding_bag](args = (%l_sparse_indices_3_, %l_self_modules_embeddings_modules_3_parameters_weight_, %l_sparse_offsets_3_, None, 2.0, False, sum, False, None, False, None), kwargs = {})
+    %cat : [num_users=1] = call_function[target=torch.cat](args = ([%input_6, %embedding_bag, %embedding_bag_1, %embedding_bag_2, %embedding_bag_3],), kwargs = {dim: 1})
+    %features : [num_users=2] = call_method[target=view](args = (%cat, 4, -1, 16), kwargs = {})
+    %transpose : [num_users=1] = call_method[target=transpose](args = (%features, 1, 2), kwargs = {})
+    %interactions : [num_users=1] = call_function[target=torch.bmm](args = (%features, %transpose), kwargs = {})
+    %interactions_1 : [num_users=1] = call_function[target=operator.getitem](args = (%interactions, (slice(None, None, None), %l_self_buffers_li_, %l_self_buffers_lj_)), kwargs = {})
+    %z : [num_users=1] = call_function[target=torch.cat](args = ([%input_6, %interactions_1],), kwargs = {dim: 1})
+    %input_7 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%z, %l_self_modules_top_modules_0_parameters_weight_, %l_self_modules_top_modules_0_parameters_bias_), kwargs = {})
+    %input_8 : [num_users=1] = call_function[target=torch.nn.functional.relu](args = (%input_7,), kwargs = {inplace: False})
+    %input_9 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%input_8, %l_self_modules_top_modules_2_parameters_weight_, %l_self_modules_top_modules_2_parameters_bias_), kwargs = {})
+    %input_10 : [num_users=1] = call_function[target=torch.nn.functional.relu](args = (%input_9,), kwargs = {inplace: False})
+    %input_11 : [num_users=1] = call_function[target=torch._C._nn.linear](args = (%input_10, %l_self_modules_top_modules_4_parameters_weight_, %l_self_modules_top_modules_4_parameters_bias_), kwargs = {})
+    %input_12 : [num_users=1] = call_function[target=torch.sigmoid](args = (%input_11,), kwargs = {})
+    return (input_12,)

@@ -1,0 +1,122 @@
+[
+  {
+    "name": "DLRM",
+    "module": "DLRM",
+    "parameters": 0,
+    "leaf": false
+  },
+  {
+    "name": "bottom",
+    "module": "Sequential",
+    "parameters": 0,
+    "leaf": false
+  },
+  {
+    "name": "bottom.0",
+    "module": "Linear",
+    "parameters": 896,
+    "leaf": true
+  },
+  {
+    "name": "bottom.1",
+    "module": "ReLU",
+    "parameters": 0,
+    "leaf": true
+  },
+  {
+    "name": "bottom.2",
+    "module": "Linear",
+    "parameters": 4160,
+    "leaf": true
+  },
+  {
+    "name": "bottom.3",
+    "module": "ReLU",
+    "parameters": 0,
+    "leaf": true
+  },
+  {
+    "name": "bottom.4",
+    "module": "Linear",
+    "parameters": 1040,
+    "leaf": true
+  },
+  {
+    "name": "bottom.5",
+    "module": "ReLU",
+    "parameters": 0,
+    "leaf": true
+  },
+  {
+    "name": "embeddings",
+    "module": "ModuleList",
+    "parameters": 0,
+    "leaf": false
+  },
+  {
+    "name": "embeddings.0",
+    "module": "EmbeddingBag",
+    "parameters": 16000,
+    "leaf": true
+  },
+  {
+    "name": "embeddings.1",
+    "module": "EmbeddingBag",
+    "parameters": 19200,
+    "leaf": true
+  },
+  {
+    "name": "embeddings.2",
+    "module": "EmbeddingBag",
+    "parameters": 12800,
+    "leaf": true
+  },
+  {
+    "name": "embeddings.3",
+    "module": "EmbeddingBag",
+    "parameters": 32000,
+    "leaf": true
+  },
+  {
+    "name": "top",
+    "module": "Sequential",
+    "parameters": 0,
+    "leaf": false
+  },
+  {
+    "name": "top.0",
+    "module": "Linear",
+    "parameters": 1728,
+    "leaf": true
+  },
+  {
+    "name": "top.1",
+    "module": "ReLU",
+    "parameters": 0,
+    "leaf": true
+  },
+  {
+    "name": "top.2",
+    "module": "Linear",
+    "parameters": 2080,
+    "leaf": true
+  },
+  {
+    "name": "top.3",
+    "module": "ReLU",
+    "parameters": 0,
+    "leaf": true
+  },
+  {
+    "name": "top.4",
+    "module": "Linear",
+    "parameters": 33,
+    "leaf": true
+  },
+  {
+    "name": "top.5",
+    "module": "Sigmoid",
+    "parameters": 0,
+    "leaf": true
+  }
+]
