@@ -14,7 +14,7 @@ from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
 
 
 def _compiler(func, config):
-    assert config.diagnostics is False
+    assert config.diagnostics is False and not config.diagnostics_label
     kernel = _cpu_kernel_compiler(func, config)
     kernel.prim_func = named_primfunc(func, config)
     return kernel
@@ -143,8 +143,59 @@ def test_cache_key_is_independent_of_diagnostics():
     from torch_tilelang.autotune import Schedule, _key
 
     def key(setting):
-        cfg = GraphConfig(diagnostics=setting)
+        cfg = GraphConfig(diagnostics=setting, diagnostics_label="custom" if setting else "")
         plan = SimpleNamespace(mod=SimpleNamespace(script=lambda: "graph"), config=cfg)
         return _key(plan, (torch.ones(3),), cfg, Schedule(4, 32, 128, 4))
 
     assert key(True) == key(False) == key("custom")
+
+
+def test_graph_identity_uses_structure_and_inputs():
+    from torch_tilelang.diagnostic_identity import graph_digest
+
+    x = torch.rand(4)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + 1))
+    other = torch.fx.symbolic_trace(lambda y: torch.relu(y + 1))
+    digest = graph_digest(gm, (x,))
+    assert digest == graph_digest(other, (torch.rand(4),))
+    assert digest != graph_digest(other, (torch.rand(8),))
+    assert digest != graph_digest(other, (x.double(),))
+    assert digest != graph_digest(torch.fx.symbolic_trace(lambda x: torch.relu(x + 2)), (x,))
+    assert digest != graph_digest(torch.fx.symbolic_trace(lambda x: torch.relu(x) + 1), (x,))
+
+
+def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
+    from torch_tilelang.lookup import main
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(diagnostics=str(tmp_path)), compiler=_compiler)
+    x = torch.randn(4)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    next(iter(gm.graph.nodes)).meta["nn_module_stack"] = {"root": ("L['self']", "tests.Example")}
+    broken = tmp_path / "graph-broken"
+    broken.mkdir()
+    (broken / "summary.json").write_text("{")
+    run = backend(gm, (x,))
+    run(x)
+    path, data = _load(run)
+    graph_hash = data["graph_hash"]
+    assert graph_hash == data["graph_digest"][:8] and graph_hash in path.name
+    assert path.name.startswith("graph-Example-")
+    assert "../graphs.html" in (path / "index.html").read_text()
+    again = backend(gm, (x,), options={"diagnostics_label": "model / A"})
+    again(x)
+    second, report = _load(again)
+    assert second.name.startswith("graph-model_A-")
+    assert second != path and report["graph_hash"] == graph_hash
+    version = next(iter(data["partitions"].values()))["versions"][0]
+    launch = version["launches"][0]
+    html = (tmp_path / "graphs.html").read_text()
+    assert f'{path.name}/index.html#{version["directory"]}-1' in html
+    assert f'{second.name}/{launch["tir"]}' in html
+    assert "graph-broken" not in html
+    capsys.readouterr()
+    for key in (launch["kernel"]["kernel_id"].upper(), launch["kernel"]["name"], graph_hash):
+        assert main([key, "--root", str(tmp_path)]) == 0
+        output = capsys.readouterr().out
+        assert str(path / "original.fx.py") in output and str(second / launch["tir"]) in output
+        assert "FX: relu" in output
+    assert main(["no-such-kernel", "--root", str(tmp_path)]) == 1

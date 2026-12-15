@@ -95,6 +95,9 @@ def _sections(data):
                 reverse.setdefault(name, []).append("共享存储视图")
     config = data["config"]
     calls = [n for n in nodes.values() if n["op"].startswith("call_")]
+    yield (f'<p><a href="../graphs.html">← 搜索全部报告</a>　{_e(data["model"])}　'
+           f'Graph Hash <b title="{_e(data["graph_digest"])}">{_e(data["graph_hash"])}</b>　'
+           f'{_e(data["created_at"])}</p>')
     yield '<header>TORCH · TILELANG　 /　 ASCEND</header><h1>编译诊断</h1>'
     yield (f'<p>{len(calls)} 个 FX 调用　{len(parts)} 个分区　{len(calls)-len(owners)} 个分区外调用　'
            f'{_e(config["partition_policy"])} · {_e(config["fusion"])} · {_e(config["benchmark_backend"])}</p>')

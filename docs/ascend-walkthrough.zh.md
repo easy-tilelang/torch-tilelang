@@ -19,7 +19,20 @@ with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-第一次调用时，终端打印 `[torch-tilelang] .../index.html`。执行完成后在浏览器打开它。默认根目录是当前工作目录的 `torch_tilelang_debug`，也可将 `True` 换为目录字符串，例如 `"diagnostics": "./reports/dlrm"`。每次 Dynamo 提交图都会创建独立的 `graph-*` 目录。同图同规格重复运行不重复导出。输入规格变化导致分区重新编译时，保留各版执行计划。使用 `make_backend` 的调用者也可从 `run.graph_report.diagnostics_path` 获取入口。
+第一次调用时，终端打印单图报告 `index.html` 和跨图索引 `graphs.html` 的路径。默认根目录为当前工作目录的 `torch_tilelang_debug`，也可将 `True` 换为目录字符串，例如 `"diagnostics": "./reports/dlrm"`。使用 `make_backend` 时可从 `run.graph_report.diagnostics_path` 获取单图入口。
+
+**从 msprof 反查 FX**　在浏览器打开根目录的 `graphs.html`，粘贴 Kernel 名称或末尾的 8 位 Hash。点击命中的 Kernel 可跳到分区内具体启动位置，点击“原始 FX”或“TIR”可查看代码。搜索还支持 Graph Hash、目录名、分区、模块路径和最终 Kernel 关联的 FX 节点。索引只收录最终执行计划，候选方案和回退原因见单图报告。拷贝到其他机器时保留根目录及子目录结构。
+
+终端查询使用相同的匹配规则，省略查询词可列出报告，默认目录可省略 `--root`。
+
+```bash
+python -m torch_tilelang.lookup d3e8373d --root ./reports/dlrm
+python -m torch_tilelang.lookup grouped_embedding_bag_d3e8373d_kernel --root ./reports/dlrm
+```
+
+每次 Dynamo 提交图时创建 `graph-模型名-年月日-时分秒-GraphHash` 目录，重名时追加序号。可用 `"diagnostics_label": type(model).__name__` 指定模型名，缺省时尝试读取根模块元数据，无法确定时显示 `FX`。同一已编译图重复执行不会重复导出，分区重新编译时保留各版执行计划。
+
+Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信息的 SHA-256 前 8 位，完整摘要见 `report.json` 的 `graph_digest`。模型标签、时间、权重数值和融合策略不参与计算。该标识用于检索，不能证明两张图语义相同。捕获方式、设备或输入规格变化可能改变摘要。短 Hash 可能碰撞，同一 Kernel 也可能多次出现，查询会保留全部匹配项。跨图搜索只读取各图的 `summary.json`。
 
 - **FX 与分区断点** 展示 Dynamo 传给后端的节点、输入依赖、模块路径、源码栈和张量规格。模块路径和源码取决于 FX 元数据。点击 Kernel 名称可跳到对应启动位置。原生边界和编译回退分开记录。后端看不到 Dynamo 捕获前的代码或图间断点原因，排查图间中断可另开 `TORCH_LOGS=graph_breaks`。
 - **执行计划** 按启动顺序列出来源节点、实际符号、缓冲区 ABI、调度和 TIR。映射通过 FX 原始节点、导入时的 Relax 变量及融合前后数据依赖恢复。共享存储视图单独列出，无法核对的映射保留为空。相同符号的多次启动分别展示。源码中相邻的算子未合并，并不能说明已尝试过该组合。

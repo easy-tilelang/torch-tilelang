@@ -137,6 +137,7 @@ def _key(runner, args, config, default):
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
     options = asdict(config)
     options.pop("diagnostics", None)
+    options.pop("diagnostics_label", None)
     signature = (_CACHE_VERSION, versions, name, inputs, options, astuple(default),
                  runner.mod.script(), str(getattr(runner, "config", "")))
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()

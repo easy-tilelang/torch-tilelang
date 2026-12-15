@@ -5,10 +5,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
-import tempfile
 import threading
 from weakref import WeakKeyDictionary
 
@@ -153,12 +153,27 @@ class _Trace:
 class Diagnostics:
     """One directory per Dynamo invocation, one immutable IR set per specialization."""
 
-    def __init__(self, root, gm, inputs, config):
+    def __init__(self, root, gm, inputs, config, label=""):
         root = Path("torch_tilelang_debug" if root is True else root).expanduser().absolute()
         root.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="graph-", dir=root))
+        from .diagnostic_identity import graph_digest, model_label
+
+        digest = graph_digest(gm, inputs)
+        now = datetime.now().astimezone()
+        model = model_label(gm, label)
+        prefix = f"graph-{model}-{now:%Y%m%d-%H%M%S}-{digest[:8]}"
+        self.root = root / prefix
+        suffix = 1
+        while True:
+            try:
+                self.root.mkdir(mode=0o700)
+                break
+            except FileExistsError:
+                suffix += 1
+                self.root = root / f"{prefix}-{suffix}"
         self.lock = threading.RLock()
-        self.data = dict(version=1, config=asdict(config), nodes=list(_nodes(gm, inputs)), partitions={},
+        self.data = dict(version=1, graph_hash=digest[:8], graph_digest=digest, model=model,
+                         created_at=now.isoformat(timespec="microseconds"), config=asdict(config), nodes=list(_nodes(gm, inputs)), partitions={},
                          native_nodes=[], fallback_reason=None, torch_version=str(torch.__version__))
         self.data["config"]["diagnostics"] = True
         (self.root / "original.fx.py").write_text(gm.code, encoding="utf-8")
@@ -191,7 +206,8 @@ class Diagnostics:
                     self.data["native_nodes"].append(dict(name=n["name"], target=n["target"],
                         reason="Outside planned partitions (partitioner supplied no detailed reason)"))
         self.save()
-        print(f"[torch-tilelang] {report.diagnostics_path}", flush=True)
+        print(f"[torch-tilelang] {report.diagnostics_path}  Graph Hash={self.data['graph_hash']}", flush=True)
+        print(f"[torch-tilelang] Search: {self.root.parent / 'graphs.html'}", flush=True)
 
     def save(self):
         from .diagnostic_html import render
@@ -201,6 +217,12 @@ class Diagnostics:
             tmp = self.root / (name + ".tmp")
             tmp.write_text(content, encoding="utf-8")
             tmp.replace(self.root / name)
+
+        try:
+            from .diagnostic_index import refresh
+            refresh(self.root, self.data)
+        except Exception:
+            _log.warning("Could not update diagnostics index", exc_info=True)
 
     @contextmanager
     def capture(self, name, inputs):

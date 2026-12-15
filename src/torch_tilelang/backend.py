@@ -519,15 +519,16 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # if the named entry point was already loaded earlier in the process.
         local_config = GraphConfig(**options) if config is None else replace(config, **options)
         diagnostics = local_config.diagnostics
-        if diagnostics:
+        label = local_config.diagnostics_label
+        if diagnostics or label:
             # Reporting must never change pool keys, schedule cache hits or generated code.
-            local_config = replace(local_config, diagnostics=False)
+            local_config = replace(local_config, diagnostics=False, diagnostics_label="")
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
         if not diagnostics:
             return compile_graph(gm, example_inputs, local_config, context)
         try:
-            dump = Diagnostics(diagnostics, gm, example_inputs, local_config)
+            dump = Diagnostics(diagnostics, gm, example_inputs, local_config, label)
         except Exception:
             logger.warning("Cannot initialize graph diagnostics", exc_info=True)
             return compile_graph(gm, example_inputs, local_config, context)
