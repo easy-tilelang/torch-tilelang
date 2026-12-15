@@ -1,7 +1,9 @@
 """Check warmed execution probes and complete profiler sequences."""
 
 from functools import partial
+import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -35,9 +37,39 @@ def test_warmed_partition_captures_fused_launch_and_storage_formats(monkeypatch)
     torch.testing.assert_close(variants["compiled"](), variants["eager"]())
 
 
-def test_missing_device_utility_only_marks_snapshot_unavailable(monkeypatch):
+def test_device_snapshot_prefers_complete_process_and_usage_data(monkeypatch):
+    run = Mock(side_effect=[subprocess.CompletedProcess([], 0, text, "") for text in ("processes\n", "usage\n")])
+    monkeypatch.setattr(subprocess, "run", run)
+    assert attribution.device_snapshot("3") == {"source": "npu-smi", "proc-mem": "processes", "usages": "usage"}
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["npu-smi", "info", "-t", kind, "-i", "3"] for kind in ("proc-mem", "usages")
+    ]
+
+
+@pytest.mark.parametrize("responses", [
+    [FileNotFoundError("npu-smi")],
+    [subprocess.CompletedProcess([], 0, "processes", ""), subprocess.CompletedProcess([], 1, "", "query failed")],
+    [subprocess.TimeoutExpired("npu-smi", 10)],
+])
+def test_device_snapshot_falls_back_to_asys_for_same_physical_device(monkeypatch, responses):
+    status = "| Device ID: 3 |\n| health | Healthy |"
+    run = Mock(side_effect=[*responses, subprocess.CompletedProcess([], 0, status + "\n", "")])
+    monkeypatch.setattr(subprocess, "run", run)
+    assert attribution.device_snapshot("3") == {"source": "asys", "status": status}
+    assert run.call_args.args[0] == ["asys", "info", "-r", "status", "-d", "3"]
+
+
+def test_device_snapshot_rejects_asys_error_with_zero_exit_status(monkeypatch):
+    run = Mock(side_effect=[FileNotFoundError("npu-smi"), subprocess.CompletedProcess([], 0, "\n", "invalid device")])
+    monkeypatch.setattr(subprocess, "run", run)
+    error = attribution.device_snapshot("3")["unavailable"]
+    assert "npu-smi" in error and "asys" in error and "invalid device" in error
+
+
+def test_missing_device_utilities_only_mark_snapshot_unavailable(monkeypatch):
     monkeypatch.setenv("PATH", "")
-    assert "unavailable" in attribution.device_snapshot("0")
+    error = attribution.device_snapshot("0")["unavailable"]
+    assert "npu-smi" in error and "asys" in error
 
 
 def test_profile_summary_uses_the_median_of_per_call_device_sums():

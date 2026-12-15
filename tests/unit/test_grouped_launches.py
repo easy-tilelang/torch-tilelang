@@ -1,7 +1,7 @@
 """Exercise benchmark capture on real partitions with CPU kernels and no timing thresholds."""
 
 from contextlib import nullcontext
-from dataclasses import replace
+from functools import partial
 import json
 from types import SimpleNamespace
 
@@ -10,13 +10,14 @@ import torch
 
 from scripts import benchmark_grouped_launches as benchmark, kernel_replay, transformer_timing
 from tests.unit.test_runtime import _cpu_backend
-from torch_tilelang import GraphConfig
+from torch_tilelang import GraphConfig, autotune, build_runner, candidates
 from torch_tilelang.compat import profiler
+from torch_tilelang.errors import MeasurementUnavailableError
 from torch_tilelang.schedules.ascend import schedule_primfunc
 
 
 @pytest.fixture
-def cpu_bags(monkeypatch):
+def cpu_bags(monkeypatch, tmp_path):
     class BagKernel:
         def __init__(self, func, config):
             self.prim_func = schedule_primfunc(func, config)
@@ -27,15 +28,23 @@ def cpu_bags(monkeypatch):
                 indices, offsets, table = args[3 * i:3 * i + 3]
                 output.copy_(torch.nn.functional.embedding_bag(indices, table, offsets, mode="sum"))
 
-    def backend(config):
-        # Exercise the CPU graph executor without invoking native schedule search.
-        return _cpu_backend(monkeypatch, config=replace(config, fusion="off"), compiler=BagKernel)
+    modes = []
 
+    def backend(config):
+        modes.append(config.fusion)
+        return _cpu_backend(monkeypatch, config=config, compiler=BagKernel)
+
+    # Exercise the real search and decision path with CPU kernels and controlled device timings.
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(tmp_path / "schedules.db"))
+    monkeypatch.setattr(candidates, "compute_device", lambda _: SimpleNamespace(type="npu"))
+    monkeypatch.setattr(candidates, "build_runner", partial(build_runner, kernel_compiler=BagKernel))
     monkeypatch.setattr(benchmark, "make_backend", backend)
     monkeypatch.setattr(kernel_replay, "JITKernel", BagKernel)
     monkeypatch.setattr(torch, "manual_seed", torch.default_generator.manual_seed)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: False, synchronize=lambda: None,
+                                                     get_device_properties=lambda _: SimpleNamespace(vector_core_num=32),
                                                      device=lambda _: nullcontext()), raising=False)
+    return modes
 
 
 def test_unequal_scheduled_grids_stop_before_timing(cpu_bags):
@@ -71,7 +80,21 @@ def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags,
     assert benchmark.cores_per_table(groups) == cores
 
 
-def test_grouped_report_distinguishes_kernel_means_and_paired_wall_ratios(cpu_bags, monkeypatch):
+@pytest.mark.parametrize("outcome,profile_wall,ratio", [
+    ("accepted", [1] * 5, 2),
+    ("accepted", [1, 1, 2, 1, 1], None),
+    ("rejected", [2] * 5, 1),
+    ("unavailable", [1] * 5, None),
+    ("not_run", [1] * 5, None),
+])
+def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monkeypatch, outcome, profile_wall, ratio):
+    def select(runners, inputs, device, repeats):
+        assert repeats == GraphConfig.benchmark_repeats and len(runners) > 1
+        if outcome == "unavailable":
+            raise MeasurementUnavailableError("incomplete trace")
+        trial_ms = 1 if outcome == "accepted" else 3
+        return [(2,) * repeats] + [(trial_ms,) * repeats] * (len(runners) - 1)
+
     def capture(run, counts, repeats, batches):
         assert counts == (2, 1) and batches == 64
         # One 65 us outlier among 63 one-microsecond samples gives 2 us per kernel.
@@ -84,22 +107,36 @@ def test_grouped_report_distinguishes_kernel_means_and_paired_wall_ratios(cpu_ba
         return profiler._samples(events, counts, repeats, batches)
 
     def paired(cases, device, repeats):
-        noisy = iter([1, 1, 2, 1, 1])
+        samples = iter(profile_wall)
 
         def timer(fn, device, method):
             if method == "event":
                 return 0.5
             if fn is cases["selection"]["profile"]:
-                return next(noisy)
-            return 2 if fn is cases["end_to_end"]["split"] else 1
+                return next(samples)
+            return 2 if fn in (cases["end_to_end"]["split"], cases["selection"]["off"]) else 1
 
         return transformer_timing.benchmark_callables(cases, device, repeats, timer=timer)
 
     monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "mspti")
+    if outcome == "not_run":
+        monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 1)
+    monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
     monkeypatch.setattr(benchmark, "benchmark_callables", paired)
     report = benchmark.run(torch.device("cpu"), "ascendc", bags=7, shared=False, rounds=5)
     report = json.loads(json.dumps(report, allow_nan=False))
+    assert cpu_bags == ["off", "off", "off", "profile"]
+    assert report["plans"]["off"]["partition"]["fusion_decision"] is None
+    profile = report["plans"]["profile"]["partition"]
+    assert profile["fusion_decision"]["accepted"] == (outcome == "accepted")
+    assert profile["kernel_count"] == (1 if outcome == "accepted" else 4)
+    if outcome == "not_run":
+        assert report["selection_measurement"] == {"status": "not_run"}
+    elif outcome == "unavailable":
+        assert report["selection_measurement"] == {"status": "unavailable", "reason": "incomplete trace"}
+    else:
+        assert report["selection_measurement"] == {"status": "measured", "rounds": GraphConfig.benchmark_repeats}
     protocol = report["protocol"]
     assert protocol["preparation_order"] == ["split", "merged", "off", "profile"]
     assert protocol["rounds"] == 5 and protocol["selection_rounds"] == GraphConfig.benchmark_repeats
@@ -108,5 +145,22 @@ def test_grouped_report_distinguishes_kernel_means_and_paired_wall_ratios(cpu_ba
     raw = report["timing"]["preallocated"]
     assert raw["split"]["kernel_ms"] == [0.004] * 5
     assert raw["merged"]["median_kernel_ms"] == 0.002
-    assert report["timing"]["selection"]["profile"]["wall_ms"] == [1, 1, 2, 1, 1]
-    assert report["wall_speedup"] == {"split_over_merged": 2, "off_over_profile": None}
+    assert report["timing"]["selection"]["profile"]["wall_ms"] == profile_wall
+    assert report["wall_speedup"] == {"split_over_merged": 2, "off_over_profile": ratio}
+
+
+def test_failed_search_after_slow_cache_hit_replaces_initial_measurement(cpu_bags, monkeypatch):
+    attempts = []
+
+    def measure(runners, inputs, device, repeats, *, accept_short=None):
+        attempts.append(accept_short is not None)
+        if accept_short is None:
+            raise MeasurementUnavailableError("search failed")
+        return [(1,) * repeats, (2,) * repeats]
+
+    monkeypatch.setattr(autotune.schedule_cache, "lookup", lambda *_: (4, 32, 128, 4))
+    monkeypatch.setattr(autotune, "measure_kernel_plans", measure)
+    inputs = benchmark.make_inputs("cpu", 7, shared=False)
+    _, measurement = benchmark.prepare_profile(inputs, GraphConfig(target="ascendc"))
+    assert attempts == [True, False]
+    assert measurement == {"status": "unavailable", "reason": "search failed"}

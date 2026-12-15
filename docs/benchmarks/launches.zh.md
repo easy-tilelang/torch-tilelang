@@ -34,13 +34,21 @@ done
 - 默认每张表使用独立索引与偏移。使用 `--target pto` 可测量 PTO。两端都用 int32，避免向量化归约在 PTO 上分配不支持的 int64 局部变量。
 - 在 AscendC 上追加 `--shared-indices` 可以让四张表复用同一对索引和偏移。TileLang `c61f2b13` 的 PTO 适配器会因重复的主机参数名拒绝编译此方案。脚本保留原始共享关系，编译失败时不输出比较结果。
 
-脚本预热后原位更新随机索引，核对各方案的全部输出与步幅，检查实际分区、内核次数和多输出缓冲区。图执行回退、固定分组未命中或设备任务记录不完整时停止测量。只有经过校验的输入才会用于[预分配回放](../../scripts/kernel_replay.py)。
+脚本预热后原位更新随机索引，核对各方案的全部输出与步幅，检查实际分区、内核次数和多输出缓冲区。图执行回退、固定分组未命中或预分配回放的设备任务记录不完整时停止测量。只有经过校验的输入才会用于[预分配回放](../../scripts/kernel_replay.py)。
 
 ### 如何读 JSON
 
 时间单位为毫秒。脚本按 `protocol.preparation_order` 依次准备 `split → merged → off → profile`。后面的方案可以直接命中前面方案编译过的内核，尤其是 `profile` 可能选中与 `merged` 相同的内核。`first_call_ms` 仅用于诊断本进程的准备开销，不能用来比较独立冷启动成本或推算调优成本的摊销次数。
 
-`--rounds` 控制外部稳态测量轮数（`protocol.rounds`），默认 5 轮。框架内部自动选型沿用 `GraphConfig.benchmark_repeats`（`protocol.selection_rounds`），默认 3 轮。`protocol.round_statistic` 按指标给出轮内统计方式，`protocol.across_rounds` 表示轮间取中位数。
+`--rounds` 控制外部稳态测量轮数（`protocol.rounds`），默认 5 轮。框架内部自动选型的配置轮数 `protocol.selection_rounds` 沿用 `GraphConfig.benchmark_repeats`，默认 3 轮。`protocol.round_statistic` 按指标给出轮内统计方式，`protocol.across_rounds` 表示轮间取中位数。
+
+分组候选未被选中时，`fusion_decision` 可能保留前一阶段的决策和样本。请用 `selection_measurement.status` 判断分组候选是否完成计时。缓存命中后若重新搜索，以最后一次采集为准。
+
+| 状态 | 含义及对 `wall_speedup.off_over_profile` 的影响 |
+| --- | --- |
+| `measured` | 已取得分组候选的设备样本，`selection_measurement.rounds` 记录实际轮数。即使实测后保留基线，仍按下述稳定性规则计算耗时比。 |
+| `unavailable` | 设备计时不可用，`selection_measurement.reason` 记录原因。保留各方案原始耗时，耗时比为 `null`。 |
+| `not_run` | 未进入分组计时，例如没有候选通过编译与校验。保留各方案原始耗时，耗时比为 `null`。 |
 
 | 字段 | 测量边界 |
 | --- | --- |
@@ -63,4 +71,6 @@ python scripts/benchmark_graph_attribution.py --source-revision HEAD --rounds 6 
 
 `--source-revision` 校验已加载的包源码与指定提交一致。测量本地未提交的包改动时可省略。探针在分区命中缓存后捕获实际运行器、输入存储格式以及内核参数。用 `isolated_host_us` 分别观察签名生成、运行器入口、分配和预分配提交。
 
-`--rounds` 控制主机探针和 event、wall 计时。设备跟踪单独采集每种方案的 6 次调用（`device_profile_calls`）。探针逐项核对编译计划与 `device_profile` 的任务名称和顺序，数量相同但名称或顺序不同也会拒绝生成报告。缺少 `npu-smi` 时，`device_before`、`device_after` 会标记快照不可用，无法据此判断设备是否独占。
+`--rounds` 控制主机探针和 event、wall 计时。设备跟踪单独采集每种方案的 6 次调用（`device_profile_calls`）。探针逐项核对编译计划与 `device_profile` 的任务名称和顺序，数量相同但名称或顺序不同也会拒绝生成报告。
+
+每组测量前后的设备快照保存在 `device_before`、`device_after`。探针优先使用 `npu-smi` 查询 `proc-mem` 和 `usages`。命令缺失、超时、失败或返回空结果时，改用 `asys info -r status -d <物理卡号>`，将原始输出保存在 `status`。快照的 `source` 标明实际使用的工具。两种工具都不可用时，`unavailable` 记录原因，基准继续执行。仅凭 `asys` 提供的健康状态、利用率和 HBM 用量无法确认设备独占。

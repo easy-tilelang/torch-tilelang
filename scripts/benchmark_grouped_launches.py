@@ -18,9 +18,10 @@ import torch
 import torch.nn.functional as F
 
 import torch_tilelang
-from torch_tilelang import GraphConfig, fx_to_relax, make_backend
+from torch_tilelang import GraphConfig, autotune, fx_to_relax, make_backend
 from torch_tilelang.candidates import _rewrite_graph
 from torch_tilelang.compat.profiler import measure_kernel_plans
+from torch_tilelang.errors import MeasurementUnavailableError
 
 if __package__:
     from .benchmark_transformer_revisions import software_versions, source_hash
@@ -91,7 +92,32 @@ def prepare(inputs, config, width=None):
         torch.npu.synchronize()
         first_ms = (perf_counter() - start) * 1000
     _check(result, sums(*inputs))
+    part = partition(reports)
+    if (part.fusion_decision is not None) != (config.fusion == "profile"):
+        raise RuntimeError(f"Unexpected fusion decision for fusion={config.fusion!r}: {part.fusion_decision}")
     return call, reports, first_ms
+
+
+def prepare_profile(inputs, config):
+    # A rejected rewrite can leave the previous stage's decision and samples
+    # in the partition report. Observe the grouped search itself, including
+    # a full search that supersedes a slow cache hit.
+    measure = autotune.measure_kernel_plans
+    measurement = {"status": "not_run"}
+
+    def capture(*args, **kwargs):
+        nonlocal measurement
+        try:
+            samples = measure(*args, **kwargs)
+        except MeasurementUnavailableError as error:
+            measurement = {"status": "unavailable", "reason": str(error)}
+            raise
+        measurement = {"status": "measured", "rounds": len(samples[0])}
+        return samples
+
+    with patch.object(autotune, "measure_kernel_plans", capture):
+        plan = prepare(inputs, replace(config, fusion="profile"))
+    return plan, measurement
 
 
 def partition(reports):
@@ -128,10 +154,8 @@ def run(device, target, bags, shared, rounds):
         groups[name], outputs[name] = capture_group(call, partition(reports), width)
     cores = cores_per_table(groups)
     replay = {name: preallocated(launches) for name, launches in groups.items()}
-    for mode in ("off", "profile"):
-        call, reports, first_ms = prepare(inputs, replace(config, fusion=mode))
-        partition(reports)
-        plans[mode] = call, reports, first_ms
+    plans["off"] = prepare(inputs, replace(config, fusion="off"))
+    plans["profile"], selection = prepare_profile(inputs, config)
 
     # Every captured output must track the live index buffers. Validate before
     # replaying the raw kernels, which bypass all graph-level bounds checks.
@@ -171,10 +195,13 @@ def run(device, target, bags, shared, rounds):
                   "num_cores": fixed.num_cores, "vector_width": fixed.vector_width},
         "plans": {name: {"first_call_ms": first, "partition": asdict(partition(reports))}
                   for name, (_, reports, first) in plans.items()},
-        "protocol": timing["protocol"], "timing": scopes,
+        "protocol": timing["protocol"], "timing": scopes, "selection_measurement": selection,
         "wall_speedup": {
             "split_over_merged": _paired_ratio(scopes["end_to_end"]["split"], scopes["end_to_end"]["merged"], "wall"),
-            "off_over_profile": _paired_ratio(scopes["selection"]["off"], scopes["selection"]["profile"], "wall"),
+            "off_over_profile": (
+                _paired_ratio(scopes["selection"]["off"], scopes["selection"]["profile"], "wall")
+                if selection["status"] == "measured" else None
+            ),
         },
     }
 

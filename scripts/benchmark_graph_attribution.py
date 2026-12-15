@@ -235,11 +235,28 @@ def run(name, target, device, rounds):
 
 
 def device_snapshot(physical):
-    try:
-        return {kind: subprocess.check_output(["npu-smi", "info", "-t", kind, "-i", physical], text=True).strip()
-                for kind in ("proc-mem", "usages")}
-    except (OSError, subprocess.CalledProcessError) as error:
-        return {"unavailable": str(error)}
+    queries = (
+        ("npu-smi", {kind: ["-t", kind, "-i", physical] for kind in ("proc-mem", "usages")}),
+        ("asys", {"status": ["-r", "status", "-d", physical]}),
+    )
+    errors = []
+    for tool, fields in queries:
+        snapshot = {"source": tool}
+        for field, options in fields.items():
+            try:
+                result = subprocess.run([tool, "info", *options], capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                errors.append(f"{tool}: {error}")
+                break
+            # asys can exit successfully with only an error on stderr.
+            output = result.stdout.strip()
+            if result.returncode or not output:
+                errors.append(f"{tool} {field}: {result.stderr.strip() or output or 'empty response'}")
+                break
+            snapshot[field] = output
+        else:
+            return snapshot
+    return {"unavailable": "; ".join(errors)}
 
 
 def verify_revision(revision, digest):
