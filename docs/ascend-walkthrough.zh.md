@@ -8,26 +8,26 @@
 
 ### 一键查看编译诊断
 
-在传给 `torch.compile` 的 `options` 中加入 `"diagnostics": True`，其余选项保持原样。以下示例启用有序分区和实测选优。
+在传给 `torch.compile` 的 `options` 中加入 `"diagnostics": True`，即可将报告写入当前工作目录下的 `torch_tilelang_debug`。也可以指定输出目录。以下示例将报告写入 `./reports/example`，并启用有序分区和实测选优。
 
 ```python
 compiled = torch.compile(
     model.eval(), backend="tilelang", dynamic=False,
-    options={"diagnostics": True, "partition_policy": "ordered", "fusion": "profile"},
+    options={"diagnostics": "./reports/example", "partition_policy": "ordered", "fusion": "profile"},
 )
 with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-第一次调用时，终端打印单图报告 `index.html` 和跨图索引 `graphs.html` 的路径。默认根目录为当前工作目录的 `torch_tilelang_debug`，也可将 `True` 换为目录字符串，例如 `"diagnostics": "./reports/dlrm"`。使用 `make_backend` 时可从 `run.graph_report.diagnostics_path` 获取单图入口。
+第一次调用时，终端打印单图报告 `index.html` 和跨图索引 `graphs.html` 的路径。使用 `make_backend` 时可从 `run.graph_report.diagnostics_path` 获取单图入口。
 
 **从 msprof 反查 FX**　在浏览器打开根目录的 `graphs.html`，粘贴 Kernel 名称或末尾的 8 位 Hash。点击命中的 Kernel 可跳到分区内具体启动位置，点击“原始 FX”或“TIR”可查看代码。搜索还支持 Graph Hash、目录名、分区、模块路径和最终 Kernel 关联的 FX 节点。索引只收录最终执行计划，候选方案和回退原因见单图报告。拷贝到其他机器时保留根目录及子目录结构。
 
-终端查询使用相同的匹配规则，省略查询词可列出报告，默认目录可省略 `--root`。
+终端查询使用相同的匹配规则。省略查询词可列出报告，使用默认目录时可省略 `--root`。请将下例中的哈希或内核名替换为实际报告中的值。
 
 ```bash
-python -m torch_tilelang.lookup d3e8373d --root ./reports/dlrm
-python -m torch_tilelang.lookup grouped_embedding_bag_d3e8373d_kernel --root ./reports/dlrm
+python -m torch_tilelang.lookup d3e8373d --root ./reports/example
+python -m torch_tilelang.lookup grouped_embedding_bag_d3e8373d_kernel --root ./reports/example
 ```
 
 每次 Dynamo 提交图时创建 `graph-模型名-年月日-时分秒-GraphHash` 目录，重名时追加序号。可用 `"diagnostics_label": type(model).__name__` 指定模型名，缺省时尝试读取根模块元数据，无法确定时显示 `FX`。同一已编译图重复执行不会重复导出，分区重新编译时保留各版执行计划。
@@ -601,14 +601,14 @@ python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --s
 | epilogue | GEMM 输出后处理（bias/relu/cast） |
 | fallback | 编译失败时回到 PyTorch eager |
 
-## 附录 C：DLRM 待验证的融合优化
+## 附录 C：待验证的通用算子融合方案
 
-当前基线为 Ascend950DT、FP32、Batch Size 4，原始 DLRM 每批执行 11 个计算内核。交替测量 10 轮，每轮 30 批，每批设备内核累计耗时的轮次中位数为 16.091 μs。
+以下三种组合尚未实现。若中间结果仅由后续算子使用，可尝试将结果直接写入最终输出，减少中间张量的读写。
 
-| 优先级 | 待验证的优化 | 预期减少的中间读写 | 理论累计内核数 |
-|---|---|---|---|
-| 1 | EmbeddingBag4 + Cat | 将四张表的求和结果与稠密特征直接写入拼接输出 | 11 → 10 |
-| 2 | Indexed Dot + Cat | 将选定点积和稠密特征直接写入 Top MLP 的输入 | 10 → 9 |
-| 3 | Linear + Sigmoid Epilogue | 在最后一层 GEMM 加偏置后直接计算 Sigmoid | 9 → 8 |
+| 算子组合 | 融合方式 | 重点验证 |
+| --- | --- | --- |
+| 分组 EmbeddingBag + Cat | 将各表的求和结果直接写入拼接输出的对应区间 | 不同表宽、空分段和拼接顺序 |
+| Indexed Dot + Cat | 将选定的点积直接写入拼接输出的对应区间 | 重复索引、负索引和写入偏移 |
+| Linear + Sigmoid | 将 Sigmoid 融入矩阵乘内核，在加上可选偏置后计算 | 偏置广播、输出类型和舍入顺序 |
 
-三项均未实现。理论数量假设按顺序启用，每项消除一个独立内核。保持原始网络不变，逐项及组合验证精度、实际内核数量和每批设备内核累计耗时，并用多个独立进程检查融合选择的稳定性。
+验证时固定设备、输入规格和编译配置，以未融合子图为基线。先对照 PyTorch 检查输出值和布局，再交替测量基线与候选方案，分别记录实际内核启动次数、设备内核累计耗时和端到端耗时。使用多个独立进程复测，检查方案选择是否稳定。

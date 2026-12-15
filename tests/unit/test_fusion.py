@@ -145,7 +145,7 @@ def _select_with_timings(base_device, fused_device, base_wall=(1., 1., 1.), fuse
     return selected.fusion_decision
 
 
-def test_dlrm_embedding_bag_msprof_replay():
+def test_embedding_bag_msprof_replay():
     # Three paired measurements in ms, including a slower second candidate wall sample.
     base_device = (0.04740048318042814, 0.047373929292929294, 0.061120910662824206)
     fused_device = (0.004011528662420382, 0.0040069699999999995, 0.004650492957746479)
