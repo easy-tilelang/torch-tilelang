@@ -5,8 +5,45 @@ import torch
 
 import tilelang.testing
 from torch_tilelang import build_runner, fx_to_relax
-from torch_tilelang.fusion import make_fusion_candidate
+from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from tests.ascend.test_backend import _BACKENDS, _assert_exact_values, _capture_backend, _config
+
+
+def _check_fused_fp32(fn, inputs, target, execution_backend):
+    # Exercise the single-kernel candidate even if timing would select the baseline.
+    gm = torch.fx.symbolic_trace(fn)
+    warm = tuple(torch.ones_like(x) for x in inputs)
+    mod = make_fusion_candidate(fx_to_relax(gm, warm))
+    runner = build_runner(mod, _config(target, execution_backend))
+    assert runner.kernel_count == 1
+    validate_runner(runner, gm, warm)
+    _assert_exact_values(runner(*inputs), gm(*inputs))
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("fn,size", [
+    pytest.param(lambda x, y: (x + y) - y, 8, id="rounded-sum"),
+    pytest.param(lambda x, y: y - (x + y), 7, id="rounded-subtrahend"),
+    pytest.param(lambda x, y: x * y - x * y, 8, id="nonfinite-difference"),
+])
+def test_fused_fp32_subtraction_after_warmup(fn, size, target, execution_backend):
+    values = [2**25, -(2**25), float("inf"), -float("inf"), float("nan"), 1, 2, 3]
+    y = torch.tensor(values[:size], dtype=torch.float32, device="npu")
+    _check_fused_fp32(fn, (torch.ones_like(y), y), target, execution_backend)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("fn,offset", [
+    pytest.param(lambda x, y, z: (x * y + z).sqrt(), -1, id="multiply-add"),
+    pytest.param(lambda x, y, z: z - x * y, 1, id="subtract-product"),
+])
+def test_fused_fp32_product_rounds_before_addition(fn, offset, target, execution_backend):
+    # The unrounded product is 1 - 2**-46, which rounds to exactly 1 in FP32.
+    delta = 2**-23
+    inputs = tuple(torch.full((8,), v, dtype=torch.float32, device="npu") for v in (1 + delta, 1 - delta, offset))
+    _check_fused_fp32(fn, inputs, target, execution_backend)
 
 
 @tilelang.testing.requires_ascend

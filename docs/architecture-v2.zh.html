@@ -229,7 +229,7 @@
         <dl class="entries">
           <div>
             <dt>推理输入与布局</dt>
-            <dd>各维须为正静态整数。FP16、BF16、FP32 输入须在同一 NPU 上。成对索引和 EmbeddingBag 可使用 int32、int64 索引或偏移向量，运行器会将主机上的向量复制到计算设备。四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、指数、平方根、平方根倒数及平方支持直接读取非零偏移的连续切片。使用切片或转置的分区要求其他连续输入也采用标准步幅，包括长度为 1 的维度。实际 NPU 输入还须使用线性物理存储。多个只读输入可以共享存储，计算结果使用独立存储。</dd>
+            <dd>各维须为正静态整数。FP16、BF16、FP32 输入须在同一 NPU 上。成对索引和 EmbeddingBag 可使用 int32、int64 索引或偏移向量，运行器仅为内核读取复制主机向量，返回原向量或其视图时保留原设备。四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、指数、平方根、平方根倒数及平方支持直接读取非零偏移的连续切片。使用切片或转置的分区要求其他连续输入也采用标准步幅，包括长度为 1 的维度。实际 NPU 输入还须使用线性物理存储。多个只读输入可以共享存储，计算结果使用独立存储。</dd>
             <dd>例如，在基址按四个元素对齐时，<code>x[1:129] + y[4:132]</code> 使用标量访存。换成 <code>x[4:132] + y[4:132]</code>，两个切片首元素的实际地址及末轴长度都满足四路向量访存条件。</dd>
             <dd>非原位 ReLU 和加法也支持形状为 <code>(M,N)</code>、步幅为 <code>(1,M)</code>、偏移为零的转置输入，两维均须大于 1。内核通过共享存储的紧凑视图按 <code>[j,i]</code> 读取逻辑元素 <code>[i,j]</code>，在当前 NPU 上返回行主序结果。对于 <code>v = x.t()</code> 后返回 <code>(v, relu(v))</code> 的分区，运行器在原存储上创建视图，ReLU 使用独立输出。向返回的视图写入会更新输入。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/fx_ops.py">只读逐元素准入</a><a href="ascend-walkthrough.zh.md#readonly-slice-inputs">切片传参与对齐</a><a href="ascend-walkthrough.zh.md#readonly-matrix-transpose">转置传参与步幅查询</a><a href="../tests/ascend/test_backend.py">真机用例</a></dd>
@@ -314,7 +314,7 @@
         </div>
         <div>
           <dt>拼接、成对索引与分段求和</dt>
-          <dd><code>torch.cat</code> 支持按位置、<code>dim</code> 或 <code>axis</code> 指定拼接维度。三维张量支持 <code>x[:, i, j]</code>，普通整数下标由 Torch 处理。求和型 EmbeddingBag 用 FP32 累加，写回表的类型。</dd>
+          <dd><code>torch.cat</code> 支持按位置、<code>dim</code> 或 <code>axis</code> 指定拼接维度。三维张量支持 <code>x[:, i, j]</code>，普通整数下标由 Torch 处理。求和型 EmbeddingBag 用 FP32 累加，写回表的类型。两类索引均在每次执行时按各自的取值范围检查。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">前端转换</a><a href="../tests/ascend/test_embedding_bag_execution.py">分段求和测试</a></dd>
         </div>
         <div>
@@ -332,7 +332,7 @@
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">
       <h2 id="add-operator-title">新增一个算子要改哪些代码？</h2>
       <h3 id="operator-registry">算子列表怎么维护？</h3>
-      <p>Dynamo 分区器用 <code>fx_ops.py</code> 检查函数身份与 ATen 重载，例如 <code>aten.add.Tensor</code> 可进入加法转换，外部命名空间的同名算子留在 Torch。直接调用 <code>fx_to_relax</code> 时仍可能按名称匹配其他 Python 函数：自定义 <code>neg(x)</code> 即使实现为 <code>x + 23</code>，也可能被译为取负。直接转换前需核对图中每个调用的真实目标与副作用。当前支持的参数、形状和类型见<a href="#operators">算子支持表</a>。<a href="../src/torch_tilelang/fx_ops.py">查看重载表</a></p>
+      <p>Dynamo 分区器用 <code>fx_ops.py</code> 检查函数身份与 ATen 重载，例如 <code>aten.add.Tensor</code> 可进入加法转换，外部命名空间的同名算子留在 Torch。直接调用 <code>fx_to_relax</code> 时也会核对函数身份并拒绝同名外部函数。当前支持的参数、形状和类型见<a href="#operators">算子支持表</a>。<a href="../src/torch_tilelang/fx_ops.py">查看重载表</a></p>
       <table class="registry-table" aria-labelledby="operator-registry">
         <thead><tr><th scope="col">变更类型</th><th scope="col">维护位置</th></tr></thead>
         <tbody>

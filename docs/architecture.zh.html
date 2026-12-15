@@ -623,7 +623,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>这是省略类型和输出声明的伪代码。三行描述三次调用及其数据依赖。以加法为例，对应的 TIR 函数计算 <code>a[i, j] = x[i, j] + bias[j]</code>。第 0 行和第 6 行都读取同一个 <code>bias[j]</code>，这就是广播。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>一个 FX 分区及其真实 NPU 张量</dd></div><div><dt>输出</dt><dd>包含 Relax 主函数和未调度 PrimFunc 的 IRModule</dd></div></dl>
-      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器可将主机上的 int32、int64 索引和偏移向量复制到计算设备。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
+      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器按内核需要复制主机上的 int32、int64 索引和偏移向量，保留原输入的设备与存储关系。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · fx_to_relax</a></div>
     </article>
     <article id="flow-lower" class="flow-panel">

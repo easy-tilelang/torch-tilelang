@@ -6,9 +6,9 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang import GraphConfig, UnsupportedGraphError, fx_to_relax
+from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.backend import _materialize_embedding_bag_outputs
-from torch_tilelang.fusion import kernel_count
+from torch_tilelang.fusion import kernel_count, validate_runner
 from torch_tilelang.fx_ops import embedding_bag_sum
 
 from tests.unit.test_runtime import _cpu_backend
@@ -222,3 +222,64 @@ def test_bag_length_must_fit_the_scheduled_int32_loop():
 def test_unselected_operator_packet_is_not_a_single_tensor():
     gm = torch.fx.symbolic_trace(lambda w, i, o: aten.embedding_bag(w, i, o)[0])
     _assert_native(gm, _inputs())
+
+
+@pytest.mark.parametrize("grouped,last", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_live_bag_bounds_precede_validation_and_launch(grouped, last, dtype):
+    def model(ids, offsets, a, b):
+        first = torch.nn.functional.embedding_bag(ids, a, offsets, mode="sum", include_last_offset=last)
+        return (first, torch.nn.functional.embedding_bag(ids, b, offsets, mode="sum")) if grouped else first
+
+    ids = torch.tensor([0, 1, 2, 3], dtype=dtype)
+    offsets = torch.tensor([0, 2, 4], dtype=dtype)
+    args = (ids, offsets, torch.randn(8, 4), torch.randn(4, 5))
+    gm = torch.fx.symbolic_trace(model)
+    launches = []
+
+    def kernel(*buffers):
+        launches.append(True)
+        count = len(buffers) // 4
+        for j, out in enumerate(buffers[-count:]):
+            index, off, table = buffers[j * 3:j * 3 + 3]
+            out.copy_(torch.nn.functional.embedding_bag(index, table, off, mode="sum", include_last_offset=last))
+
+    runner = build_runner(fx_to_relax(gm, args, fuse_bags=grouped), kernel_compiler=lambda *_: kernel)
+    assert runner.kernel_count == 1
+    ids[1] = 4 if grouped else 8  # Only the smaller table rejects 4.
+    with pytest.raises(RuntimeError, match="embedding_bag index"):
+        validate_runner(runner, lambda *_: pytest.fail("Reached reference"), args)
+    assert not launches
+    ids[1] = 1
+    torch.testing.assert_close(runner(*args), gm(*args))
+    for vector, pos, bad in (
+        (ids, 1, -1), (ids, 2, torch.iinfo(dtype).max), (offsets, 0, 1), (offsets, 1, -1),
+        (offsets, 2, 1), (offsets, 2, 5),
+    ):
+        launches.clear()
+        saved = vector[pos].item()
+        vector[pos] = bad
+        with pytest.raises(RuntimeError, match="embedding_bag"):
+            runner(*args)
+        assert not launches
+        vector[pos] = saved
+        torch.testing.assert_close(runner(*args), gm(*args))
+    offsets[1] = 0  # An empty bag is legal.
+    torch.testing.assert_close(runner(*args), gm(*args))
+
+
+def test_grouped_bag_checks_each_index_and_offset_operand():
+    def model(i, j, offsets, a, b):
+        return (torch.nn.functional.embedding_bag(i, a, offsets, mode="sum"),
+                torch.nn.functional.embedding_bag(j, b, offsets, mode="sum"))
+
+    args = (torch.arange(6), torch.arange(4), torch.tensor([0, 5]), torch.randn(6, 4), torch.randn(4, 8))
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), args, fuse_bags=True)
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda *_: pytest.fail("Reached kernel"))
+    assert runner.kernel_count == 1
+    with pytest.raises(RuntimeError, match="offsets"):
+        runner(*args)
+    args[2][1] = 4
+    args[1][2] = -1
+    with pytest.raises(RuntimeError, match="index"):
+        runner(*args)

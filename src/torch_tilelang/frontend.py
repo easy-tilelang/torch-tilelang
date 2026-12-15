@@ -18,19 +18,20 @@ from .config import GraphConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt,
+    AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
     autocast_dtype, example_value, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
-    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_requires_fp32, rms_norm_args,
-    rms_norm_argument_reason, softmax_args, transpose_view_input,
+    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_constraint, rms_norm_args,
+    reduction_args, rms_norm_argument_reason, softmax_args, tensor_effect_reason, transpose_view_input,
 )
 from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
 from .gelu import gelu_exact_bf16
+from .guards import eliminate_dead_code
 from .horizontal import HorizontalGroups, HorizontalRule
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
     RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
-    compute_device, has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
+    accepts_input_device, compute_device, has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
@@ -40,6 +41,7 @@ from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 BAG_RULE = HorizontalRule(BAG_SUM_TARGETS)
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 ASCEND_SCALAR_ROUNDING_ATTR = "torch_tilelang.requires_ascend_scalar_rounding"
+NPU_AUTOCAST_ATTR = "torch_tilelang.npu_autocast_dtype"
 
 
 def _has_forward_hooks(gm: torch.fx.GraphModule) -> bool:
@@ -119,10 +121,8 @@ def validate_inputs(
     for value in inputs:
         if value.dtype not in (*_FLOAT_DTYPES, torch.int32, torch.int64):
             raise UnsupportedGraphError("Ascend graph inputs support float16, bfloat16, float32, int32, and int64")
-        # Integer index/offset tensors may live on the host and are moved onto the
-        # device by the runner; floating tensors must share the compute device.
-        if value.device != device and value.dtype not in (torch.int32, torch.int64):
-            raise UnsupportedGraphError("Ascend graph inputs must use the same device")
+        if not accepts_input_device(value, device):
+            raise UnsupportedGraphError("Only host integer inputs may reside off the compute device")
         if value.requires_grad and torch.is_grad_enabled():
             raise UnsupportedGraphError("Ascend graph compilation currently supports inference tensors only")
         layout_reason = input_layout_reason(value, allow_storage_offset=allow_storage_offset, allow_transpose=allow_transpose)
@@ -145,8 +145,16 @@ class _AscendFXImporter(TorchFXImporter):
         self.horizontal = HorizontalGroups(horizontal_capacity)
         self.requires_ascend_scalar_rounding = False
 
-    def check_result_dtypes(self, *, npu_autocast):
-        # A later cast can hide a lossy intermediate from partition output validation.
+    def check_results(self, inputs, *, npu_autocast) -> str | None:
+        # A partition can be re-specialized with new shapes after capture.
+        check_shapes = True
+        for node, value in inputs.items():
+            traced = example_value(node, {})
+            if isinstance(traced, torch.Tensor) and all(type(d) is int for d in traced.shape) and traced.shape != value.shape:
+                check_shapes = False
+                break
+        # A later cast or broadcast can hide an incompatible intermediate.
+        constraint = None
         for node, result in self.env.items():
             info = getattr(result, "struct_info", None)
             if not node.op.startswith("call_") or not isinstance(info, relax.TensorStructInfo):
@@ -154,9 +162,18 @@ class _AscendFXImporter(TorchFXImporter):
             expected = example_value(node, {})
             if isinstance(expected, torch.Tensor) and info.dtype != self._convert_data_type(expected.dtype):
                 raise UnsupportedGraphError(f"{node.name} has Relax dtype {info.dtype}, but FX expects {expected.dtype}")
-            # Direct imports may have no metadata or have been traced with autocast off.
-            if npu_autocast and info.dtype in ("float16", "bfloat16") and npu_autocast_requires_fp32(node, self.named_modules):
-                raise UnsupportedGraphError(f"{node.name} requires float32 under NPU autocast")
+            if (check_shapes and isinstance(expected, torch.Tensor) and all(type(d) is int for d in expected.shape)
+                    and isinstance(info.shape, relax.ShapeExpr) and all(isinstance(d, tirx.IntImm) for d in info.shape.values)):
+                shape = tuple(map(int, info.shape.values))
+                if shape != tuple(expected.shape):
+                    raise UnsupportedGraphError(f"{node.name} has Relax shape {shape}, but FX expects {tuple(expected.shape)}")
+            # Offline imports must carry the same restriction into execution.
+            required = npu_autocast_constraint(node, self.named_modules, str(info.dtype))
+            if required is not None:
+                if npu_autocast is not None and required != str(npu_autocast).removeprefix("torch."):
+                    raise UnsupportedGraphError(f"{node.name} requires native Torch autocast")
+                constraint = required if constraint in (None, required) else "disabled"
+        return constraint
 
     def create_convert_map(self):
         mapping = super().create_convert_map()
@@ -178,6 +195,8 @@ class _AscendFXImporter(TorchFXImporter):
                 torch.nn.RMSNorm: self._rms_norm,
                 "silu": self._silu,
                 torch.nn.SiLU: self._silu,
+                "dropout": self._dropout,
+                torch.nn.Dropout: self._dropout,
                 "bfloat16": self._bfloat16,
                 "add": self._add,
                 "sub": self._sub,
@@ -205,9 +224,11 @@ class _AscendFXImporter(TorchFXImporter):
         source = transpose_view_input(node)
         value = self.env[source] if source is not None else None
         if not isinstance(value, relax.Expr) or not isinstance(value.struct_info, relax.TensorStructInfo) or value.struct_info.ndim != 2:
-            # The standalone importer can still lower general axis permutations
-            # to TIR. Only the validated two-axis swap is an executor view.
-            if not self.matrix_matmul_only and (node.target == "transpose" or node.target is torch.transpose):
+            # A materialized transpose can be read by BMM, but cannot
+            # represent a returned view or determine a consumer's strides.
+            if (not self.matrix_matmul_only and len(node.args) == 3 and not node.kwargs
+                    and (node.target == "transpose" or node.target is torch.transpose)
+                    and node.users and all(bmm_read_operands(user) is not None for user in node.users)):
                 return super()._transpose(node)
             raise UnsupportedGraphError("A matrix transpose view requires a rank-two tensor and swapped constant axes")
         shape = value.struct_info.shape.values
@@ -375,14 +396,24 @@ class _AscendFXImporter(TorchFXImporter):
         return self._cast_value(normalized, output_dtype)
 
     def _silu(self, node):
-        if node.op == "call_module" and self.named_modules[node.target].inplace:
-            raise UnsupportedGraphError("Graph conversion requires out-of-place SiLU")
         return self.block_builder.emit(relax.op.nn.silu(self._tensor_input(node)))
+
+    def _dropout(self, node):
+        # TVM treats every dropout as identity. Only evaluation has that
+        # storage and randomness contract for all supported probabilities.
+        if node.op == "call_module":
+            module = self.named_modules[node.target]
+            training, p = module.training, module.p
+        else:
+            key = "train" if node.target is torch.dropout else "training"
+            training = node.args[2] if len(node.args) > 2 else node.kwargs.get(key, True)
+            p = node.args[1] if len(node.args) > 1 else node.kwargs.get("p", 0.5)
+        if training is not False or type(p) not in (int, float) or not 0 <= p <= 1:
+            raise UnsupportedGraphError("Graph conversion requires evaluation dropout with a static probability in [0, 1]")
+        return self._tensor_input(node)
 
     def _gelu(self, node):
         module = self.named_modules[node.target] if node.op == "call_module" else None
-        if module is not None and not is_plain_module(module, torch.nn.GELU):
-            raise UnsupportedGraphError("Graph conversion requires the standard GELU forward")
         value = self._tensor_input(node)
         shape = tuple(map(int, value.struct_info.shape.values))
         reason = gelu_argument_reason(node, bf16=value.struct_info.dtype == "bfloat16", shape=shape, module=module)
@@ -457,18 +488,16 @@ class _AscendFXImporter(TorchFXImporter):
         return self.env[arg]
 
     def _reduction(self, node, op, *, cast_input=False):
-        args = self.retrieve_args(node)
-        value = self._tensor_input(node)
-        dim = args[1] if len(args) > 1 else node.kwargs.get("dim", None)
-        keepdim = args[2] if len(args) > 2 else node.kwargs.get("keepdim", False)
-        output_dtype = self._convert_data_type(node.kwargs.get("dtype") or value.struct_info.dtype)
+        args = reduction_args(node)
+        value = self.env[args.input]
+        output_dtype = self._convert_data_type(args.dtype or value.struct_info.dtype)
         if output_dtype not in ("float16", "bfloat16", "float32"):
             raise UnsupportedGraphError("Ascend graph reductions support floating point dtypes only")
         if cast_input:
             value = self._cast_value(value, output_dtype)
         if value.struct_info.dtype != "float32":
             value = self.block_builder.emit(relax.op.astype(value, "float32"))
-        value = self.block_builder.emit(op(value, axis=dim, keepdims=keepdim))
+        value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
         if output_dtype != "float32":
             value = self.block_builder.emit(relax.op.astype(value, output_dtype))
         return value
@@ -771,29 +800,32 @@ def fx_to_relax(
             raise UnsupportedGraphError(reason)
         if node.op == "call_module":
             module = gm.get_submodule(node.target)
+            if type(module) not in importer.convert_map or not is_plain_module(module):
+                raise UnsupportedGraphError(f"Graph conversion requires the standard {type(module).__name__} forward")
+            if getattr(module, "inplace", False) is not False:
+                raise UnsupportedGraphError("Graph conversion requires out-of-place modules")
+            if module.training and getattr(module, "track_running_stats", False):
+                raise UnsupportedGraphError("Graph conversion cannot update running statistics")
+            if isinstance(module, torch.nn.Flatten):
+                raise UnsupportedGraphError("Unsupported tensor layout or storage semantics for Flatten")
             if amp_dtype is not None and isinstance(module, torch.nn.Linear):
                 raise UnsupportedGraphError("Linear modules require native Torch autocast")
-            if type(module) is torch.nn.RMSNorm:
-                if not is_plain_module(module, torch.nn.RMSNorm):
-                    raise UnsupportedGraphError("Graph conversion requires the standard RMSNorm forward")
-                if module.weight is not None:
-                    # The Dynamo/backend path lifts this weight before conversion.
-                    raise UnsupportedGraphError("RMSNorm module weights must be passed as graph inputs before conversion")
-        if node.op == "call_method" and node.target == "addmm":
-            reason = addmm_partition_reason(node, inputs)
+            if type(module) is torch.nn.RMSNorm and module.weight is not None:
+                # The Dynamo/backend path lifts this weight before conversion.
+                raise UnsupportedGraphError("RMSNorm module weights must be passed as graph inputs before conversion")
+        if node.op == "call_method":
+            reason = tensor_effect_reason(node)
+            if reason is None and node.target == "addmm":
+                reason = addmm_partition_reason(node, inputs)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
         if node.op != "call_function":
             continue
         target = node.target
         base = function_name(target)
-        if node.kwargs.get("out") is not None:
-            raise UnsupportedGraphError(f"Cannot convert {target} with an explicit output buffer")
-        if (isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket))
-                or base in FUNCTION_NAMES or base in ("t", "transpose")):
-            reason = native_function_reason(node, inputs if base in BAG_NAMES or base == "addmm" else None)
-            if reason is not None:
-                raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
+        reason = native_function_reason(node, inputs if base in BAG_NAMES or base == "addmm" else None)
+        if reason is not None:
+            raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
         if isinstance(target, torch._ops.OpOverload):
             converter = importer.convert_map[base]
             custom_map[target.__name__] = lambda current, _importer, convert=converter: convert(current)
@@ -805,7 +837,7 @@ def fx_to_relax(
         no_bind_return_tuple=False,
         custom_convert_map=custom_map,
     )
-    importer.check_result_dtypes(npu_autocast=device.type == "npu" and amp_dtype is not None)
+    autocast_constraint = importer.check_results(inputs, npu_autocast=amp_dtype if device.type == "npu" else None)
     has_transposes = bool(transposes or importer.transpose_views)
     if (any(alignments) or has_transposes) and not all(has_compact_strides(v) or is_dense_transpose(v) for v in example_inputs):
         # A zero-offset operand with unusual singleton strides can determine
@@ -820,9 +852,9 @@ def fx_to_relax(
         [
             relax.transform.LegalizeOps(legalizers),
             relax.transform.AnnotateTIROpPattern(),
-            relax.transform.DeadCodeElimination(),
         ]
     )(mod)
+    mod = eliminate_dead_code(mod)
     if any(alignments):
         mod["main"] = mod["main"].with_attr(OFFSET_ALIGNMENT_ATTR, alignments)
     if transposes:
@@ -833,5 +865,7 @@ def fx_to_relax(
         mod["main"] = mod["main"].with_attr(TRANSPOSE_VIEWS_ATTR, 1)
     if importer.requires_ascend_scalar_rounding:
         mod["main"] = mod["main"].with_attr(ASCEND_SCALAR_ROUNDING_ATTR, 1)
+    if autocast_constraint is not None:
+        mod["main"] = mod["main"].with_attr(NPU_AUTOCAST_ATTR, autocast_constraint)
     record("lowered", mod, importer.env, [k for k, v in (("fuse_bags", fuse_bags), ("fuse_gather", fuse_gather)) if v])
     return mod

@@ -17,14 +17,14 @@ from tvm import relax, tirx
 
 from .diagnostics import record
 from .config import GraphConfig
-from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, UnsupportedGraphError
-from .fx_ops import is_plain_reshape_source, is_plain_tensor
-from .guards import GuardPlan
+from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
+from .fx_ops import autocast_dtype, is_plain_reshape_source, is_plain_tensor
+from .guards import GuardPlan, check_guards
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, compute_device, input_layout_reason, input_offset_alignment,
-    is_dense_transpose, is_reshape_view_call, is_transpose_view_call,
+    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, accepts_input_device, compute_device, input_layout_reason,
+    input_offset_alignment, is_dense_transpose, is_reshape_view_call, is_transpose_view_call,
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
@@ -201,6 +201,7 @@ class TorchGraphRunner:
         self.has_transposed_inputs = bool(transposed)
         self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
         self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
+        self._npu_autocast = attrs.get(NPU_AUTOCAST_ATTR) if attrs is not None else None
         self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
         self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs or self.has_transpose_views
         self.kernels = {}
@@ -271,7 +272,7 @@ class TorchGraphRunner:
 
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
-        guards = GuardPlan(pending_kernels, len(self.input_specs))
+        guards = GuardPlan(pending_kernels, self.main)
         transposed_returns = _transposed_return_buffers(self.main, native=self._requires_npu)
         variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns, guards)
         self._input_guards = guards.input_guards
@@ -312,6 +313,7 @@ class TorchGraphRunner:
         """Resolve IR once into Python operations and integer value slots."""
         variables = {param: index for index, param in enumerate(self.main.params)}
         constants = {}
+        staged = {}
         steps = []
         # Internal temporaries may use row-major storage. Observable outputs
         # retain their Torch layout through subsequent uses and tuple aliases.
@@ -323,6 +325,19 @@ class TorchGraphRunner:
             destination = len(self.input_specs) + len(steps)
             steps.append((destination, reads, execute))
             return destination
+
+        def kernel_operand(source, field):
+            # Only kernel reads need a device copy. Keep the original slot for
+            # host views, returns and guards, and share one copy per invocation.
+            if field.struct_info.dtype not in ("int32", "int64"):
+                return source
+            if source not in staged:
+                def stage(values, device):
+                    value = values[source]
+                    return value if value.device == device else value.to(device)
+
+                staged[source] = emit((source,), stage)
+            return staged[source]
 
         def compile_call(expr, inputs):
             specs = self.output_specs[expr]
@@ -340,6 +355,7 @@ class TorchGraphRunner:
             variants[key] = width
 
             local_guards = guards.bind(key[0], inputs)
+            operands = tuple(kernel_operand(index, field) for index, field in zip(inputs, expr.args[1].fields))
             allocations = []
             for i, spec in enumerate(specs):
                 shape = spec.shape
@@ -351,21 +367,21 @@ class TorchGraphRunner:
             returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
 
             def launch(values, device):
-                for guard in local_guards:
-                    guard.check(values)
+                if local_guards:
+                    check_guards(local_guards, values)
                 outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
                 if transposed_inputs:
-                    operands = [values[index] for index in inputs]
+                    buffers = [values[index] for index in operands]
                     for i in transposed_inputs:
-                        operands[i] = operands[i].t()
-                    kernels[key](*operands, *outputs)
+                        buffers[i] = buffers[i].t()
+                    kernels[key](*buffers, *outputs)
                 else:
-                    kernels[key](*(values[index] for index in inputs), *outputs)
+                    kernels[key](*(values[index] for index in operands), *outputs)
                 if transposed_outputs:
                     outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))
                 return outputs if returns_tuple else outputs[0]
 
-            slot = emit(inputs, launch)
+            slot = emit(operands + tuple(guard.slot for guard in local_guards), launch)
             if transposed_outputs:
                 layouts = tuple(_BufferLayout(transposed=i in transposed_outputs) for i in range(len(specs)))
                 slot_layouts[slot] = layouts if returns_tuple else layouts[0]
@@ -468,6 +484,10 @@ class TorchGraphRunner:
             raise UnsupportedGraphError("This injected runner uses CPU-specific output layouts")
         if self._requires_ascend_scalar_rounding and device.type != "npu":
             raise UnsupportedGraphError("Mixed-dtype arithmetic with a zero-dimensional tensor uses Ascend-specific rounding")
+        if self._npu_autocast is not None and device.type == "npu":
+            amp_dtype = autocast_dtype(device)
+            if amp_dtype is not None and str(amp_dtype).removeprefix("torch.") != self._npu_autocast:
+                raise UnsupportedGraphError(f"This graph is incompatible with NPU autocast to {amp_dtype}")
 
     def __call__(self, *args):
         return self._run_with_storage_formats(args, {})
@@ -482,18 +502,11 @@ class TorchGraphRunner:
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
         device = compute_device(args)
-        # Host-side integer index/offset constants are staged onto the device.
-        args = tuple(
-            value.to(device)
-            if isinstance(value, torch.Tensor) and value.dtype in (torch.int32, torch.int64) and value.device != device
-            else value
-            for value in args
-        )
         self._check_device(device)
         for value, spec, layout in zip(args, self.input_specs, self._input_layouts):
             if (
                 not isinstance(value, torch.Tensor)
-                or value.device != device
+                or not accepts_input_device(value, device)
                 or tuple(value.shape) != spec.shape
                 or value.dtype != spec.dtype
                 or (layout.transposed and not is_dense_transpose(value))
@@ -521,9 +534,10 @@ class TorchGraphRunner:
                     # freed after graph return without premature allocator reuse.
                     # Producer/consumer stream ordering still follows Torch's
                     # usual explicit wait_stream/event protocol.
-                    value.record_stream(stream)
-            for guard in self._input_guards:
-                guard.check(values)
+                    if value.device == device:
+                        value.record_stream(stream)
+            if self._input_guards:
+                check_guards(self._input_guards, values)
             for destination, execute, releases in self._execution_plan:
                 values[destination] = execute(values, device)
                 for slot in releases:

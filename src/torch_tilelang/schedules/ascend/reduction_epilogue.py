@@ -6,7 +6,7 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import tirx
 
-from .elementwise import legalize_scalar_arithmetic
+from .elementwise import legalize_scalar_arithmetic, preserve_product_rounding
 from .operators import _accumulator_load, _complete_output, _finish, _nodes, _prepare, _reduction_axis, _settings, _shape
 
 
@@ -93,7 +93,6 @@ def try_schedule_reduction_epilogue(func, config=None):
     output = buffers[-1]
     update, init = reduction.body, reduction.init
     if (len(blocks) != 2 or not isinstance(update.value, tirx.Add) or str(update.buffer.dtype) != "float32"
-            or any(stmt.predicate is not None for stmt in _nodes(func.body, (tirx.BufferLoad, tirx.BufferStore)))
             or not isinstance(init, tirx.BufferStore) or not init.buffer.same_as(update.buffer)
             or not tvm.ir.structural_equal(init.value, tirx.const(0, "float32"))
             or not _indices_equal(init.indices, update.indices, tvm.arith.Analyzer())):
@@ -195,7 +194,7 @@ def try_schedule_reduction_epilogue(func, config=None):
                             for j in T.Parallel(1):
                                 y[row] = statistic(result[j])
 
-        return _finish(kernel, func, "fused_last_axis_rsqrt")
+        return _finish(preserve_product_rounding(kernel, calls[0]), func, "fused_last_axis_rsqrt")
 
     x_shape, w_shape = map(_shape, extras)
     x_dtype, w_dtype = (str(buf.dtype) for buf in extras)
@@ -233,4 +232,5 @@ def try_schedule_reduction_epilogue(func, config=None):
     canonical = [source, *extras, output]
     params = [kernel.params[canonical.index(buf)] for buf in buffers]
     kernel = tirx.PrimFunc(params, kernel.body, kernel.ret_type, kernel.buffer_map, kernel.attrs)
-    return _finish(kernel, func, "fused_last_axis_rmsnorm" if broadcast else "fused_last_axis_scaled_rsqrt")
+    rule = "fused_last_axis_rmsnorm" if broadcast else "fused_last_axis_scaled_rsqrt"
+    return _finish(preserve_product_rounding(kernel, calls[0]), func, rule)

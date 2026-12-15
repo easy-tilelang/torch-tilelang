@@ -243,6 +243,30 @@ def test_partial_iteration_domain_uses_fallback(kind):
     assert schedule(partial) is None
 
 
+@pytest.mark.parametrize("kind", ["elementwise", "reduction", "gemm"])
+@pytest.mark.parametrize("access", ["load", "store"])
+def test_schedule_rejects_predicated_buffer_access(kind, access):
+    if kind == "elementwise":
+        source = te.placeholder((16, 16), "float32")
+        added = te.compute(source.shape, lambda i, j: source[i, j] + 1)
+        program = te.create_prim_func([source, added])
+    else:
+        program = reduction_program() if kind == "reduction" else gemm_program()
+    schedule_primfunc(program)
+    source, output = (program.buffer_map[program.params[i]] for i in (0, -1))
+
+    def predicate(node):
+        if access == "load" and isinstance(node, tirx.BufferLoad) and node.buffer.same_as(source):
+            return tirx.BufferLoad(node.buffer, node.indices, node.indices[0] < 3)
+        if (access == "store" and isinstance(node, tirx.BufferStore) and node.buffer.same_as(output)
+                and not isinstance(node.value, tirx.FloatImm)):
+            return tirx.BufferStore(node.buffer, node.value, node.indices, node.indices[0] < 3)
+
+    body = tirx.stmt_functor.ir_transform(program.body, None, predicate)
+    with pytest.raises(UnsupportedScheduleError, match="Predicated buffer"):
+        schedule_primfunc(program.with_body(body))
+
+
 def test_nearby_mean_scale_is_not_rewritten():
     source = te.placeholder((7, 128), dtype="float32")
     axis = te.reduce_axis((0, 128), "k")

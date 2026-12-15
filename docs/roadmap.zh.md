@@ -21,15 +21,14 @@
 | --- | --- | --- |
 | FP32 极小输入的平方根 | 在 Ascend 950PR 上，用两份独立的全 1 张量预热 `y / torch.sqrt(x)`，再以相同签名传入 `x=1e-40`、`y=1`。AscendC 与 PTO 均得到 `inf`，同卡 eager 约为 `1e20`。 | 若输入可能包含 FP32 次正规数，对照 eager 检查后续调用的值和有限性。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) |
 | 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 会令整个分区回退。 | 用 `signbit()` 检查零符号；分别测试 `keepdim=True/False` 和分区计数。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
-| FX 入口和调用参数 | 直接把含有同名 Python 函数的 FX 图传给 `fx_to_relax`，自定义 `neg(x)` 可能被当成取负。使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 在保守策略下整段回退，有序策略只编译 ReLU。 | 直接导入时先核对 FX 的调用目标。此加法用位置参数可编译两个内核。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
-| 已有 FX 图的运行器 | 通过 `make_backend` 为已有 FX 图构造运行器后，替换根模块 buffer 可能仍读到旧值；预热后新增的模块级 forward hook 也可能被跳过。 | 更新状态或注册局部 hook 后，基于更新后的 FX 模块重新构造运行器。[后端工厂](../src/torch_tilelang/backend.py) |
+| FX 入口和调用参数 | 使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 在保守策略下整段回退，有序策略只编译 ReLU。 | 此加法用位置参数可编译两个内核。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
 | 签名复用与性能归因 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。当前归因脚本在缓存命中时捕获不到 runner，首项工作负载即中止。 | 分别记录分区准备次数和实际内核数。重现已发布的归因数据请使用文中指定的源码与脚本版本。[运行器缓存](../src/torch_tilelang/backend.py) · [归因复现说明](benchmarks/transformer/attribution.zh.md) |
 
 ## 已交付的里程碑
 
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
-| P0　已完成：登记 ATen 重载并检查命名空间 | 两种分区策略会检查调用目标，外部算子可保留原实现。直接 FX 入口会拒绝未支持的 ATen 重载及已检查的同名目标，对其他 Python 函数的限制见上表。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
+| P0　已完成：登记 ATen 重载并检查命名空间 | 两种分区策略会检查调用目标，外部算子可保留原实现。直接 FX 入口也核对调用身份，拒绝未支持的 ATen 重载与同名外部函数。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
 | P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
 | P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、部分零符号组合和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时，三维 `bmm` 以及二维 FP16 矩阵乘用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |

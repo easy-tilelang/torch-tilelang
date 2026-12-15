@@ -41,6 +41,8 @@ def _cpu_kernel_compiler(func, _config):
             value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
         elif name.startswith("relu"):
             value = torch.relu(inputs[0])
+        elif name.startswith("negative"):
+            value = torch.neg(inputs[0])
         elif name.startswith("concatenate"):
             dim = next((i for i, size in enumerate(output.shape) if size != inputs[0].shape[i]), 0)
             value = torch.cat(inputs, dim=dim)
@@ -926,8 +928,10 @@ def test_softmax_entry_points_preserve_axis_and_dtype(monkeypatch, policy):
         def forward(self, x):
             return (
                 torch.softmax(input=x, dim=2, dtype=torch.float32),
+                torch.softmax(input=x, axis=2, dtype=torch.float32),
                 torch.nn.functional.softmax(input=x, dim=-1, dtype=torch.float32),
                 x.softmax(dim=-1, dtype=torch.float32),
+                x.softmax(axis=-1, dtype=torch.float32),
                 torch.ops.aten.softmax.int(self=x, dim=-1, dtype=torch.float32),
                 self.activation(input=x),
             )
@@ -1393,6 +1397,45 @@ def test_partition_and_frontend_reject_unhandled_targets(case):
     assert not _SupportedOperators().is_node_supported({}, value)
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(torch.fx.GraphModule({}, graph), (torch.ones(4), torch.ones(4)))
+
+
+def test_direct_import_checks_identity_of_inherited_converters():
+    def neg(x):
+        return x + 23
+
+    graph = torch.fx.Graph()
+    value = graph.call_function(neg, (graph.placeholder("x"),))
+    graph.output(value)
+    args = (torch.ones(4),)
+    with pytest.raises(UnsupportedGraphError, match="external or opaque callable"):
+        fx_to_relax(torch.fx.GraphModule({}, graph), args)
+    for target in (torch.neg, operator.neg):
+        value.target = target
+        mod = fx_to_relax(torch.fx.GraphModule({}, graph), args)
+        runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+        torch.testing.assert_close(runner(*args), target(*args))
+
+
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("form", ["module", "functional", "torch"])
+def test_direct_import_only_elides_evaluation_dropout(training, form):
+    if form == "module":
+        fn = torch.nn.Sequential(torch.nn.Dropout()).train(training)
+    elif form == "functional":
+        def fn(x):
+            return torch.nn.functional.dropout(x, training=training)
+    else:
+        def fn(x):
+            return torch.dropout(x, 0.5, training)
+
+    x = torch.arange(4.0)
+    gm = torch.fx.symbolic_trace(fn)
+    if training:
+        with pytest.raises(UnsupportedGraphError, match="evaluation dropout"):
+            fx_to_relax(gm, (x,))
+    else:
+        runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+        assert runner.kernel_count == 0 and runner(x) is fn(x) is x
 
 
 def test_partitioned_backend_keeps_unsupported_torch_operator(monkeypatch):
@@ -1919,7 +1962,8 @@ def test_aten_out_overload_keeps_write_and_alias(monkeypatch, policy):
 
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
 @pytest.mark.parametrize("form", ["positional", "keyword", "module", "aten_inplace", "aten_out"])
-def test_mutating_silu_writes_once_and_preserves_alias(monkeypatch, policy, form):
+@pytest.mark.parametrize("fn, module", [(torch.nn.functional.silu, torch.nn.SiLU), (torch.nn.functional.relu, torch.nn.ReLU)])
+def test_mutating_activation_writes_once_and_preserves_alias(monkeypatch, policy, form, fn, module):
     from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from torch_tilelang.backend import _SupportedOperators
 
@@ -1927,16 +1971,16 @@ def test_mutating_silu_writes_once_and_preserves_alias(monkeypatch, policy, form
     modules = {}
     arg = graph.placeholder("x")
     if form == "positional":
-        written = graph.call_function(torch.nn.functional.silu, (arg, True))
+        written = graph.call_function(fn, (arg, True))
     elif form == "keyword":
-        written = graph.call_function(torch.nn.functional.silu, (arg,), {"inplace": True})
+        written = graph.call_function(fn, (arg,), {"inplace": True})
     elif form == "module":
-        modules["activation"] = torch.nn.SiLU(inplace=True)
+        modules["activation"] = module(inplace=True)
         written = graph.call_module("activation", (arg,))
     elif form == "aten_inplace":
-        written = graph.call_function(torch.ops.aten.silu_.default, (arg,))
+        written = graph.call_function(getattr(torch.ops.aten, fn.__name__ + "_").default, (arg,))
     else:
-        written = graph.call_function(torch.ops.aten.silu.out, (arg,), {"out": arg})
+        written = graph.call_function(getattr(torch.ops.aten, fn.__name__).out, (arg,), {"out": arg})
     squared = graph.call_function(torch.ops.aten.square.default, (arg,))
     graph.output((written, squared))
     gm = torch.fx.GraphModule(modules, graph)
@@ -1949,7 +1993,7 @@ def test_mutating_silu_writes_once_and_preserves_alias(monkeypatch, policy, form
     run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, [x])
     expected = x.clone()
     for _ in range(2):
-        expected = torch.nn.functional.silu(expected)
+        expected = fn(expected)
         alias, result = run(x)
         assert alias is x
         torch.testing.assert_close(x, expected)
