@@ -59,6 +59,28 @@
 
 ## 待验证的通用算子融合方案
 
+开启 `fusion="profile"` 后，框架按分区[评估组合和单项改写](../src/torch_tilelang/candidates.py)。归约调度已覆盖部分[乘积与加权求和](../src/torch_tilelang/schedules/ascend/reduction_prologue.py)以及[末轴归一化](../src/torch_tilelang/schedules/ascend/reduction_epilogue.py)。后续沿用现有分区、校验和调优流程，先验证端到端收益，再扩大融合范围。
+
+### P1　评估端到端收益并选择多组融合
+
+[PR #6](https://github.com/easy-tilelang/torch-tilelang/pull/6) 的实验表明，内核累计耗时下降时，主机调度、索引回读和同步仍可能使端到端耗时上升。后续用当前实现验证以下两项设计。
+
+1. **单独测量合并启动的收益。** 参考[启动次数对照实验](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/scripts/benchmark_indexed_launches.py)，固定设备、输入、编译配置和归约实现，预分配输出，交替测量独立启动与合并启动。记录内核启动次数和设备累计耗时，再测量包含分区调度和动态检查的同步端到端耗时。首次编译与稳定执行分开报告，跨进程复测选型是否稳定。
+2. **在同一区域内选择多个融合组。** 对无副作用的连续 FX 子图，以各候选相对基线节省的设备时间为权重，用[加权区间调度](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/src/torch_tilelang/selection.py#L41-L61)选出总收益最大的互不重叠组合。保留组间 Torch 算子的执行顺序，不跨越原位写入。组合后重新校验完整区域并计时。即使各组单独加速，若组合校验失败或端到端耗时回退超过阈值，仍保留原方案。
+
+验收时，在两组 `Linear + ReLU` 之间保留一次由 Torch 执行的残差加法。用可控计时验证候选重叠、局部编译失败和组合后变慢时的选择与回退逻辑，用真机实测判断是否加速。
+
+### P2　扩展低精度融合并补齐归约测试
+
+- **低精度融合。** 当前分组 EmbeddingBag 和 Indexed Dot 融合仅支持 FP32。参考 [PR #6 的算子用例](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/tests/ascend/test_fusion_candidates.py#L32-L86)，验证共享索引、表宽不同的 FP16 与 FP32 表能否在同一内核中分别求和，覆盖空分段和输出顺序。再验证 FP16 矩形批量矩阵乘按坐标计算点积，覆盖重复坐标和负坐标。两类融合都要核对类型与舍入，并在预热后原位更新索引，检查越界报错。
+- **归约测试。** 借鉴 [PR #5](https://github.com/easy-tilelang/torch-tilelang/pull/5) 的[用例设计](https://github.com/easy-tilelang/torch-tilelang/blob/2db9bd87f68e81129a84887288b39177afb7249b/tests/ascend/test_fused_reduction.py#L16-L100)，按归约轴、输入类型、广播关系和可选运算组织[回归测试](../tests/ascend/test_fused_reduction.py)。优先覆盖中间轴求均值后计算平方根倒数、低精度激活、无权重归一化和归一化后加残差。分别检查调度是否命中，以及预热后更换输入时结果是否与 PyTorch 一致。
+
+### P3　按索引映射扩展归约融合
+
+沿用 PR #5 的思路，从实际访存下标推导输入与输出坐标的对应关系，减少对特定形状和参数顺序的依赖。先验证输入对齐输出前几轴或后几轴的情况，长度为 1 的广播轴固定读取下标 0。用等长轴上的非对称数据区分不同映射。保留原表达式的运算顺序、类型转换和乘积舍入。无法证明寻址等价时放弃该候选，保留已验证的基线。
+
+### 减少中间张量读写的候选组合
+
 以下三种组合尚未实现。若中间结果仅由后续算子使用，可尝试将结果直接写入最终输出，减少中间张量的读写。
 
 | 算子组合 | 融合方式 | 重点验证 |
@@ -67,7 +89,7 @@
 | Indexed Dot + Cat | 将选定的点积直接写入拼接输出的对应区间 | 重复索引、负索引和写入偏移 |
 | Linear + Sigmoid | 将 Sigmoid 融入矩阵乘内核，在加上可选偏置后计算 | 偏置广播、输出类型和舍入顺序 |
 
-验证时固定设备、输入规格和编译配置，以未融合子图为基线。先对照 PyTorch 检查输出值和布局，再交替测量基线与候选方案，分别记录实际内核启动次数、设备内核累计耗时和端到端耗时。使用多个独立进程复测，检查方案选择是否稳定。
+以未融合子图为基线，先对照 PyTorch 检查输出值和布局，再按上述 P1 方法评估完整调用的收益。
 
 ## 运行时与长期里程碑
 
