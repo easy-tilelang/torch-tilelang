@@ -268,7 +268,7 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 调用 `compiled(x, bias)` 时，`_CompiledPartition.forward` 比较本次输入与上次签名。[运行器选择](../src/torch_tilelang/backend.py)
 
 1. `_signature` 记录梯度状态、计算设备上的 autocast 目标类型（关闭时为 `None`）以及各输入的形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、负视图标记与 `requires_grad`。只改变非零切片起点且对齐类别相同时，可以复用运行器。
-2. 每个分区只保存最近一次签名及对应的运行器或回退函数。首次调用或签名变化时，在锁内进入 `_prepare`。交替传入两种对齐类别会重复准备分区，即使底层内核已在 TileLang 缓存中。命中缓存时，运行器复用本次签名检查得到的物理存储格式。下次调用会重新查询，即便输入是同一个张量对象。
+2. 每个分区只保存最近一次签名及对应的运行器或回退函数。首次调用、输入签名变化或计划依赖的矩阵精度模式变化时，在锁内进入 `_prepare`。交替传入两种对齐类别会重复准备分区，即使底层内核已在 TileLang 缓存中。命中缓存时，运行器复用本次签名检查得到的物理存储格式。下次调用会重新查询，即便输入是同一个张量对象。
 
 基线准备包括输入校验、FX 导入、执行计划构建、内核编译及对照 eager 的首轮校验。
 
@@ -281,6 +281,7 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 - 输入列表非空，每个输入都是张量，各维为正的静态整数。启用梯度时，输入不能要求梯度。
 - 浮点输入支持 `float16`、`bfloat16` 和 `float32`，须在同一 NPU 上。离线转换允许使用 CPU 或 Meta 样例。
 - 对 `linear`、`mm`、`matmul`、`bmm` 和 `addmm`，若 FX 记录的输出类型与操作数不同，后端将该运算留给 Torch。例如在 BF16 autocast 下，FP32 的 `F.linear(x, w) + residual` 需要先舍入操作数及线性层结果，再与 FP32 残差相加。即使最终输出为 FP32，也要保留这些舍入。直接调用 `fx_to_relax` 时，若需要隐式转换或在 autocast 下无法确认操作数类型，导入会抛出 `UnsupportedGraphError`。[精度准入测试](../tests/unit/test_gemm_precision.py)
+- HF32 开关不改变图分区。构建执行计划时，若上述矩阵运算本身为 FP32（包括分区内部转为 FP32 的情况），且 `torch.npu.matmul.allow_hf32=True`，默认将所在分区交给 Torch。若显式设置了 `torch.npu.matmul.cube_math_type`，该选项优先，只有 `KEEP_DTYPE` 允许按普通 FP32 编译。即使首次调用就启用了 HF32，恢复兼容模式后，同一张图也会自动重建该分区的编译计划。切换 HF32 不影响其他独立分区的复用，包括使用 FP32 累加的 FP16、BF16 矩阵乘。
 - 成对索引和 EmbeddingBag 的索引、偏移向量可用 `int32` 或 `int64`。`TorchGraphRunner` 在内核读取时才将主机向量复制到计算设备。同一次调用内复用该副本，图若同时返回原向量或其视图，仍保留 CPU 设备和共享存储关系。
 - 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch。
 - 输入不能带有延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
@@ -355,7 +356,7 @@ assert activated[2, 1].item() == 5
 4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。导入器逐个核对有 FX 元数据的张量运算与对应 Relax 结果的类型和静态形状。按新输入形状重新特化时跳过已过期的形状信息。检查失败时，默认配置让分区回退到 Torch。直接导入或开启严格模式时会抛出 `UnsupportedGraphError`。
    - 例如，NPU autocast 下的 BF16 输入执行 `x.sum(1).view(-1).float()` 时，求和应返回 FP32。若中间结果已舍入为 BF16，末尾的 `.float()` 无法恢复精度。即使预热输入全为零，导入阶段也能拒绝这条执行计划。
    - NPU autocast 开启时，导入器还会按当前上下文检查未指定输出类型的求和、Softmax 及需要 FP32 的逐元素计算，覆盖直接传入的无类型标注 FX 图。显式指定 `dtype`、显式转换和合法的混合类型提升仍按 Torch 的结果类型检查。[真机回归测试](../tests/ascend/test_backend.py)
-   - `build_runner` 返回的固定计划在执行前复核图中记录的 NPU autocast 条件，包括从 CPU 样例离线导入的图。若当前上下文会改变矩阵操作数或中间结果的精度，运行器会拒绝调用。恢复兼容上下文后可继续使用同一计划。
+   - `build_runner` 返回的固定计划在执行前复核图中记录的 NPU autocast 和 FP32 矩阵精度条件，包括从 CPU 样例离线导入的图。即使矩阵运算被改写为乘法或融合为索引点积，仍保留源运算的精度要求。若当前模式不兼容，固定计划、直接传入 NPU 样例的导入以及严格模式都会抛出 `UnsupportedGraphError`。恢复兼容模式后可继续使用原固定计划。
 5. `LegalizeOps` 对 add/sub/mul/div 使用 `_legalize_binary`：**操作数含 0 标量常量时改用 `bb.call_te(topi.xxx)`**，防止 `x*0→0`、`x+0→x` 丢失 NaN/±0；
 6. `AnnotateTIROpPattern` 标注计算模式。执行 `DeadCodeElimination` 时保留被删除计算的动态索引检查。例如 `type_as` 只需要索引结果的类型，`addmm(beta=0)` 不读取偏置的值，但上游索引越界仍须报错。若被删除的检查无法追溯到分区输入，则拒绝该转换。
 

@@ -319,7 +319,7 @@
         </div>
         <div>
           <dt>二维矩阵乘与三维批量矩阵乘</dt>
-          <dd><code>F.linear</code> 在 FP32 下累加并加上可选偏置，输出转回输入类型。二维 FP32 快速路径直接读取 <code>[N,K]</code> 权重。矩阵运算需要 autocast 隐式转换时交给 Torch，详见<a href="ascend-walkthrough.zh.md#input-contract">输入契约</a>。</dd>
+          <dd><code>F.linear</code> 在 FP32 下累加并加上可选偏置，输出转回输入类型。二维 FP32 快速路径直接读取 <code>[N,K]</code> 权重。矩阵运算需要 autocast 隐式转换或 FP32 矩阵运算启用 HF32 时，默认由 Torch 执行，详见<a href="ascend-walkthrough.zh.md#input-contract">输入契约</a>。</dd>
           <dd><code>mm</code>、<code>matmul</code>、<code>@</code>。两个连续矩阵须同为 FP16、BF16 或 FP32。Cube 用 FP32 累加，输出回到输入类型。每个矩阵最多有 2³¹−1 个元素，Cube 输入的行步长最多为 2³¹−1 字节。尾块读取以实际形状为界，K 方向补零，只写回有效行列。FP16 的 K 为 1 时使用广播乘法，保留乘积的零符号。</dd>
           <dd><code>torch.bmm(a, b)</code>、<code>a.bmm(b)</code> 和 <code>aten.bmm.default</code> 接受 <code>[B,M,K]</code> 和 <code>[B,K,N]</code>，输出 <code>[B,M,N]</code>。每个输入和输出张量最多有 2³¹−1 个元素，计数包含批次。K 为 1 时使用逐元素乘法。B 为 1 时保留批次轴。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">批量矩阵乘与融合图测试</a></dd>

@@ -17,8 +17,8 @@ from tvm import relax, tirx
 
 from .diagnostics import record
 from .config import GraphConfig
-from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
-from .fx_ops import autocast_dtype, is_plain_reshape_source, is_plain_tensor
+from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
+from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor
 from .guards import GuardPlan, check_guards
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
@@ -202,6 +202,7 @@ class TorchGraphRunner:
         self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
         self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
         self._npu_autocast = attrs.get(NPU_AUTOCAST_ATTR) if attrs is not None else None
+        self.requires_fp32_matmul = bool(attrs is not None and attrs.get(FP32_MATMUL_ATTR))
         self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
         self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs or self.has_transpose_views
         self.kernels = {}
@@ -484,6 +485,8 @@ class TorchGraphRunner:
             raise UnsupportedGraphError("This injected runner uses CPU-specific output layouts")
         if self._requires_ascend_scalar_rounding and device.type != "npu":
             raise UnsupportedGraphError("Mixed-dtype arithmetic with a zero-dimensional tensor uses Ascend-specific rounding")
+        if self.requires_fp32_matmul:
+            check_fp32_matmul(device)
         if self._npu_autocast is not None and device.type == "npu":
             amp_dtype = autocast_dtype(device)
             if amp_dtype is not None and str(amp_dtype).removeprefix("torch.") != self._npu_autocast:
