@@ -260,12 +260,15 @@ def linear_args(node: torch.fx.Node):
 
 
 def linear_uses_nt(x, weight, bias) -> bool:
-    """The FP32 matrix path consumes the live [N, K] weight without a transpose."""
-    return (
-        x.ndim == weight.ndim == 2 and (bias is None or bias.ndim == 1)
-        and all(str(t.dtype).removeprefix("torch.") == "float32" for t in (x, weight, bias) if t is not None)
-        and int(x.shape[1]) == int(weight.shape[1])
-        and (bias is None or int(bias.shape[0]) == int(weight.shape[0]))
+    """Identify matrix projections that consume the live [N, K] weight."""
+    if x.ndim != 2 or weight.ndim != 2 or x.dtype != weight.dtype or int(x.shape[1]) != int(weight.shape[1]):
+        return False
+    dtype = str(x.dtype).removeprefix("torch.")
+    if dtype in ("float16", "bfloat16"):
+        # Preserve the existing single-product lowering and bias rounding.
+        return bias is None and int(x.shape[1]) > 1
+    return dtype == "float32" and (
+        bias is None or (bias.ndim == 1 and bias.dtype == x.dtype and int(bias.shape[0]) == int(weight.shape[0]))
     )
 
 
