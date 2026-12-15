@@ -241,7 +241,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。启用融合选优后，连续的末两轴交替归一化可由<a href="../src/torch_tilelang/schedules/ascend/normalization.py">单内核</a>执行。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>

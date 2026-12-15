@@ -34,6 +34,7 @@ from .layout import (
     RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
     accepts_input_device, compute_device, has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
+from .ops import normalization
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
@@ -144,6 +145,7 @@ class _AscendFXImporter(TorchFXImporter):
         self.transpose_views = {}
         self.fuse_bags = False
         self.fuse_gather = False
+        self.normalizations = {}
         self.horizontal = HorizontalGroups(horizontal_capacity)
         self.requires_ascend_scalar_rounding = False
         self.requires_fp32_matmul = False
@@ -626,6 +628,12 @@ class _AscendFXImporter(TorchFXImporter):
         return self._binary_arithmetic(node, relax.op.multiply)
 
     def _div(self, node):
+        group = self.normalizations.get(node)
+        if group:
+            result = normalization.lower_chain(group, self.env[group[0].source], self.block_builder)
+            if result is not None:
+                record("merge", result, *(n for step in group for n in (step.total, step.offset, step.result)))
+                return result
         args = self.retrieve_args(node)
         rounding_mode = args[2] if len(args) > 2 else node.kwargs.get("rounding_mode")
         if rounding_mode is not None:
@@ -775,7 +783,8 @@ def _transpose_output_attrs(gm, inputs, importer):
 
 def fx_to_relax(
     gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False,
-    fuse_bags: bool = False, fuse_gather: bool = False, horizontal_capacity: int = GraphConfig.num_cores,
+    fuse_bags: bool = False, fuse_gather: bool = False, fuse_normalization: bool = False,
+    horizontal_capacity: int = GraphConfig.num_cores,
 ) -> tvm.IRModule:
     """Convert one pure FX partition to unscheduled ``relax.call_tir`` IR.
 
@@ -852,6 +861,8 @@ def fx_to_relax(
         if isinstance(target, torch._ops.OpOverload):
             converter = importer.convert_map[base]
             custom_map[target.__name__] = lambda current, _importer, convert=converter: convert(current)
+    if fuse_normalization:
+        importer.normalizations = normalization.chains(gm.graph.nodes)
     mod = importer.from_fx(
         gm,
         input_info,
@@ -894,5 +905,6 @@ def fx_to_relax(
         mod["main"] = mod["main"].with_attr(NPU_AUTOCAST_ATTR, autocast_constraint)
     if importer.requires_fp32_matmul:
         mod["main"] = mod["main"].with_attr(FP32_MATMUL_ATTR, 1)
-    record("lowered", mod, importer.env, [k for k, v in (("fuse_bags", fuse_bags), ("fuse_gather", fuse_gather)) if v])
+    options = {"fuse_bags": fuse_bags, "fuse_gather": fuse_gather, "fuse_normalization": fuse_normalization}
+    record("lowered", mod, importer.env, [k for k, v in options.items() if v])
     return mod
