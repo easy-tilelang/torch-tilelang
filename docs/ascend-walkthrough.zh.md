@@ -376,8 +376,8 @@ assert activated[2, 1].item() == 5
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **专用 Softmax**：连续、零偏移的三维输入沿末轴归一化且输入输出同类型时，BF16 宽度 128、FP32 宽度 128、256、512 或 1024 可使用单内核。其他受支持的形状、轴或类型组合沿用分解路径。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
-- **reduction**：支持末轴及三维输入的中间轴，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
-  - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程用平衡加法树对一列求和。其他多项归约沿用线程间归约。
+- **reduction**：支持末轴及三维输入的中间轴，四维及以上的浮点输入还支持倒数第二轴求和，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
+  - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程用平衡加法树对一列求和。四维及以上的紧凑浮点输入也支持沿倒数第二轴求和，可保留或移除该维。不限制末轴列数。归约长度为 1 时复制到独立输出，长度 2 到 8 时逐列求和，更长时使用通用分块归约，全负零输入可能得到正零。
   - 同一范围内，开启 `fusion="profile"` 后可对 `(values.float() * weights).sum(dim=1)` 尝试融合。权重须为 FP32 `[B,R,1]`，输出为 FP32，支持保留归约维。调度检查广播索引和完整求和域。该候选在 AscendC 上关闭乘加收缩，保留各项乘积的 FP32 舍入。若工具链不支持相应编译选项，候选编译失败时保留已验证方案。[加权求和测试](../tests/ascend/test_fused_reduction.py)
 - **gemm** 和 **batched_gemm** 通常使用 Cube 分块。无后处理的二维 FP32 矩阵乘法在输出仅一列且 `128 ≤ K ≤ 16384` 时，改由每行一个 SIMT 点积计算。线程先将收缩轴前后两半的乘积配对相加，再做并行归约。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
   - 仅 Cube 路径在 M、N、K 任一维度不是 16 的倍数时依赖 TileLang 的 `AscendInsertOOBPadding`。缺少该能力时，调度器拒绝对应的 Cube 尾块，默认配置回退到 Torch。单列 SIMT 点积不依赖这项能力。[调度测试](../tests/ascend/test_operators.py)

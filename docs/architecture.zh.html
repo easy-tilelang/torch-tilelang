@@ -813,7 +813,7 @@ y2 = compiled(x2, bias)</code></pre>
         <ul>
           <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>匹配逐元素计算和支持的只读输入布局。</span></li>
           <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>核对末轴 Softmax 的形状、类型和计算表达式，匹配时生成单内核。</span></li>
-          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、二维 GEMM 和同批次的三维 bmm。</span></li>
+          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、高维倒数第二轴求和、二维 GEMM 和同批次的三维 bmm。</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="fusion">

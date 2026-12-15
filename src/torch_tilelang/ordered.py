@@ -143,9 +143,13 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             dim = dim[0]
         if dim is None and x.ndim == 1 and name != "softmax":
             dim = 0
-        supported_axes = (-2, -1, 1, 2) if x.ndim == 3 else (-1, x.ndim - 1)
-        if x.ndim == 0 or type(dim) is not int or dim not in supported_axes:
-            return "only the final axis or the middle axis of a rank-3 tensor is scheduled"
+        penultimate = x.ndim == 3 or (
+            x.ndim > 3 and name == "sum" and x.is_floating_point() and output.is_floating_point()
+        )
+        if x.ndim == 0 or type(dim) is not int or not (
+            dim in (-1, x.ndim - 1) or (penultimate and dim in (-2, x.ndim - 2))
+        ):
+            return "expected the final axis, a rank-3 middle axis, or a higher-rank floating sum on the penultimate axis"
         if x.numel() > 2**31 - 1:
             return "reduction input exceeds the signed 32-bit element limit"
 

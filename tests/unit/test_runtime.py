@@ -967,7 +967,7 @@ def test_implicit_functional_softmax_on_rank_three_reduces_batch():
     assert shapes == {"max": (1, 3, 5), "sum": (1, 3, 5)}
 
 
-@pytest.mark.parametrize("shape,dim", [((2, 3, 5), 0), ((2, 3, 5), (1, 2)), ((2, 3), 0), ((1, 2, 3, 5), -2)])
+@pytest.mark.parametrize("shape,dim", [((2, 3, 5), 0), ((2, 3, 5), (1, 2)), ((2, 3), 0), ((1, 2, 3, 5), -3)])
 def test_ordered_keeps_other_reduction_axes_native(monkeypatch, shape, dim):
     x = torch.empty(shape)
     gm = _trace_ordered(lambda x: x.sum(dim=dim), x)

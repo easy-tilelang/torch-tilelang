@@ -7,7 +7,7 @@
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
 | 算子入口与融合 | 函数和已登记 ATen 重载的非原位 SiLU、BF16 精确模式 GELU，以及[满足形状和类型条件的 BF16、FP32 末轴 Softmax](ascend-walkthrough.zh.md#453-调度) 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | 常用二元算子的关键字传参仍有覆盖缺口。GELU 的其他类型及 `tanh` 模式待开发。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
-| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16/FP32 输入、FP32 累加和 M/N/K 尾块 | 一维 `mean(-1)` 的标量输出、其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul`。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
+| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，四维及以上的浮点输入还支持倒数第二轴求和，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16/FP32 输入、FP32 累加和 M/N/K 尾块 | 一维 `mean(-1)` 的标量输出、其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul`。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
 | 输入与动态形状 | 支持静态浮点张量和指定算子的整数索引、偏移向量，详见[输入契约](ascend-walkthrough.zh.md#input-contract)。部分逐元素算子可直接读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置 | 其他跨步布局、归约与矩阵乘直接读取带偏移或转置的输入、含零长度维度的张量、通用整数运算与量化输入，以及单内核接受符号维度。[输入校验](../src/torch_tilelang/layout.py) · [算子准入](../src/torch_tilelang/fx_ops.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
 | 原位写入与别名 | 分区可返回与输入共享存储的二维转置及符合条件的静态 `view/reshape`。原位写入可由有序分区保留给 Torch | 其他视图操作，以及由 TileLang 内核原生写回输入。[有序分区](../src/torch_tilelang/ordered.py) · [共享存储用例](../tests/ascend/test_backend.py) |
