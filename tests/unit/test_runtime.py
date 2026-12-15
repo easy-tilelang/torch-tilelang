@@ -41,6 +41,9 @@ def _cpu_kernel_compiler(func, _config):
             value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
         elif name.startswith("relu"):
             value = torch.relu(inputs[0])
+        elif name.startswith("concatenate"):
+            dim = next((i for i, size in enumerate(output.shape) if size != inputs[0].shape[i]), 0)
+            value = torch.cat(inputs, dim=dim)
         elif name.startswith(("astype", "cast")):
             value = inputs[0].to(output.dtype)
         elif name.startswith("matmul"):
@@ -661,6 +664,42 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     assert info.dtype == str(dtype).removeprefix("torch.")
     (gemm,) = [func for symbol, func in mod.functions.items() if symbol.name_hint.startswith("matmul")]
     assert gemm.buffer_map[gemm.params[-1]].dtype == "float32"
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_integer_tensor_index_before_broadcast_stays_native(monkeypatch, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x[0]) + x)
+    x = torch.ones(2, 4)
+    FakeTensorProp(gm).propagate(x)
+    with pytest.raises(UnsupportedGraphError, match="getitem"):
+        fx_to_relax(gm, (x,))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    x[1].fill_(2)  # The first input alone cannot distinguish x[0] from x.
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert "getitem" not in part.node_names and part.compiled_calls == 2
+
+
+@pytest.mark.parametrize("policy,axis", [("conservative", -1), ("ordered", 1)])
+def test_cat_axis_preserved_on_cached_inputs(monkeypatch, policy, axis):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def cat(x, y):
+        joined = torch.cat((x, y), axis=axis)
+        # Ordered partitions can include the view, hiding a wrong concat shape.
+        return joined.reshape(-1) if policy == "ordered" else joined
+
+    gm = torch.fx.symbolic_trace(cat)
+    x, y = torch.ones(2, 3), torch.ones(2, 3)
+    FakeTensorProp(gm).propagate(x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x, y))
+    torch.testing.assert_close(run(x, y), cat(x, y))
+    x.fill_(2)
+    torch.testing.assert_close(run(x, y), cat(x, y))
+    assert run.graph_report.partitions[0].compiled_calls == 2
 
 
 def test_aten_embedding_bag_uses_weight_first_signature():

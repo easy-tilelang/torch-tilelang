@@ -60,7 +60,7 @@ def reshape_contiguous(x, shape, *, require_view=False):
 
 def getitem_reason(node):
     """Admit ``x[:, i, j]`` and the primary output of a multi-output producer."""
-    if node.op != "call_function" or len(node.args) < 2:
+    if node.op != "call_function" or len(node.args) != 2 or node.kwargs:
         return "native getitem"
     index = node.args[1]
     if isinstance(index, int) and not isinstance(index, bool):
@@ -68,7 +68,7 @@ def getitem_reason(node):
         value = base.meta.get("example_value", base.meta.get("val")) if isinstance(base, torch.fx.Node) else None
         if isinstance(value, (tuple, list)):
             return None if index == 0 else "secondary multi-output getitem is native"
-        return "getitem index requires a full slice"
+        return "integer getitem on a tensor stays native"
     if not (isinstance(index, tuple) and len(index) == 3):
         return "getitem requires a three-part index"
     head, first, second = index
@@ -88,8 +88,7 @@ def paired_index_args(node):
     """Bind only the supported tensor syntax, including before FX normalization."""
     if node.target is paired_index:
         return node.args
-    if (node.target is operator.getitem and len(node.args) == 2 and not node.kwargs
-            and isinstance(node.args[1], tuple) and getitem_reason(node) is None):
+    if node.target is operator.getitem and getitem_reason(node) is None and isinstance(node.args[1], tuple):
         x, (_, rows, cols) = node.args
         return x, rows, cols
     return None
@@ -460,6 +459,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
+    if target is operator.getitem:
+        return getitem_reason(node)
     if transpose_view_input(node) is not None:
         return None
     if name in BAG_NAMES:

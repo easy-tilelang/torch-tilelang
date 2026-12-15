@@ -58,6 +58,25 @@ def test_native_embedding_bag_preserves_values_and_weights(model):
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype,length", [(torch.float16, 4096), (torch.bfloat16, 512)])
+def test_embedding_bag_rounds_only_after_accumulation(dtype, length):
+    from torch_tilelang import build_runner, fx_to_relax
+
+    def model(ids, weight, offsets):
+        return torch.nn.functional.embedding_bag(ids, weight, offsets, mode="sum")
+
+    # Adding one in table precision stops changing the sum at 2048 (FP16) or 256 (BF16).
+    args = (
+        torch.zeros(length, dtype=torch.int64, device="npu"),
+        torch.ones(1, 16, dtype=dtype, device="npu"),
+        torch.tensor([0], device="npu"),
+    )
+    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(model), args), _config("ascend", "tvm_ffi"))
+    assert runner.kernel_count == 1
+    torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
     from torch_tilelang import build_runner, fx_to_relax

@@ -1,6 +1,6 @@
 # Ascend 后端编译流程走读
 
-本文跟踪 `torch.relu(x + bias) * bias` 从 Dynamo 捕获到 NPU 执行的过程。代码基线为 `main` 的 `8a8a84b`。第 4 节说明如何查看实际分区、内核调用和回退原因，第 8 节给出完整示例的运行命令。[示例源码](../examples/ascend/test_torch_compile.py) · [安装手册](install.zh.md)
+本文跟踪 `torch.relu(x + bias) * bias` 从 Dynamo 捕获到 NPU 执行的过程。第 4 节说明如何查看实际分区、内核调用和回退原因，第 8 节给出完整示例的运行命令。[示例源码](../examples/ascend/test_torch_compile.py) · [安装手册](install.zh.md)
 
 ## 1. 阅读前准备
 
@@ -270,18 +270,17 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 
 基线准备包括输入校验、FX 导入、执行计划构建、内核编译及对照 eager 的首轮校验。
 
+<a id="input-contract"></a>
+
 #### 4.5.1 输入契约校验
 
-前端用 `validate_inputs` 检查以下条件。
+[`validate_inputs`](../src/torch_tilelang/frontend.py) 检查分区输入，具体算子还会限制类型、形状和布局。
 
-- 非空且全为 Tensor；
-- device 为 `npu`（图转换阶段允许 CPU，用 `require_npu=False`）；
-- 同一 device；
-- dtype ∈ {float16, bfloat16, float32}；
-- 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch；
-- 不需要梯度（`requires_grad and grad_enabled` 拒绝）；
-- 无延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
-- 每一维为正的静态整数。
+- 输入列表非空，每个输入都是张量，各维为正的静态整数。启用梯度时，输入不能要求梯度。
+- 浮点输入支持 `float16`、`bfloat16` 和 `float32`，须在同一 NPU 上。离线转换允许使用 CPU 或 Meta 样例。
+- 成对索引和 EmbeddingBag 的索引、偏移向量可用 `int32` 或 `int64`。`TorchGraphRunner` 会在执行前将主机上的整数向量复制到计算设备。整数输入的支持范围由算子决定。
+- 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch。
+- 输入不能带有延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
 
 <a id="readonly-slice-inputs"></a>
 
@@ -335,6 +334,10 @@ assert activated[2, 1].item() == 5
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
+   - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。
+   - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。
+   - 张量索引支持三维输入的 `x[:, i, j]`，其中 `i` 和 `j` 是等长的一维整数向量。两种分区策略都将 `x[0]` 这类张量整数索引留给 Torch。直接导入不支持的索引时抛出 `UnsupportedGraphError`。
+   - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。调用方须保证索引在表内，偏移从零开始、非递减且不超过索引总数。
    - `torch.addmm`、`Tensor.addmm` 和 `aten.addmm.default` 使用相同的参数规则。矩阵与可广播的偏置均为 FP32、`alpha=1`、`beta` 为 0 或 1 时，后端可将其转换为矩阵乘和可选的偏置加法。`beta=0` 时仍校验偏置形状和类型，但不读取其数值，避免传播 NaN。
    - `addmm` 的其他缩放、显式输出类型和写入输出缓冲区的调用由 PyTorch 执行。`alpha=0, beta=1` 时必须广播并返回独立结果，直接返回偏置会导致后续原位写污染输入。较小的非零系数在 Ascend 原生操作与分步乘法中也可能产生不同结果。直接调用 `fx_to_relax` 遇到这些调用会抛出 `UnsupportedGraphError`。
    - 对 `torch.bmm(x, y.transpose(1, 2))`，若连续的三维右操作数只在紧随其后的 BMM 中使用该转置，且收缩维度大于 1，后端可将最后两维的转置折入 `bmm_nt`。该内核直接读取 `y[b, j, k]`，无需转置拷贝。分区报告保留被折叠的 FX 节点。
@@ -353,7 +356,7 @@ assert activated[2, 1].item() == 5
 
 #### 4.5.3 调度
 
-`_compile_kernel` 调用 `schedule_primfunc`，依次尝试逐元素、专用 Softmax、通用归约、GEMM 调度。带有读对齐或转置缓冲区属性的内核如果逐元素规则匹配失败，会直接报调度错误。[调度分派](../src/torch_tilelang/schedules/ascend/schedule.py)
+`_compile_kernel` 调用 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py)。标记为分组 EmbeddingBag 或 Indexed Dot 的函数只走对应的专用调度，标记冲突或计算不匹配会报错。其余函数先尝试逐元素调度，带读对齐或转置缓冲区属性的函数必须在这一步匹配。其他函数再依次尝试拼接、单表 EmbeddingBag、成对索引、重排、Softmax、通用归约、GEMM 以及归约后处理和前处理。
 
 - **elementwise** 用于本例三个逐元素函数。
   - 检查静态紧凑缓冲区和输出写入块。对受支持的切片，传入指针指向切片首元素。
@@ -409,6 +412,8 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 
 同一签名下复用已选方案时不重跑参考。首次校验不能保证后续输入值合法，也不能替代数据相关的运行时检查。测试使用独立输入对照原始图，另行检查写入次数及输出修改对输入的影响。
 
+更多待验证的融合方案见[项目路线图](roadmap.zh.md#fusion-proposals)。
+
 **融合分支**仅在 `fusion="profile"` 时启用。整分区候选编译失败后，框架会尝试局部融合 Linear 和 ReLU。本例使用 `fusion="off"`。
 
 [候选评估](../src/torch_tilelang/candidates.py) 在已验证的分区方案上尝试可用的 FX 改写。多条规则同时命中时，先评估组合方案。若组合编译失败、数值不符或未达到测速阈值，再依次与当前最佳方案比较单项候选。报告按实际调用点列出应用的规则，保留失败原因。即使内核数相同也会测速。设备执行异常直接向上传播。额外编译和采样会增加首次调用耗时。
@@ -432,7 +437,7 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 基线、普通融合和水平融合候选共享同一分区的编译结果。[KernelPool](../src/torch_tilelang/runtime.py) 在应用对齐和转置属性后，按完整编译配置和 TIR 结构哈希查找内核。命中后再检查结构相等性。只有编译成功的内核可复用。改变线程数或核预算时直接复用已转换的 Relax 图，改变组宽时重新生成分组。报告中的 `kernel reuse` 是跳过编译入口的次数，`compiler calls` 包括可能命中 TileLang 自身编译缓存的请求。分区搜索结束后释放复用池。
 
-[调度缓存](../src/torch_tilelang/schedule_cache.py) 在内存和 SQLite 中各保留最多 128 组参数。默认数据库为 `$XDG_CACHE_HOME/torch_tilelang/autotune.sqlite3`，未设置 XDG 路径时使用 `~/.cache`。用 `TORCH_TILELANG_AUTOTUNE_CACHE` 指定其他数据库文件，设为空字符串可关闭磁盘缓存。数据库只保存键摘要、组宽、核预算、线程数、向量宽度和写入时间。`schedule_params` 表将调度参数作为 JSON 数组保存，旧表仍然保留。调优器只复用当前搜索空间中的完整参数组合。数据库损坏或不可写时仍可调优。
+[调度缓存](../src/torch_tilelang/schedule_cache.py) 在内存和 SQLite 中各保留最多 128 组参数。默认数据库为 `$XDG_CACHE_HOME/torch_tilelang/autotune.sqlite3`，未设置 XDG 路径时使用 `~/.cache`。用 `TORCH_TILELANG_AUTOTUNE_CACHE` 指定其他数据库文件，设为空字符串可关闭磁盘缓存。数据库只保存键摘要、组宽、核预算、线程数、向量宽度和写入时间。`schedule_params` 表将调度参数作为 JSON 数组保存。调优器只复用当前搜索空间中的完整参数组合。数据库损坏或不可写时仍可调优。
 
 缓存键包含 IR、输入设备与布局、设备型号、框架版本、编译配置、默认调度和缓存版本。改变调度语义、搜索空间或评分规则时应更新 `_CACHE_VERSION`。跨进程命中标记为 `disk cache hit`，进程内命中标记为 `memory cache hit`。只接受当前搜索空间内的参数。水平候选在 Relax 图转换后、内核编译前查询缓存。命中非默认调度时直接构建该方案。每组新输入首次选择方案时仍校验数值并与基线对测。编译失败、数值不符或收益不足时丢弃失效方案并重新搜索。计时证据不完整时保留原方案。
 
@@ -489,8 +494,7 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 ### 6.1 图与输入
 
-- 纯推理要求输入位于同一 NPU，形状静态。指定的逐元素算子可以读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置输入。
-- 仅 float16 / bfloat16 / float32；
+- 浮点张量、整数索引和偏移向量的设备、类型与布局要求见[输入契约校验](#input-contract)。
 - 进入 TileLang 的分区要求纯推理计算。有序策略可将写入、随机操作、`out=` 等边界留在原位置执行。整图和分区两种回退范围见下表。
 
 ### 6.2 数值语义
@@ -600,15 +604,3 @@ python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --s
 | tvm_ffi / pto | 两种 kernel 执行适配后端 |
 | epilogue | GEMM 输出后处理（bias/relu/cast） |
 | fallback | 编译失败时回到 PyTorch eager |
-
-## 附录 C：待验证的通用算子融合方案
-
-以下三种组合尚未实现。若中间结果仅由后续算子使用，可尝试将结果直接写入最终输出，减少中间张量的读写。
-
-| 算子组合 | 融合方式 | 重点验证 |
-| --- | --- | --- |
-| 分组 EmbeddingBag + Cat | 将各表的求和结果直接写入拼接输出的对应区间 | 不同表宽、空分段和拼接顺序 |
-| Indexed Dot + Cat | 将选定的点积直接写入拼接输出的对应区间 | 重复索引、负索引和写入偏移 |
-| Linear + Sigmoid | 将 Sigmoid 融入矩阵乘内核，在加上可选偏置后计算 | 偏置广播、输出类型和舍入顺序 |
-
-验证时固定设备、输入规格和编译配置，以未融合子图为基线。先对照 PyTorch 检查输出值和布局，再交替测量基线与候选方案，分别记录实际内核启动次数、设备内核累计耗时和端到端耗时。使用多个独立进程复测，检查方案选择是否稳定。

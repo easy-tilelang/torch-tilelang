@@ -175,13 +175,11 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None, check_aliases: bool = True) -> None:
-    """Check a pure inference runner on real inputs, before accepting it.
+def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None) -> None:
+    """Check output values, layout and storage aliasing on real inputs.
 
     Runtime/device errors intentionally escape. Only numerical or output-contract
     mismatches become GraphValidationError, which permits a safe eager fallback.
-    The legacy check_aliases keyword is accepted for compatibility. Output
-    storage and layout are always checked, even when a caller passes False.
     """
     with torch.no_grad():
         # Run guarded plans first so invalid initial indices raise before

@@ -574,7 +574,7 @@
             <div class="chip-target"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>Ascend NPU</div>
           </div>
         </div>
-        <div class="scope"><strong>输入约束</strong><span>静态形状、同一 NPU</span><span>按算子支持连续切片或二维转置</span><span><code>float16 / bfloat16 / float32</code></span></div>
+        <div class="scope"><strong>输入约束</strong><span>静态形状、浮点输入在同一 NPU</span><span>按算子支持连续切片或二维转置</span><span>索引和偏移支持 int32 / int64</span></div>
       </figure>
     </section>
 <section id="pipeline" class="content-section" aria-labelledby="pipeline-title">
@@ -623,7 +623,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>这是省略类型和输出声明的伪代码。三行描述三次调用及其数据依赖。以加法为例，对应的 TIR 函数计算 <code>a[i, j] = x[i, j] + bias[j]</code>。第 0 行和第 6 行都读取同一个 <code>bias[j]</code>，这就是广播。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>一个 FX 分区及其真实 NPU 张量</dd></div><div><dt>输出</dt><dd>包含 Relax 主函数和未调度 PrimFunc 的 IRModule</dd></div></dl>
-      <p class="flow-edge">分区要求同一 NPU 上的推理张量，每维为正的静态整数，支持 float16、bfloat16、float32。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
+      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器可将主机上的 int32、int64 索引和偏移向量复制到计算设备。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · fx_to_relax</a></div>
     </article>
     <article id="flow-lower" class="flow-panel">
@@ -643,7 +643,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
     </article>
     <article id="flow-validate" class="flow-panel">
       <h3>先与 eager 对验，再决定是否融合</h3>
-      <p>后端用相同输入运行基线与原始分区，对比输出。默认 <code>fusion="off"</code>，通过校验即可使用基线。设为 <code>"profile"</code> 时，还会另行编译融合候选并比较正确性、设备耗时与整段执行耗时。</p>
+      <p>后端用相同输入运行基线与原始分区，对比输出。默认 <code>fusion="off"</code>，通过校验即可使用基线。设为 <code>"profile"</code> 时，还会编译并验证融合候选，默认按分区的设备内核累计耗时选优。</p>
       <details class="flow-example">
         <summary>示例 · 手算第一行的三列，再和编译结果对照</summary>
         <p>仓库测试使用随机张量。为方便手算，假设第一行前三个值是 <code>[-3, 1, 4]</code>，对应的偏置是 <code>[2, 3, -2]</code>。</p>
@@ -948,7 +948,7 @@ y2 = compiled(x2, bias)</code></pre>
       <div class="mechanism-grid">
         <article class="mechanism-card">
           <h3>数值语义与结果校验</h3>
-          <p>首次准备分区时，后端与 Torch eager 比较张量结构、数值和零符号，逐个输出按是否依赖归约选择误差容限。缓存命中后不再逐次对验。已知差异包括 FP32 正次正规数的平方根和全负零输入的归约。<a href="architecture-v2.zh.html#operators">算子边界与复现输入</a></p>
+          <p>首次准备分区时，后端与 Torch eager 比较输出结构、数值、零符号、步幅、存储偏移及共享关系，逐个输出按是否依赖归约选择误差容限。缓存命中后不再逐次对验。已知差异包括 FP32 正次正规数的平方根和全负零输入的归约。<a href="architecture-v2.zh.html#operators">算子边界与复现输入</a></p>
           <a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner</a>
         </article>
         <article class="mechanism-card">
@@ -958,7 +958,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>以实测决定融合</h3>
-          <p>默认关闭融合。启用 <code>fusion="profile"</code> 后，候选需通过正确性校验与至少三轮交替计时。默认要求设备耗时中位数改善至少 5%、各组计时波动不超过 2%，且分区端到端耗时中位数增幅不超过 2%。计时不可用时保留基线。</p>
+          <p>默认关闭融合。启用 <code>fusion="profile"</code> 后，候选需通过正确性校验与至少三轮交替计时。默认比较每轮设备内核累计耗时的降幅。计时不可用时保留基线。</p>
           <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a>
         </article>
         <article class="mechanism-card">
@@ -1178,32 +1178,41 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "validate": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "validate_runner",
-    "start": 161,
+    "start": 187,
     "lines": [
+      "        guarded = getattr(runner, \"has_runtime_guards\", False)",
+      "        if guarded:",
+      "            actual = runner(*inputs)",
       "        expected = reference(*inputs)",
-      "        check_aliases = check_aliases or getattr(runner, \"has_transpose_views\", False)",
-      "        aliases = _storage_groups(inputs, expected) if check_aliases else None",
-      "        layouts = None",
-      "        if check_aliases or getattr(runner, \"has_transposed_inputs\", False):",
-      "            # Cloning for the numerical check can normalize a view. Capture",
-      "            # its visible layout from eager before taking that snapshot.",
-      "            layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None",
-      "                       for v in _pytree.tree_leaves(expected)]",
+      "        # Even a plan with no view instructions can accidentally expose an",
+      "        # input or reuse an output. Cloning loses those aliases and may also",
+      "        # normalize strides and offsets, so capture both contracts first.",
+      "        aliases = _storage_groups(inputs, expected)",
+      "        layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None",
+      "                   for v in _pytree.tree_leaves(expected)]",
       "        expected = _snapshot(expected)",
-      "        actual = runner(*inputs)",
-      "        if check_aliases and _storage_groups(inputs, actual) != aliases:",
+      "        if not guarded:",
+      "            actual = runner(*inputs)",
+      "        _assert_outputs_close(",
+      "            actual,",
+      "            expected,",
+      "            reduction=bool(getattr(runner, \"has_reduction\", False)),",
+      "            output_reductions=getattr(runner, \"output_reductions\", None),",
+      "            expected_layouts=layouts,",
+      "        )",
+      "        if _storage_groups(inputs, actual) != aliases:",
       "            raise GraphValidationError(\"Compiled graph changed output storage aliasing\")"
     ]
   },
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 228,
+    "start": 337,
     "lines": [
       "    reference = baseline if reference is None else reference",
       "    validate_runner(baseline, reference, example_inputs, config=config)",
       "    try:",
-      "        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=getattr(baseline, \"has_transpose_views\", False))",
+      "        validate_runner(candidate, reference, example_inputs, config=config)",
       "    except GraphValidationError as error:",
       "        return SelectedRunner(baseline, FusionDecision(False, str(error)))"
     ]

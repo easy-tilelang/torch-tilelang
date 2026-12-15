@@ -146,13 +146,7 @@ def test_grouped_bag_marker_checks_every_result():
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("producer", ["cat", "embedding_bag"])
-def test_profile_preserves_relu_after_positive_warmup(producer, monkeypatch):
-    # Deterministically prefer a single launch if an invalid candidate reaches
-    # measurement. Compilation, validation and both graph calls run on the NPU.
-    def measure(runners, inputs, device, repeats):
-        return tuple((float(runner.kernel_count),) * repeats for runner in runners)
-
-    monkeypatch.setattr("torch_tilelang.compat.profiler.measure_kernel_plans", measure)
+def test_profile_preserves_relu_after_positive_warmup(producer, kernel_count_timer):
     torch._dynamo.reset()
     model, inputs = _activation_case(producer, torch.relu, "npu")
     backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered", fusion="profile"))

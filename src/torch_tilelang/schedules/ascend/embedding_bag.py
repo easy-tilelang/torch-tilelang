@@ -90,12 +90,12 @@ def _bag_body(indices, offsets, weight, output, row, column, include_last, lanes
     bag = tirx.Var("eb_k", "int32")
     position = tirx.min(start + tirx.Cast(offset_dtype, bag), tirx.const(total - 1, offset_dtype))
     source_row = tirx.BufferLoad(indices, [position])
-    acc = tirx.decl_buffer((lanes,), output.dtype, name="eb_acc", scope="local")
-    zero = tirx.const(0, output.dtype)
+    acc = tirx.decl_buffer((lanes,), "float32", name="eb_acc", scope="local")
+    zero = tirx.const(0, acc.dtype)
     if lanes == 1:
         init = tirx.BufferStore(acc, zero, [0])
-        update = tirx.BufferStore(acc, acc[0] + weight[source_row, column], [0])
-        store = tirx.BufferStore(output, acc[0], [row, column])
+        update = tirx.BufferStore(acc, acc[0] + weight[source_row, column].astype(acc.dtype), [0])
+        store = tirx.BufferStore(output, acc[0].astype(output.dtype), [row, column])
         allocations = [acc]
     else:
         # Load one index per bag step. Only the contiguous transfers are
@@ -111,9 +111,9 @@ def _bag_body(indices, offsets, weight, output, row, column, include_last, lanes
         update = tirx.SeqStmt([
             tirx.BufferStore(index, source_row, [0]),
             loop(lambda j: tirx.BufferStore(values, weight[index[0], column + j], [j]), tirx.ForKind.VECTORIZED),
-            loop(lambda j: tirx.BufferStore(acc, acc[j] + values[j], [j])),
+            loop(lambda j: tirx.BufferStore(acc, acc[j] + values[j].astype(acc.dtype), [j])),
         ])
-        store = loop(lambda j: tirx.BufferStore(output, acc[j], [row, column + j]), tirx.ForKind.VECTORIZED)
+        store = loop(lambda j: tirx.BufferStore(output, acc[j].astype(output.dtype), [row, column + j]), tirx.ForKind.VECTORIZED)
         allocations = [acc, index, values]
     accumulate = tirx.For(bag, 0, length, tirx.ForKind.SERIAL, update)
     return tirx.SeqStmt([init, accumulate, store]), allocations

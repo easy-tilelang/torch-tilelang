@@ -47,12 +47,6 @@ def test_correct_overlapping_views_are_checked_before_snapshot():
         validate_runner(lambda x, y: y, lambda x, y: x, (base[1:5], other[1:5]))
 
 
-@pytest.mark.parametrize("flag", [False, True])
-def test_legacy_option_cannot_disable_storage_validation(flag):
-    with pytest.raises(GraphValidationError, match="aliasing"):
-        validate_runner(lambda x: x, torch.clone, [torch.ones(2)], check_aliases=flag)
-
-
 @pytest.mark.parametrize("strict", [False, True])
 def test_bad_baseline_never_exposes_input_or_repeats_native_write(monkeypatch, strict):
     def model(x):

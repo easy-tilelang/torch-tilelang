@@ -332,18 +332,23 @@ def test_gemm_accepts_float32_input_dtype():
 
 
 @pytest.mark.parametrize("include_last", [False, True])
-def test_embedding_bag_schedule_reads_offsets(include_last):
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_embedding_bag_schedule_reads_offsets(include_last, dtype):
     import torch
 
     def model(indices, weight, offsets):
         return torch.nn.functional.embedding_bag(indices, weight, offsets, mode="sum", include_last_offset=include_last)
 
     offsets = torch.tensor([0, 1, 1, 6] if include_last else [0, 1, 1])
-    inputs = (torch.arange(6), torch.randn(10, 4), offsets)
+    inputs = (torch.arange(6), torch.randn(10, 4, dtype=getattr(torch, dtype)), offsets)
     func = fx_to_relax(torch.fx.symbolic_trace(model), inputs)["embedding_bag"]
     scheduled = try_schedule_embedding_bag(func)
     assert scheduled is not None
     assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+    for program in (func, scheduled):
+        update, = (s for s in nodes(program, tirx.BufferStore) if isinstance(s.value, tirx.Add))
+        assert str(update.buffer.dtype) == "float32"
+        assert str(program.buffer_map[program.params[-1]].dtype) == dtype
 
 
 @pytest.mark.parametrize("num_offsets", [3, 4])

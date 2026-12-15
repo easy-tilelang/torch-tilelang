@@ -239,6 +239,12 @@ class _AscendFXImporter(TorchFXImporter):
             embedding_bag, indices, offsets, weight, include_last, primfunc_name_hint="embedding_bag"
         )
 
+    def _cat(self, node):
+        # Torch accepts axis as an alias for dim. TVM's default converter ignores it.
+        tensors = node.args[0] if node.args else node.kwargs["tensors"]
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", node.kwargs.get("axis", 0))
+        return self.block_builder.emit(relax.op.concat(self._retrieve_args(tensors), axis=dim))
+
     def _getitem(self, node):
         index = node.args[1] if len(node.args) > 1 else None
         base = self.env[node.args[0]]
@@ -270,7 +276,7 @@ class _AscendFXImporter(TorchFXImporter):
                     record("merge", result, producer, node)
                     return result
             return self.block_builder.emit_te(gather, base, first, second, primfunc_name_hint="getitem")
-        return super()._getitem(node)
+        raise UnsupportedGraphError("Unsupported getitem operands")
 
     def _reshape_contiguous(self, node):
         value = self.env[node.args[0]]
@@ -377,7 +383,11 @@ class _AscendFXImporter(TorchFXImporter):
         # recognizes W[j, k] and can add a row bias in the same kernel.
         x, weight, bias = (self.env[arg] if arg is not None else None for arg in linear_args(node))
         if not linear_uses_nt(x.struct_info, weight.struct_info, bias.struct_info if bias is not None else None):
-            return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+            # Round once after adding the bias, before any downstream cast.
+            if bias is not None:
+                bias = self._cast_value(bias, "float32")
+            result = self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+            return self._cast_value(result, x.struct_info.dtype)
 
         m, k = map(int, x.struct_info.shape.values)
         n = int(weight.struct_info.shape[0])

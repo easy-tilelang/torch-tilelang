@@ -34,10 +34,14 @@ def embedding_bag(idx, off, table, include_last, *, name="embedding_bag"):
         start = off[b]
         length = tirx.Cast("int32", bag_end(b) - start)
         position = tirx.min(start + tirx.Cast(offset_dtype, k), tirx.const(total - 1, offset_dtype))
-        value = table[idx[position], d]
-        return te.sum(tirx.Select(k < length, value, tirx.const(0, table_dtype)), axis=k)
+        value = table[idx[position], d].astype("float32")
+        return te.sum(tirx.Select(k < length, value, tirx.const(0, "float32")), axis=k)
 
-    return te.compute((batch, dim), compute, name=name)
+    # Round only the completed bag, even when the table is FP16 or BF16.
+    if table_dtype == "float32":
+        return te.compute((batch, dim), compute, name=name)
+    sums = te.compute((batch, dim), compute, name=f"{name}_sum")
+    return te.compute(sums.shape, lambda b, d: sums[b, d].astype(table_dtype), name=name)
 
 
 def grouped_embedding_bag(*operands):

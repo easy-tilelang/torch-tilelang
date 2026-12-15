@@ -1201,6 +1201,31 @@ def test_linear_nt_live_weights(width, bias):
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype,policy", [(torch.float16, "conservative"), (torch.bfloat16, "ordered")])
+def test_linear_rounds_before_float_on_reuse(dtype, policy):
+    def model(x, weight, bias):
+        return torch.nn.functional.linear(x, weight, bias).float()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        x = torch.zeros(16, 16, dtype=dtype, device="npu")
+        weight = torch.full_like(x, 128)
+        bias = torch.zeros(16, dtype=dtype, device="npu") if dtype == torch.bfloat16 else None
+        torch.testing.assert_close(compiled(x, weight, bias), model(x, weight, bias))
+        # A quarter-ULP increment disappears at 128 but survives cancellation by bias.
+        x[0, 0], x[0, 1] = 1, torch.finfo(dtype).eps / 4
+        x[1].fill_(128)  # The FP16 output overflows before conversion back to FP32.
+        if bias is not None:
+            bias[1] = -128
+        torch.testing.assert_close(compiled(x, weight, bias), model(x, weight, bias), rtol=0, atol=0)
+    (report,) = reports
+    (part,) = report.partitions
+    assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
 def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
     import torch_tilelang.fusion as fusion
 
