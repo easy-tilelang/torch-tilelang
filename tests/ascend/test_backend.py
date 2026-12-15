@@ -1226,6 +1226,30 @@ def test_linear_rounds_before_float_on_reuse(dtype, policy):
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("dtype,residual", [(torch.bfloat16, True), (torch.float16, False)])
+def test_autocast_linear_preserves_rounding_after_warmup(policy, dtype, residual):
+    def model(x, w, r):
+        y = torch.nn.functional.linear(x, w)
+        return y + r if residual else torch.relu(y.float())
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode(), torch.autocast("npu", dtype=dtype):
+        x = torch.zeros(16, 16, device="npu")
+        w, r = torch.ones_like(x), torch.ones_like(x)
+        torch.testing.assert_close(compiled(x, w, r), model(x, w, r))
+        # The first operand rounds to 1 before the dot product, cancelling the second.
+        x[:, 0], x[:, 1] = 1 + torch.finfo(dtype).eps / 4, -1
+        torch.testing.assert_close(compiled(x, w, r), model(x, w, r), rtol=0, atol=0)
+    (report,) = reports
+    (part,) = report.partitions
+    assert "linear" not in part.node_names
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
 def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
     import torch_tilelang.fusion as fusion
 
@@ -1272,15 +1296,16 @@ def test_bmm_transpose_reads_updated_storage(fusion):
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
 @pytest.mark.parametrize("same_input", [True, False])
-def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input):
+def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input, policy):
     def interaction(x, y):
         lhs = x.view(4, 5, 16)
         rhs = lhs if same_input else y
         return lhs, torch.bmm(lhs, rhs.transpose(1, 2))
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered"))
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy))
     compiled = torch.compile(interaction, backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(4, 80, device="npu")
     y = torch.randn(4, 7, 16, device="npu")

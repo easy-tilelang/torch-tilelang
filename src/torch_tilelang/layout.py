@@ -19,6 +19,14 @@ TRANSPOSE_VIEW_SYMBOL = "torch_tilelang.transpose_view"
 LINEAR_NPU_STORAGE_ERROR = "Ascend graph inputs require linear NPU storage"
 
 
+def compute_device(inputs) -> torch.device | None:
+    """Host index vectors may precede the tensors that determine the compute device."""
+    for value in inputs:
+        if isinstance(value, torch.Tensor) and value.dtype.is_floating_point:
+            return value.device
+    return next((v.device for v in inputs if isinstance(v, torch.Tensor)), None)
+
+
 def _is_view_call(expr, symbol) -> bool:
     """Identify the graph executor's explicit storage-sharing instruction."""
     from tvm import relax

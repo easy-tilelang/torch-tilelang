@@ -4,7 +4,9 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang.backend import _fold_bmm_transposes, _materialize_matmul_transposes
+from tests.unit.test_runtime import _cpu_backend
+from torch_tilelang import GraphConfig
+from torch_tilelang.fx_views import rewrite_bmm_transposes
 from torch_tilelang.fx_ops import bmm_nt, transpose_contiguous
 
 
@@ -12,8 +14,7 @@ def _rewrite(fn, *args):
     # Keep Python targets intact. make_fx would normalize them to ATen overloads.
     gm = torch.fx.symbolic_trace(fn)
     FakeTensorProp(gm).propagate(*args)
-    _fold_bmm_transposes(gm)
-    _materialize_matmul_transposes(gm)
+    rewrite_bmm_transposes(gm, {})
     return gm
 
 
@@ -58,6 +59,37 @@ def test_adjacent_bmm_rhs_folds_without_copy(model):
     torch.testing.assert_close(gm(x, y), model(x, y))
 
 
+@pytest.mark.parametrize("dims", [(1, 2), (-1, -2)])
+def test_default_policy_folds_both_axis_spellings(monkeypatch, dims):
+    def model(x, y):
+        return torch.bmm(x, y.transpose(*dims))
+
+    def compiler(func, _config):
+        assert "bmm_nt" in str(func.attrs["global_symbol"])
+        return lambda x, y, out: torch.bmm(x, y.transpose(1, 2), out=out)
+
+    x, y = torch.randn(2, 3, 16), torch.randn(2, 5, 16)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(strict=True), compiler=compiler)
+    run = backend(torch.fx.symbolic_trace(model), (x, y))
+    for current in (y, y + 1):
+        torch.testing.assert_close(run(x, current), model(x, current))
+    part, = run.graph_report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 2
+
+
+@pytest.mark.parametrize("dims", [(1, 2), (-1, -2)])
+def test_default_policy_preserves_shared_rank_three_view(monkeypatch, dims):
+    def model(x):
+        t = x.transpose(*dims)
+        return t, torch.bmm(x, t)
+
+    x = torch.randn(2, 3, 16)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(model), (x,))
+    actual = run(x)
+    torch.testing.assert_close(actual, model(x), check_stride=True)
+    assert actual[0].data_ptr() == x.data_ptr() and not run.graph_report.partitions
+
+
 def test_adjacent_bmm_lhs_can_still_be_materialized():
     def model(x, y):
         return torch.bmm(torch.transpose(x, 1, 2), y)
@@ -99,8 +131,7 @@ def test_bmm_rewrite_never_discards_extra_or_duplicate_arguments(extra):
     bmm = next(n for n in gm.graph.nodes if n.target is torch.bmm)
     bmm.kwargs = extra
     original = str(gm.graph)
-    _fold_bmm_transposes(gm)
-    _materialize_matmul_transposes(gm)
+    rewrite_bmm_transposes(gm, {})
     assert str(gm.graph) == original
 
 
@@ -113,8 +144,7 @@ def test_custom_bmm_receiver_cannot_be_replaced_by_torch_bmm():
     x, y = Receiver(), torch.randn(2, 5, 4)
     lhs, rhs, swap, _, _ = gm.graph.nodes
     lhs.meta["val"], rhs.meta["val"], swap.meta["val"] = x, y, y.transpose(1, 2)
-    _fold_bmm_transposes(gm)
-    _materialize_matmul_transposes(gm)
+    rewrite_bmm_transposes(gm, {})
     result = gm(x, y)
     torch.testing.assert_close(result, y.transpose(1, 2), check_stride=True)
     assert result.data_ptr() == y.data_ptr()

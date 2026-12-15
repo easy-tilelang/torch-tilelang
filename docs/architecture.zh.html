@@ -643,7 +643,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
     </article>
     <article id="flow-validate" class="flow-panel">
       <h3>先与 eager 对验，再决定是否融合</h3>
-      <p>后端用相同输入运行基线与原始分区，对比输出。默认 <code>fusion="off"</code>，通过校验即可使用基线。设为 <code>"profile"</code> 时，还会编译并验证融合候选，默认按分区的设备内核累计耗时选优。</p>
+      <p>后端用相同输入运行基线与原始分区，对比输出。默认 <code>fusion="off"</code>，通过校验即可使用基线。设为 <code>"profile"</code> 时，基线至少有两个内核才尝试整分区融合。FX 改写独立匹配，候选通过校验后默认按分区的设备内核累计耗时选优。</p>
       <details class="flow-example">
         <summary>示例 · 手算第一行的三列，再和编译结果对照</summary>
         <p>仓库测试使用随机张量。为方便手算，假设第一行前三个值是 <code>[-3, 1, 4]</code>，对应的偏置是 <code>[2, 3, -2]</code>。</p>
@@ -673,7 +673,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性和梯度状态等。只有与最近一次调用的签名相同才能复用 runner。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
+      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。只有与最近一次调用的签名相同才能复用 runner。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>
@@ -1080,7 +1080,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 415,
+    "start": 540,
     "lines": [
       "        support = _SupportedOperators(placeholders)",
       "        report = GraphReport()",
@@ -1088,7 +1088,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)",
       "        else:",
       "            partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)",
-      "            partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]",
+      "            partitions = [",
+      "                p for p in partitioner.propose_partitions()",
+      "                if any(transpose_view_input(n) is None and n.target is not reshape_contiguous for n in p.nodes)",
+      "            ]",
       "            if partitions:",
       "                partitioned = partitioner.fuse_partitions(partitions, prefix=\"tilelang_partition_\")"
     ]
@@ -1096,7 +1099,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 328,
+    "start": 396,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1104,13 +1107,19 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "        run_with_storage_formats = None",
       "        with self._compile_lock:",
       "            if signature != self._signature:",
-      "                runner, fallback_reason = self._prepare(args)"
+      "                if self.diagnostics is None:",
+      "                    runner, fallback_reason = self._prepare(args)",
+      "                else:",
+      "                    with self.diagnostics.capture(self.report.name, args):",
+      "                        runner, fallback_reason = self._prepare(args)",
+      "                        record(\"event\", \"final\", fallback=fallback_reason, decision=getattr(runner, \"fusion_decision\", None))",
+      "                        record(\"finish\", runner)"
     ]
   },
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "fx_to_relax",
-    "start": 563,
+    "start": 787,
     "lines": [
       "    mod = importer.from_fx(",
       "        gm,",
@@ -1125,9 +1134,11 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 296,
+    "start": 353,
     "lines": [
       "            def launch(values, device):",
+      "                for guard in local_guards:",
+      "                    guard.check(values)",
       "                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)",
       "                if transposed_inputs:",
       "                    operands = [values[index] for index in inputs]",
@@ -1144,9 +1155,11 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 444,
+    "start": 524,
     "lines": [
       "                    value.record_stream(stream)",
+      "            for guard in self._input_guards:",
+      "                guard.check(values)",
       "            for destination, execute, releases in self._execution_plan:",
       "                values[destination] = execute(values, device)",
       "                for slot in releases:",
@@ -1157,13 +1170,14 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 452,
+    "start": 534,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
       "    config: GraphConfig | None = None,",
       "    *,",
       "    kernel_compiler: Callable[[tirx.PrimFunc, GraphConfig], Callable] | None = None,",
+      "    kernel_pool: KernelPool | None = None,",
       ") -> TorchGraphRunner:",
       "    \"\"\"Compile a legalized Relax graph for Torch-owned tensor execution.",
       "",
@@ -1172,7 +1186,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    can execute on NPU when the layout contracts agree. Graphs with",
       "    Ascend-specific mixed scalar rounding require NPU inputs at execution.",
       "    \"\"\"",
-      "    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler)"
+      "    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, kernel_pool=kernel_pool)"
     ]
   },
   "validate": {
@@ -1210,9 +1224,9 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
     "start": 337,
     "lines": [
       "    reference = baseline if reference is None else reference",
-      "    validate_runner(baseline, reference, example_inputs, config=config)",
+      "    validate_runner(baseline, reference, example_inputs)",
       "    try:",
-      "        validate_runner(candidate, reference, example_inputs, config=config)",
+      "        validate_runner(candidate, reference, example_inputs)",
       "    except GraphValidationError as error:",
       "        return SelectedRunner(baseline, FusionDecision(False, str(error)))"
     ]
@@ -1220,7 +1234,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "count": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "kernel_count",
-    "start": 50,
+    "start": 74,
     "lines": [
       "def kernel_count(mod: tvm.IRModule) -> int:",
       "    \"\"\"Count actual call sites, rather than unused PrimFunc definitions.\"\"\"",
@@ -1250,9 +1264,12 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    min_speedup: float = 0.05",
       "    max_regression: float = 0.02",
       "    benchmark_repeats: int = 3",
-      "    benchmark_backend: str = \"event\"",
+      "    benchmark_backend: str = \"kernel\"",
       "    strict: bool = False",
-      "    partition_policy: str = \"conservative\""
+      "    partition_policy: str = \"conservative\"",
+      "    horizontal_autotune: bool = True",
+      "    diagnostics: bool | str = field(default=False, repr=False, compare=False)",
+      "    diagnostics_label: str = field(default=\"\", repr=False, compare=False)"
     ]
   },
   "schedule": {
@@ -1322,7 +1339,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
     "symbol": "measure",
-    "start": 23,
+    "start": 34,
     "lines": [
       "    try:",
       "        return do_bench(",

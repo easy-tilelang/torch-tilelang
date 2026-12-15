@@ -58,7 +58,7 @@ def test_original_copy_survives_a_shared_rewrite_error(monkeypatch, policy, fail
 
     x = torch.arange(6.0)
     gm = _trace(model, x)
-    monkeypatch.setattr(backend, "_materialize_views", _inject_bad_view)
+    monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
     compiler = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
     if fail_compile:
         def reject(*args, **kwargs):
@@ -87,7 +87,7 @@ def test_effectful_source_rejected_before_any_partition_executes(monkeypatch, st
 
     x, out = torch.zeros(6), torch.full((2, 3), -1.0)
     gm = _trace(model, x, out)
-    monkeypatch.setattr(backend, "_materialize_views", _inject_bad_view)
+    monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
     compiler = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=strict))
     if strict:
         with pytest.raises(UnsupportedGraphError, match="effectful source"):
@@ -112,7 +112,7 @@ def test_missing_dependency_discards_rewrite_before_native_write(monkeypatch):
         node.args = (node.args[0], node.args[0])
         gm.recompile()
 
-    monkeypatch.setattr(backend, "_materialize_views", drop_operand)
+    monkeypatch.setattr(backend, "materialize_views", drop_operand)
     x, y = torch.zeros(3), torch.full((3,), 7.0)
     run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(_trace(model, x, y), (x, y))
     assert "Unresolved source boundary" in run.graph_report.fallback_reason

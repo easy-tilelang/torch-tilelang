@@ -17,19 +17,12 @@ import torch
 from tilelang import tvm
 
 from .diagnostics import record
+from .layout import compute_device
 from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
 from .config import GraphConfig
 from .errors import MeasurementUnavailableError
-from .fusion import FusionDecision, GraphValidationError, SelectedRunner, _kernel_decision, validate_runner
-
-
-@dataclass(frozen=True)
-class LoweredPlan:
-    """Cache lookup needs legalized IR and target options, not executable kernels."""
-
-    mod: tvm.IRModule
-    config: GraphConfig
+from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _kernel_decision, validate_runner
 
 
 @dataclass(frozen=True)
@@ -42,6 +35,15 @@ class Schedule:
     def __str__(self):
         suffix = f"/v{self.vector_width}" if self.vector_width else ""
         return f"w{self.width}/c{self.cores}/t{self.threads}{suffix}"
+
+
+@dataclass(frozen=True)
+class LoweredPlan:
+    """A legalized graph and its default schedule, ready for cache lookup."""
+
+    mod: tvm.IRModule
+    config: GraphConfig
+    default: Schedule
 
 
 def _thread_variants(default):
@@ -128,18 +130,16 @@ _lock = Lock()
 _CACHE_VERSION = 7
 
 
-def _key(runner, args, config, default):
-    tensors = [x for x in args if isinstance(x, torch.Tensor)]
-    device = tensors[0].device
+def _key(plan: LoweredPlan, args):
+    device = compute_device(args)
     name = torch.npu.get_device_name(device) if device.type == "npu" else device.type
-    inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in tensors]
+    inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in args]
     versions = (torch.__version__, getattr(sys.modules.get("torch_npu"), "__version__", None),
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
-    options = asdict(config)
+    options = asdict(plan.config)
     options.pop("diagnostics", None)
     options.pop("diagnostics_label", None)
-    signature = (_CACHE_VERSION, versions, name, inputs, options, astuple(default),
-                 runner.mod.script(), str(getattr(runner, "config", "")))
+    signature = (_CACHE_VERSION, versions, name, inputs, options, astuple(plan.default), plan.mod.script(), str(plan.config))
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
@@ -174,11 +174,13 @@ def _clear_cache_win(samples, config):
     )
 
 
-def tune(baseline, initial, labels, args, config, reference, default, compile_variant, *, comparison=None):
+def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant):
+    """Compare validated variants with the partition's pending or selected plan."""
+    config, default = plan.config, plan.default
     regular = tuple(search_space(default, auto_vector=config.vector_width == 0))
     schedules = (*regular, *_recovery_schedules(default))
-    path = schedule_cache.cache_path() if args[0].device.type == "npu" else None
-    digest = _key(initial, args, config, default)
+    path = schedule_cache.cache_path()
+    digest = _key(plan, args)
     key = (path, digest)
     with _lock:
         cached = _cache.get(key)
@@ -188,8 +190,6 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
         if values and all(type(v) is int for v in values):
             cached = next((choice for choice in schedules if astuple(choice) == values), None)
             source = "disk"
-    if comparison is None:
-        validate_runner(baseline, reference, args, config=config)
     notes = []
     validated = {}
     passes = [(cached,), schedules] if cached is not None else [schedules]
@@ -209,10 +209,7 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
                 trials.append(validated[choice])
                 continue
             try:
-                if choice == default and not isinstance(initial, LoweredPlan):
-                    runner, applied = initial, labels
-                else:
-                    runner, applied = compile_variant(choice)
+                runner, applied = compile_variant(choice)
             except Exception as error:
                 record("event", "schedule", schedule=choice, error=str(error))
                 notes.append(f"{choice} compile failed: {error}")
@@ -220,7 +217,7 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             if runner is None:
                 continue
             try:
-                validate_runner(runner, reference, args, config=config)
+                validate_runner(runner, reference, args)
             except GraphValidationError as error:
                 record("event", "schedule", runner=runner, schedule=choice, validation=str(error))
                 notes.append(f"{choice} invalid: {error}")
@@ -231,14 +228,10 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             continue
         runners = [trial[1] for trial in trials]
         try:
-            if comparison is not None:
-                measure = measure_kernel_plans
-                if choices is not schedules:
-                    measure = partial(measure, accept_short=partial(_clear_cache_win, config=config))
-                samples = comparison.measure(runners, args, config, measure)
-            else:
-                with torch.no_grad():
-                    samples = measure_kernel_plans([baseline, *runners], args, args[0].device, config.benchmark_repeats)
+            measure = measure_kernel_plans
+            if choices is not schedules:
+                measure = partial(measure, accept_short=partial(_clear_cache_win, config=config))
+            samples = comparison.measure(runners, args, config, measure)
         except MeasurementUnavailableError as error:
             notes.append(f"measurement unavailable: {error}")
             break
@@ -258,4 +251,4 @@ def tune(baseline, initial, labels, args, config, reference, default, compile_va
             mode = f"{source} cache hit" if choices is not schedules else "search"
             reason = f"autotune {mode} chose {choice}, " + ", ".join(notes)
             return SelectedRunner(runner, replace(decisions[index], reason=reason)), applied
-    return SelectedRunner(baseline, FusionDecision(False, "autotune rejected: " + ", ".join(notes))), labels
+    return SelectedRunner(comparison.selected.runner, FusionDecision(False, "autotune rejected: " + ", ".join(notes))), ()

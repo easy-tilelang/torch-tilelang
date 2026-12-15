@@ -23,14 +23,14 @@ from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands, example_value,
-    function_name, gelu_partition_reason, gemm_dma_inputs, paired_index, paired_index_args,
+    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, autocast_dtype, example_value,
+    function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    rms_norm_argument_reason, transpose_contiguous, transpose_view_input,
+    reshape_contiguous, rms_norm_argument_reason, transpose_view_input,
 )
-from .fx_reference import PartitionSources, record_collapse
-from .fx_views import materialize_views as _materialize_views
-from .layout import _linear_storage_for_call, has_compact_strides, input_offset_alignment, is_dense_transpose
+from .fx_reference import PartitionSources
+from .fx_views import bmm_transpose_operands, is_reshape_call, materialize_views, reshape_view_args, rewrite_bmm_transposes
+from .layout import _linear_storage_for_call, compute_device, has_compact_strides, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order, target_name
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
@@ -66,7 +66,7 @@ class GraphReport:
 _METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
 _MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
 _ALIAS_METHODS = frozenset(
-    {"view", "reshape", "flatten", "transpose", "permute", "expand", "as_strided", "detach", "contiguous", "narrow", "select"}
+    {"flatten", "transpose", "permute", "expand", "as_strided", "detach", "contiguous", "narrow", "select"}
 )
 _INPLACE_OPERATORS = frozenset(
     {
@@ -123,11 +123,18 @@ def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
     placeholders = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
     proven_views = set()
     for node in gm.graph.nodes:
+        if is_reshape_call(node):
+            if reshape_view_args(node, gm, placeholders) is None:
+                return True
+            continue
+        if bmm_transpose_operands(node, placeholders) is not None:
+            continue
         source = transpose_view_input(node)
         if source is not None:
             # A .t() method on an unknown object can run user code. Only a
             # known Tensor or a prior proven view may bypass the alias gate.
-            if source not in proven_views and not is_plain_tensor(example_value(source, placeholders)):
+            value = example_value(source, placeholders)
+            if source not in proven_views and (not is_plain_tensor(value) or value.ndim != 2):
                 return True
             proven_views.add(node)
             continue
@@ -211,6 +218,9 @@ class _SupportedOperators(OperatorSupportBase):
                 return "Nonzero storage offset requires a read-only elementwise input"
             if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
                 return "Dense 2D transpose inputs require add or out-of-place ReLU"
+        reason = gemm_precision_reason(node, self.placeholders)
+        if reason is not None:
+            return reason
         dma = gemm_dma_inputs(node, self.placeholders)
         if dma is not None:
             return gemm_dma_reason(*dma)
@@ -270,7 +280,7 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
     if transpose_views and not all(is_plain_tensor(value) for value in args):
         # Unsupported tensor subclasses can override even shape/stride queries.
         return ("unsupported matrix transpose operand", tuple(type(value) for value in args))
-    result = [torch.is_grad_enabled()]
+    result = [torch.is_grad_enabled(), autocast_dtype(compute_device(args))]
     for value in args:
         if isinstance(value, torch.Tensor):
             layout = value.layout
@@ -319,10 +329,10 @@ class _CompiledPartition(torch.nn.Module):
     def _prepare(self, args):
         pool = KernelPool() if self.config.fusion == "profile" else None
         try:
-            validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
+            device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config, kernel_pool=pool)
-            baseline._check_device(args[0].device)
+            baseline._check_device(device)
             if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
                 raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
@@ -336,46 +346,51 @@ class _CompiledPartition(torch.nn.Module):
         from .fusion import GraphValidationError, validate_runner
 
         try:
-            validate_runner(baseline, self.reference, args, config=self.config)
+            validate_runner(baseline, self.reference, args)
         except GraphValidationError as error:
             if self.config.strict:
                 raise
             return self.reference.forward, str(error)
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
-        selected = baseline
-        if self.config.fusion == "profile":
-            from .fusion import FusionDecision, KernelComparison, SelectedRunner, select_fusion
+        if self.config.fusion != "profile":
+            return baseline, None
 
-            comparison = None
-            candidate = None
+        from .candidates import profile_rewrites
 
-            try:
-                candidate, full_failure = _build_fusion_runner(mod, self.config, pool)
-            except Exception as error:
-                record("event", "fusion compilation", error=f"{type(error).__name__}: {error}")
-                logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
-                selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
-            else:
-                if self.config.benchmark_backend == "kernel" and args[0].device.type == "npu":
-                    selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
-                    try:
-                        validate_runner(candidate, self.reference, args, config=self.config)
-                    except GraphValidationError as error:
-                        selected.fusion_decision = FusionDecision(False, str(error))
-                    else:
-                        comparison = KernelComparison(selected, candidate, full_failure)
+        selected, comparison = self._initial_fusion(mod, baseline, args, pool)
+        return profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison), None
+
+    def _initial_fusion(self, mod, baseline, args, pool):
+        """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""
+        from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, select_fusion, validate_runner
+
+        if baseline.kernel_count < 2:
+            return SelectedRunner(baseline, FusionDecision(False, "no kernels to combine")), None
+
+        candidate = None
+        try:
+            candidate, full_failure = _build_fusion_runner(mod, self.config, pool)
+        except Exception as error:
+            record("event", "fusion compilation", error=f"{type(error).__name__}: {error}")
+            logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
+            selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
+        else:
+            if self.config.benchmark_backend == "kernel" and compute_device(args).type == "npu":
+                selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
+                try:
+                    validate_runner(candidate, self.reference, args)
+                except GraphValidationError as error:
+                    selected.fusion_decision = FusionDecision(False, str(error))
                 else:
-                    selected = select_fusion(baseline, candidate, args, self.config, reference=self.reference)
-                    if full_failure:
-                        decision = selected.fusion_decision
-                        selected.fusion_decision = replace(
-                            decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
-                        )
-            if comparison is None:
-                record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
-            from .candidates import profile_rewrites
-
-            selected = profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
+                    return selected, KernelComparison(selected, candidate, full_failure)
+            else:
+                selected = select_fusion(baseline, candidate, args, self.config, reference=self.reference)
+                if full_failure:
+                    decision = selected.fusion_decision
+                    selected.fusion_decision = replace(
+                        decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
+                    )
+        record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
         return selected, None
 
     def forward(self, *args):
@@ -431,79 +446,6 @@ def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
         if node.target is operator.getitem and (args := paired_index_args(node)) is not None:
             node.target, node.args = paired_index, args
             changed = True
-    if changed:
-        gm.graph.lint()
-        gm.recompile()
-
-
-def _bmm_transpose_operands(node: fx.Node) -> tuple[fx.Node, fx.Node, fx.Node] | None:
-    """Prove a rank-three view is read only by the immediately following BMM."""
-    source = transpose_view_input(node, rank=3)
-    if source is None or len(node.users) != 1 or node.next not in node.users:
-        # A copy before an intervening write would capture stale values.
-        return None
-    # Only BMM admits rank-three operands in the graph backend. In particular,
-    # a view used as out= must keep pointing at its original storage.
-    operands = bmm_read_operands(node.next)
-    if operands is None:
-        return None
-    lhs, rhs = operands
-    if lhs is rhs:  # One FX user can still read the same view twice.
-        return None
-    value = example_value(source, {})
-    if not is_plain_tensor(value) or value.ndim != 3 or value.layout != torch.strided:
-        return None
-    peer = example_value(lhs if rhs is node else rhs, {})
-    if not is_plain_tensor(peer) or peer.ndim != 3 or peer.dtype != value.dtype:
-        return None
-    if rhs is node and node.next.op == "call_method" and "bmm" in vars(peer):
-        return None
-    if (any(type(dim) is not int for dim in value.shape) or not value.is_contiguous()
-            or value.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
-        return None
-    return source, lhs, rhs
-
-
-def _fold_bmm_transposes(gm: fx.GraphModule) -> None:
-    """Absorb a last-two-axis swap of the right operand into BMM."""
-    graph = gm.graph
-    changed = False
-    for node in list(graph.nodes):
-        match = _bmm_transpose_operands(node)
-        if match is None:
-            continue
-        source, lhs, rhs = match
-        if rhs is not node or example_value(source, {}).shape[-1] <= 1:
-            continue
-        user = node.next
-        record_collapse(user, (node, user), (user,))
-        user.meta["folded_transpose"] = node.name
-        user.op, user.target, user.args, user.kwargs = "call_function", bmm_nt, (lhs, source), {}
-        graph.erase_node(node)
-        changed = True
-    if changed:
-        graph.lint()
-        gm.recompile()
-
-
-def _materialize_matmul_transposes(gm: fx.GraphModule) -> None:
-    """Make a remaining read-only transpose dense for the GEMM schedule."""
-    changed = False
-    for node in gm.graph.nodes:
-        match = _bmm_transpose_operands(node)
-        if match is None:
-            continue
-        source, _, _ = match
-        value = example_value(node, {})
-        if not is_plain_tensor(value) or value.ndim != 3 or value.is_contiguous():
-            continue
-        try:
-            dense = value.contiguous()
-        except RuntimeError:
-            continue
-        node.op, node.target, node.args, node.kwargs = "call_function", transpose_contiguous, (source,), {}
-        node.meta["val"] = node.meta["example_value"] = dense
-        changed = True
     if changed:
         gm.graph.lint()
         gm.recompile()
@@ -574,10 +516,9 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         sources = PartitionSources(gm, partitioned)
-        _fold_bmm_transposes(partitioned)
-        _materialize_matmul_transposes(partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
-        _materialize_views(partitioned, placeholders)
+        rewrite_bmm_transposes(partitioned, placeholders)
+        materialize_views(partitioned, placeholders)
         _materialize_embedding_bag_outputs(partitioned)
         _normalize_paired_indexing(partitioned)
         _expand_rms_norm_modules(partitioned)
@@ -602,7 +543,10 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
         else:
             partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
-            partitions = [p for p in partitioner.propose_partitions() if any(transpose_view_input(n) is None for n in p.nodes)]
+            partitions = [
+                p for p in partitioner.propose_partitions()
+                if any(transpose_view_input(n) is None and n.target is not reshape_contiguous for n in p.nodes)
+            ]
             if partitions:
                 partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
             planned = {

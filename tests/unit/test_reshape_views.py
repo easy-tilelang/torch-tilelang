@@ -5,7 +5,7 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.backend import _materialize_views
+from torch_tilelang.fx_views import materialize_views
 from torch_tilelang.fx_ops import reshape_contiguous
 from tests.unit.test_runtime import _cpu_backend
 
@@ -81,7 +81,7 @@ def test_copy_write_does_not_mutate_original_input(monkeypatch):
 def test_dense_reshape_aliases_in_both_entry_points(fn):
     x = _data()
     gm = _trace(fn, x)
-    _materialize_views(gm)
+    materialize_views(gm)
     assert any(n.target is reshape_contiguous for n in gm.graph.nodes)
     raw = torch.fx.symbolic_trace(fn)
     original = str(raw.graph)
@@ -110,7 +110,7 @@ def test_other_storage_contracts_stay_native(fn):
     x = _data()
     gm = _trace(fn, x)
     original = str(gm.graph)
-    _materialize_views(gm)
+    materialize_views(gm)
     assert str(gm.graph) == original
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, (x,))
@@ -131,19 +131,21 @@ def test_unsafe_view_preserves_separate_version_counter(monkeypatch):
     assert x._version == reference._version and result._version == expected._version
 
 
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("require_view", [True, False])
-def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, require_view):
+def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, require_view, policy):
     def model(x):
-        flat = x.view(-1) if require_view else x.reshape(-1)
-        return flat, torch.relu(x)
+        flat = x.view(2, -1) if require_view else x.reshape(2, -1)
+        return flat, torch.relu(flat)
 
     x = _data()
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(_trace(model, x), (x,))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(_trace(model, x), (x,))
     for current in (x, torch.arange(8.0).view(2, 4)):
         actual = run(current)
         torch.testing.assert_close(actual, model(current))
         assert actual[0].data_ptr() == current.data_ptr()
-    assert run.graph_report.partitions[0].compiled_calls == 2
+    part, = run.graph_report.partitions
+    assert part.compiled_calls == 2 and part.kernel_count == 1
     noncontiguous = torch.arange(6.0).view(2, 3).t()
     if require_view:
         with pytest.raises(RuntimeError, match="view size"):
@@ -152,6 +154,26 @@ def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, req
         actual = run(noncontiguous)
         torch.testing.assert_close(actual, model(noncontiguous))
         assert actual[0].data_ptr() != noncontiguous.data_ptr()
+
+
+def test_default_policy_skips_standalone_reshape(monkeypatch):
+    x = _data()
+    graph = torch.fx.symbolic_trace(lambda x: torch.reshape(x, (2, -1)))
+    run = _cpu_backend(monkeypatch)(graph, (x,))
+    assert not run.graph_report.partitions
+    assert run(x).data_ptr() == x.data_ptr()
+
+
+def test_default_policy_keeps_view_writes_native(monkeypatch):
+    def model(x):
+        x.view(2, -1).add_(1)
+        return torch.relu(x)
+
+    x, reference = _data(), _data()
+    run = _cpu_backend(monkeypatch)(_trace(model, x), (x,))
+    torch.testing.assert_close(run(x), model(reference))
+    torch.testing.assert_close(x, reference)
+    assert run.graph_report.fallback_reason and not run.graph_report.partitions
 
 
 @pytest.mark.parametrize("args, kwargs", [
@@ -165,7 +187,7 @@ def test_view_rejects_unproven_call_even_with_dense_metadata(args, kwargs):
     gm = _trace(lambda x: aten.view.default(x, [2, 3]), _data())
     src, view, _ = gm.graph.nodes
     view.args, view.kwargs = (src, *args), kwargs
-    _materialize_views(gm)
+    materialize_views(gm)
     assert view.target is aten.view.default
 
 
@@ -174,7 +196,7 @@ def test_reshape_uses_example_value_without_requiring_metadata_storage_identity(
     source, output, _ = gm.graph.nodes
     source.meta["example_value"] = torch.empty(2, 3, 4)
     output.meta["example_value"] = torch.empty(2, 12)
-    _materialize_views(gm)
+    materialize_views(gm)
     assert output.target is reshape_contiguous
     x = torch.arange(24.0).view(2, 3, 4)
     assert gm(x).data_ptr() == x.data_ptr()
@@ -226,7 +248,7 @@ def test_out_overloads_keep_explicit_destination(target):
     graph.output(result)
     gm = torch.fx.GraphModule({}, graph)
     x.meta["val"], result.meta["val"] = _data(), _data()
-    _materialize_views(gm)
+    materialize_views(gm)
     assert result.target is target and result.kwargs["out"] is out
     with pytest.raises(UnsupportedGraphError, match="output buffer"):
         fx_to_relax(gm, (_data(), _data()))

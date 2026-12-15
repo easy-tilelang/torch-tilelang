@@ -19,7 +19,7 @@ from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
     FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt,
-    function_name, gelu_argument_reason, gemm_shape_reason, paired_index_args,
+    autocast_dtype, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
     linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, rms_norm_args, rms_norm_argument_reason,
     softmax_args, transpose_view_input,
@@ -30,7 +30,7 @@ from .horizontal import HorizontalGroups, HorizontalRule
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
     RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
-    has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
+    compute_device, has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
@@ -113,8 +113,7 @@ def validate_inputs(
         raise UnsupportedGraphError("Matrix transpose views require standard Torch tensor inputs")
     if not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
         raise UnsupportedGraphError("Ascend graph inputs must be tensors")
-    float_inputs = [value for value in inputs if value.dtype not in (torch.int32, torch.int64)]
-    device = float_inputs[0].device if float_inputs else inputs[0].device
+    device = compute_device(inputs)
     if require_npu and device.type != "npu":
         raise UnsupportedGraphError("Ascend graph compilation requires NPU tensors")
     for value in inputs:
@@ -692,7 +691,7 @@ def _transpose_output_attrs(gm, inputs, importer):
     # Offline samples can also serve CPU reference executors. A fresh
     # add/ReLU result can have different strides on CPU and NPU. A later
     # transpose may then make a consumer eligible on only one of the devices.
-    devices = ("npu",) if next(iter(inputs.values())).device.type == "npu" else ("cpu", "npu")
+    devices = ("npu",) if compute_device(inputs.values()).type == "npu" else ("cpu", "npu")
     outputs, errors = {}, {}
     for device in devices:
         try:
@@ -721,7 +720,8 @@ def fx_to_relax(
     conversion also accepts Torch matmul's vector and batch broadcasting forms.
     """
     transpose_views = any(transpose_view_input(node) is not None for node in gm.graph.nodes)
-    validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views)
+    device = validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views)
+    amp_dtype = autocast_dtype(device)
     alignments = tuple(input_offset_alignment(value) for value in example_inputs)
     transposes = tuple(i for i, value in enumerate(example_inputs) if is_dense_transpose(value))
     if _has_forward_hooks(gm):
@@ -752,8 +752,14 @@ def fx_to_relax(
         if value.storage_offset() and any(not accepts_offset_input(user, submodules) for user in node.users):
             raise UnsupportedGraphError(f"Nonzero storage offset requires a read-only elementwise consumer of {node.name}")
     for node in gm.graph.nodes:
+        # Direct FX imports and re-specialized partitions may lack Dynamo's dtype hints.
+        reason = gemm_precision_reason(node, inputs, amp_dtype=amp_dtype)
+        if reason is not None:
+            raise UnsupportedGraphError(reason)
         if node.op == "call_module":
             module = gm.get_submodule(node.target)
+            if amp_dtype is not None and isinstance(module, torch.nn.Linear):
+                raise UnsupportedGraphError("Linear modules require native Torch autocast")
             if type(module) is torch.nn.RMSNorm:
                 if not is_plain_module(module, torch.nn.RMSNorm):
                     raise UnsupportedGraphError("Graph conversion requires the standard RMSNorm forward")

@@ -23,7 +23,7 @@ from .guards import GuardPlan
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, input_layout_reason, input_offset_alignment,
+    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, compute_device, input_layout_reason, input_offset_alignment,
     is_dense_transpose, is_reshape_view_call, is_transpose_view_call,
 )
 from .compat.tilelang import (
@@ -199,7 +199,6 @@ class TorchGraphRunner:
         transposed = _layout_indices(attrs, TRANSPOSE_INPUTS_ATTR, len(self.input_specs))
         self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
         self.has_transposed_inputs = bool(transposed)
-        self.has_reshape_views = False
         self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
         self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
         self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
@@ -220,7 +219,6 @@ class TorchGraphRunner:
         def check(expr):
             if isinstance(expr, relax.Call):
                 if is_reshape_view_call(expr):
-                    self.has_reshape_views = True
                     source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
                     result = _TensorSpec.from_struct_info(expr.struct_info)
                     if source.dtype != result.dtype or math.prod(source.shape) != math.prod(result.shape):
@@ -483,11 +481,7 @@ class TorchGraphRunner:
             raise ValueError("Transpose views require graph inputs with standard tensor dispatch")
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
-        float_args = [
-            value for value in args
-            if isinstance(value, torch.Tensor) and value.dtype not in (torch.int32, torch.int64)
-        ]
-        device = float_args[0].device if float_args else args[0].device
+        device = compute_device(args)
         # Host-side integer index/offset constants are staged onto the device.
         args = tuple(
             value.to(device)

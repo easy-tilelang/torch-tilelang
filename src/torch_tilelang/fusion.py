@@ -24,7 +24,7 @@ from .diagnostics import record
 from .compat.profiler import measure as _measure
 from .compat.profiler import measure_kernel_pair
 from .errors import MeasurementUnavailableError
-from .layout import is_reshape_view_call, is_transpose_view_call
+from .layout import compute_device, is_reshape_view_call, is_transpose_view_call
 
 
 class GraphValidationError(RuntimeError):
@@ -175,7 +175,7 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None) -> None:
+def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]) -> None:
     """Check output values, layout and storage aliasing on real inputs.
 
     Runtime/device errors intentionally escape. Only numerical or output-contract
@@ -291,7 +291,7 @@ class KernelComparison:
         if self.candidate is not None:
             runners.append(self.candidate)
         with torch.no_grad():
-            samples = measure([*runners, *trials], args, args[0].device, config.benchmark_repeats)
+            samples = measure([*runners, *trials], args, compute_device(args), config.benchmark_repeats)
         base = samples[0]
         if self.candidate is not None:
             decision = _kernel_decision(base, samples[1], config)
@@ -335,16 +335,15 @@ def select_fusion(
     failures; returning None represents unavailable measurement.
     """
     reference = baseline if reference is None else reference
-    validate_runner(baseline, reference, example_inputs, config=config)
+    validate_runner(baseline, reference, example_inputs)
     try:
-        validate_runner(candidate, reference, example_inputs, config=config)
+        validate_runner(candidate, reference, example_inputs)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
 
-    tensor_inputs = [value for value in example_inputs if isinstance(value, torch.Tensor)]
-    if not tensor_inputs:
+    device = compute_device(example_inputs)
+    if device is None:
         return SelectedRunner(baseline, FusionDecision(False, "no tensor device for measurement"))
-    device = tensor_inputs[0].device
     if benchmark is None and device.type != "npu":
         return SelectedRunner(baseline, FusionDecision(False, "NPU measurement unavailable"))
     repeats = getattr(config, "benchmark_repeats", 3)

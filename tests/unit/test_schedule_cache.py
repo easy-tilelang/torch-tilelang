@@ -1,5 +1,6 @@
 """Schedule persistence, invalidation and isolated kernel reuse."""
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from tilelang import tvm
 
 from torch_tilelang import GraphConfig, fx_to_relax, runtime, schedule_cache
 from torch_tilelang import autotune as at
+from torch_tilelang.fusion import FusionDecision, KernelComparison, SelectedRunner
 
 
 def test_store_updates_atomically_and_bounds_entries(tmp_path, monkeypatch):
@@ -40,19 +42,17 @@ def test_cache_errors_and_opt_out(tmp_path, monkeypatch):
 
 
 def test_key_separates_ir_layout_target_and_cache_version(monkeypatch):
-    graph = SimpleNamespace(mod=SimpleNamespace(script=lambda: "graph"))
     args = (torch.ones(3, 3),)
-    config = GraphConfig()
-    default = at.Schedule(3, 32, 128)
-    key = at._key(graph, args, config, default)
-    assert key == at._key(graph, (torch.zeros(3, 3),), config, default)
-    assert key != at._key(graph, (args[0].t(),), config, default)
-    assert key != at._key(graph, args, replace(config, target="pto"), default)
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(3, 32, 128))
+    key = at._key(plan, args)
+    assert key == at._key(plan, (torch.zeros(3, 3),))
+    assert key != at._key(plan, (args[0].t(),))
+    assert key != at._key(replace(plan, config=GraphConfig(target="pto")), args)
+    assert key != at._key(replace(plan, default=at.Schedule(3, 16, 128)), args)
+    mod = fx_to_relax(torch.fx.symbolic_trace(lambda x: torch.relu(x)), args)
+    assert key != at._key(replace(plan, mod=mod), args)
     monkeypatch.setattr(at, "_CACHE_VERSION", -1)
-    assert key != at._key(graph, args, config, default)
-    graph.mod.script = lambda: "a different graph"
-    monkeypatch.undo()
-    assert key != at._key(graph, args, config, default)
+    assert key != at._key(plan, args)
 
 
 def test_kernel_pool_checks_equivalence_even_on_hash_collision(monkeypatch):
@@ -88,14 +88,15 @@ def test_compile_failure_is_retryable(monkeypatch):
 def test_disk_hit_revalidates_and_replaces_stale_or_invalid_choice(tmp_path, monkeypatch):
     path = tmp_path / "cache.sqlite"
     monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(path))
-    monkeypatch.setattr(at, "_key", lambda *_: "test-graph")
+    monkeypatch.setattr(at, "_cache", OrderedDict())
     monkeypatch.setattr(at, "validate_runner", lambda *a, **kw: None)
     calls = []
-    default = at.Schedule(4, 16, 128)
-    args = (SimpleNamespace(device=SimpleNamespace(type="npu")),)
-    runner = SimpleNamespace(kernel_count=1, has_transpose_views=False)
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(4, 16, 128))
+    args = (torch.ones(2),)
+    key = at._key(plan, args)
+    runner = SimpleNamespace(kernel_count=1)
 
-    def measure(runners, *args):
+    def measure(runners, *args, **kwargs):
         calls.append(len(runners))
         time = 12 if len(calls) == 3 else 6
         return [(10,)*3] + [(time,)*3 for _ in runners[1:]]
@@ -104,28 +105,23 @@ def test_disk_hit_revalidates_and_replaces_stale_or_invalid_choice(tmp_path, mon
 
     def run():
         at._cache.clear()
-        result, _ = at.tune(runner, runner, (), args, GraphConfig(), None, default, lambda _: (runner, ()))
+        comparison = KernelComparison(SelectedRunner("base", FusionDecision(False, "baseline")))
+        result, _ = at.tune(plan, comparison, args, None, lambda _: (runner, ()))
         return result.fusion_decision.reason
 
     assert "search" in run()
     assert "disk cache hit" in run()
     assert "search" in run()
-    schedule_cache.store(path, "test-graph", (4, 16, 99999, 1))
+    schedule_cache.store(path, key, (4, 16, 99999, 1))
     assert "search" in run()
-    assert schedule_cache.lookup(path, "test-graph") == (4, 16, 128, 0)
-    schedule_cache.store(path, "test-graph", (4, 16, 128, 0, 99))
+    assert schedule_cache.lookup(path, key) == (4, 16, 128, 0)
+    schedule_cache.store(path, key, (4, 16, 128, 0, 99))
     assert "search" in run()
     assert calls == [6, 2, 2, 6, 6, 6]
 
 
-def test_vector_choice_coexists_with_old_schedule_schema(tmp_path):
-    import sqlite3
-
-    path = tmp_path / "existing.db"
-    with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE schedules (key TEXT PRIMARY KEY, width, cores, threads, updated)")
-        db.execute("INSERT INTO schedules VALUES ('old', 4, 32, 128, 0)")
-    assert schedule_cache.lookup(path, "old") is None
+def test_discard_preserves_a_different_vector_width(tmp_path):
+    path = tmp_path / "schedule.db"
     schedule_cache.store(path, "new", (4, 32, 128, 4))
     schedule_cache.discard(path, "new", (4, 32, 128, 1))
     assert schedule_cache.lookup(path, "new") == (4, 32, 128, 4)

@@ -1,13 +1,14 @@
 """Validation must catch observable differences even when all values agree."""
 
-from types import SimpleNamespace
+from collections import OrderedDict
 
 import pytest
 import torch
+from tilelang import tvm
 
 from tests.unit.test_runtime import _cpu_backend, _trace_ordered
 from torch_tilelang import GraphConfig, autotune
-from torch_tilelang.fusion import GraphValidationError, select_fusion, validate_runner
+from torch_tilelang.fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, select_fusion, validate_runner
 from torch_tilelang.runtime import TorchGraphRunner
 
 
@@ -83,13 +84,12 @@ def test_bad_baseline_never_exposes_input_or_repeats_native_write(monkeypatch, s
 
 
 def test_cache_hit_revalidates_aliasing_before_measurement(monkeypatch):
-    default = autotune.Schedule(4, 32, 128)
     args = (torch.ones(4),)
-    config = GraphConfig()
-    plan = autotune.LoweredPlan(SimpleNamespace(script=lambda: "validation"), config)
-    monkeypatch.setattr(autotune, "_cache", autotune.OrderedDict())
+    plan = autotune.LoweredPlan(tvm.IRModule(), GraphConfig(), autotune.Schedule(4, 32, 128))
+    monkeypatch.setattr(autotune, "_cache", OrderedDict())
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", "")
     cached = autotune.Schedule(2, 32, 128)
-    key = (None, autotune._key(plan, args, config, default))
+    key = (None, autotune._key(plan, args))
     autotune._remember(key, cached)
     tried = []
 
@@ -99,11 +99,8 @@ def test_cache_hit_revalidates_aliasing_before_measurement(monkeypatch):
             return lambda x: x, ("alias",)
         return None, ()
 
-    def baseline(x):
-        return x.clone()
-
-    baseline.has_transpose_views = False
+    comparison = KernelComparison(SelectedRunner(torch.clone, FusionDecision(False, "baseline")))
     monkeypatch.setattr(autotune, "measure_kernel_plans", lambda *_: pytest.fail("Invalid trial reached measurement"))
-    selected, _ = autotune.tune(baseline, plan, (), args, config, torch.clone, default, compile_variant)
-    assert tried[0] == cached and default in tried and key not in autotune._cache
-    assert selected.runner is baseline and "aliasing" in selected.fusion_decision.reason
+    selected, _ = autotune.tune(plan, comparison, args, torch.clone, compile_variant)
+    assert tried[0] == cached and plan.default in tried and key not in autotune._cache
+    assert selected.runner is torch.clone and "aliasing" in selected.fusion_decision.reason

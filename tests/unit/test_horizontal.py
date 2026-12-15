@@ -91,7 +91,7 @@ def test_composition_failure_retries_against_best_runner(monkeypatch, failure):
     monkeypatch.setattr(candidates, "_applied", lambda mod, plan: mod)
     monkeypatch.setattr(candidates, "build_runner", lambda mod, _, **kw: "+".join(mod))
     monkeypatch.setattr(candidates, "select_fusion", select)
-    result = candidates.profile_rewrites(gm, initial, (), None, rules=_rules())
+    result = candidates.profile_rewrites(gm, initial, (), GraphConfig(), rules=_rules())
     assert comparisons[-2:] == [("initial", "left"), ("left", "right")]
     assert result.runner == "left"
     assert result.fusion_decision.accepted
@@ -115,7 +115,7 @@ def test_equal_kernel_count_is_measured_and_device_errors_propagate(monkeypatch)
 
     monkeypatch.setattr(candidates, "select_fusion", select)
     with pytest.raises(RuntimeError, match="device fault"):
-        candidates.profile_rewrites(gm, initial, args, None)
+        candidates.profile_rewrites(gm, initial, args, GraphConfig())
 
 
 @pytest.mark.parametrize("tiles,cores,widths", [
@@ -163,7 +163,8 @@ def test_compile_pressure_reduces_actual_group_width(monkeypatch):
     assert "resource exhaustion" in attempts[0] and "retry width 3" in attempts[0]
 
 
-def test_device_limit_only_changes_grouped_functions(monkeypatch):
+@pytest.mark.parametrize("columns,lanes", [(2, 1), (4, 4)])
+def test_device_limit_only_changes_grouped_functions(monkeypatch, columns, lanes):
     from torch_tilelang.schedules.ascend import schedule_primfunc
 
     def model(idx, off, a, b):
@@ -171,11 +172,12 @@ def test_device_limit_only_changes_grouped_functions(monkeypatch):
         y = torch.nn.functional.embedding_bag(idx, b, off, mode="sum")
         return x + y
 
-    args = (torch.arange(4), torch.arange(4), torch.randn(4, 2), torch.randn(4, 2))
+    args = (torch.arange(4), torch.arange(4), torch.randn(4, columns), torch.randn(4, columns))
     monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 2)
     config = GraphConfig(num_cores=32)
     plan, _ = candidates._compile_plan(torch.fx.symbolic_trace(model), args, config, candidates.REWRITES[:1], [], defer=True)
     assert plan.config == config
+    assert plan.default == candidates.Schedule(2, 2, config.threads, lanes)
     grouped = plan.mod["grouped_embedding_bag"]
     assert int(grouped.attrs["tl.horizontal_cores"]) == 2
     assert schedule_primfunc(grouped) is not None

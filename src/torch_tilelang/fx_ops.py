@@ -110,6 +110,7 @@ def transpose_contiguous(x):
 
 
 GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
+_MATRIX_OPS = GEMM_NAMES | {"linear", "addmm"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
     "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
@@ -255,6 +256,27 @@ def function_name(target) -> str:
 def example_value(node: torch.fx.Node, placeholders):
     """Prefer concrete graph inputs over potentially stale traced layouts."""
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
+
+
+def autocast_dtype(device: torch.device | None) -> torch.dtype | None:
+    if device is not None and device.type in ("cpu", "npu") and torch.is_autocast_enabled(device.type):
+        return torch.get_autocast_dtype(device.type)
+    return None
+
+
+def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) -> str | None:
+    """Matrix lowerings preserve operand dtype. A later cast can hide an implicit conversion."""
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name not in _MATRIX_OPS:
+        return None
+    output = example_value(node, placeholders)
+    for operand in node.all_input_nodes:
+        value = example_value(operand, placeholders)
+        if amp_dtype is not None and (not isinstance(value, torch.Tensor) or value.dtype != amp_dtype):
+            return "Matrix operands require native Torch autocast"
+        if isinstance(value, torch.Tensor) and isinstance(output, torch.Tensor) and value.dtype != output.dtype:
+            return "Matrix output dtype differs from the operand dtype"
+    return None
 
 
 def bind_exact_args(node: torch.fx.Node, names: tuple[str, ...], *, keyword_only: tuple[str, ...] = ()):

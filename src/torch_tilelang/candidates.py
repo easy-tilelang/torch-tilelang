@@ -11,6 +11,7 @@ from torch import fx
 from tvm import relax
 
 from .diagnostics import record
+from .layout import compute_device
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig
 from .horizontal import vector_core_budget
@@ -84,8 +85,7 @@ def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool
     options = {rule.option: True for rule in plan}
     horizontal = _horizontal_rules(plan)
     if horizontal:
-        configured = getattr(config, "num_cores", GraphConfig.num_cores)
-        cores = vector_core_budget(args[0].device, configured)
+        cores = vector_core_budget(compute_device(args), config.num_cores)
         options["horizontal_capacity"] = schedule.width if schedule else cores
 
     while True:
@@ -97,21 +97,21 @@ def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool
         labels = _applied(mod, plan)
         if not labels:
             return None, ()
-        if horizontal and schedule is None and cores < configured:
-            # Keep unrelated kernels on the original partition configuration.
-            budget = Schedule(group_width(mod, horizontal), cores, config.threads)
-            mod = schedule_module(mod, horizontal, budget)
-        if defer and group_width(mod, horizontal):
-            return LoweredPlan(mod, config), labels
         if schedule is not None:
             return build_runner(schedule_module(mod, horizontal, schedule), config, kernel_pool=pool), labels
+        width = group_width(mod, horizontal) if horizontal else 0
+        if width:
+            budget = Schedule(width, cores, config.threads)
+            if cores < config.num_cores:
+                # Keep unrelated kernels on the original partition configuration.
+                mod = schedule_module(mod, horizontal, budget)
+            if defer:
+                lanes = group_vector_width(mod, horizontal, config.vector_width)
+                return LoweredPlan(mod, config, replace(budget, vector_width=lanes)), labels
         try:
             return build_runner(mod, config, kernel_pool=pool), labels
         except Exception as error:
             # Only retry compilation. No candidate has been launched here.
-            if not horizontal:
-                raise
-            width = group_width(mod, horizontal)
             if width <= 2 or width > options["horizontal_capacity"]:
                 raise
             smaller = (width + 1) // 2
@@ -119,7 +119,7 @@ def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool
             options["horizontal_capacity"] = smaller
 
 
-def profile_rewrites(original, selected, args, config, *, reference=None, rules=REWRITES, pool=None, comparison=None):
+def profile_rewrites(original, selected, args, config: GraphConfig, *, reference=None, rules=REWRITES, pool=None, comparison=None):
     reference = original if reference is None else reference
     nodes = tuple(original.graph.nodes)
     active = tuple(rule for rule in rules if rule.applicable(nodes))
@@ -133,8 +133,8 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
     pool = pool or KernelPool()
     for plan in plans:
         horizontal = _horizontal_rules(plan)
-        enabled = (horizontal and config is not None and config.horizontal_autotune
-                   and config.benchmark_backend == "kernel" and args[0].device.type == "npu")
+        enabled = (horizontal and config.horizontal_autotune
+                   and config.benchmark_backend == "kernel" and compute_device(args).type == "npu")
         try:
             candidate, labels = _compile_plan(original, args, config, plan, attempts, pool=pool, defer=enabled)
             if candidate is None:
@@ -149,22 +149,18 @@ def profile_rewrites(original, selected, args, config, *, reference=None, rules=
 
         # Never catch device execution errors as candidate compilation failures.
         if isinstance(candidate, LoweredPlan):
-            width = group_width(candidate.mod, horizontal)
-            cores = vector_core_budget(args[0].device, candidate.config.num_cores)
-            lanes = group_vector_width(candidate.mod, horizontal, candidate.config.vector_width)
-            default = Schedule(width, cores, candidate.config.threads, lanes)
-
             def compile_variant(schedule):
-                if schedule == default:
-                    return build_runner(candidate.mod, candidate.config, kernel_pool=pool), labels
-                if schedule.width == default.width:
+                if schedule.width != candidate.default.width:
+                    return _compile_plan(original, args, config, plan, attempts, schedule=schedule, pool=pool)
+                mod = candidate.mod
+                if schedule != candidate.default:
                     # Grid and thread changes leave the legalized graph intact.
-                    mod = schedule_module(candidate.mod, horizontal, schedule)
-                    return build_runner(mod, candidate.config, kernel_pool=pool), labels
-                return _compile_plan(original, args, config, plan, attempts, schedule=schedule, pool=pool)
+                    mod = schedule_module(mod, horizontal, schedule)
+                return build_runner(mod, config, kernel_pool=pool), labels
 
             stage = comparison or KernelComparison(selected)
-            result, labels = tune(selected.runner, candidate, labels, args, config, reference, default, compile_variant, comparison=stage)
+            result, applied = tune(candidate, stage, args, reference, compile_variant)
+            labels = applied or labels
             selected = stage.finish(args, config)
             comparison = None
         else:

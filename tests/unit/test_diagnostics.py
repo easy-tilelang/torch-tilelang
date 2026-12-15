@@ -139,13 +139,13 @@ def test_failure_preserves_attempted_primitive_and_exception(tmp_path, monkeypat
 
 
 def test_cache_key_is_independent_of_diagnostics():
-    from types import SimpleNamespace
-    from torch_tilelang.autotune import Schedule, _key
+    from tilelang import tvm
+    from torch_tilelang.autotune import LoweredPlan, Schedule, _key
 
     def key(setting):
         cfg = GraphConfig(diagnostics=setting, diagnostics_label="custom" if setting else "")
-        plan = SimpleNamespace(mod=SimpleNamespace(script=lambda: "graph"), config=cfg)
-        return _key(plan, (torch.ones(3),), cfg, Schedule(4, 32, 128, 4))
+        plan = LoweredPlan(tvm.IRModule(), cfg, Schedule(4, 32, 128, 4))
+        return _key(plan, (torch.ones(3),))
 
     assert key(True) == key(False) == key("custom")
 

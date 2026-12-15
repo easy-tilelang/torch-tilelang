@@ -1,15 +1,27 @@
 """Device-only tuning with deterministic synthetic timing and real Relax lowering."""
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
 import torch
+from tilelang import tvm
 
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang import autotune as at
 from torch_tilelang.compat.profiler import _kernel_samples
 from torch_tilelang.errors import MeasurementUnavailableError
-from torch_tilelang.fusion import FusionDecision, GraphValidationError
+from torch_tilelang.fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner
+
+
+@pytest.fixture(autouse=True)
+def isolate_cache(monkeypatch):
+    monkeypatch.setattr(at, "_cache", OrderedDict())
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", "")
+
+
+def _comparison(baseline, candidate=None):
+    return KernelComparison(SelectedRunner(baseline, FusionDecision(False, "baseline")), candidate)
 
 
 def test_three_way_trace_uses_variable_kernel_counts_and_rotates_start():
@@ -50,21 +62,17 @@ def test_prefer_default_inside_noise_and_require_acceptance():
 
 
 def test_cache_hit_is_remeasured_and_slow_hit_triggers_search(monkeypatch):
-    at._cache.clear()
-    default = at.Schedule(6, 16, 128)
-    config = GraphConfig()
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(6, 16, 128))
     args = (torch.ones(2),)
     calls = []
     built = []
 
-    def runner(choice):
-        return SimpleNamespace(mod=SimpleNamespace(script=lambda: "graph"), kernel_count=2, has_transpose_views=False, choice=choice)
-
     def compile_variant(choice):
         built.append(choice)
-        return runner(choice), ("group",)
+        return SimpleNamespace(kernel_count=2, choice=choice), ("group",)
 
-    def measure(runners, *unused):
+    def measure(runners, *unused, accept_short=None):
+        assert bool(accept_short) == (len(runners) == 2)
         calls.append(len(runners))
         return [(10.,)*3] + [
             ((12. if len(calls) == 3 else 5.) if r.choice.width == 3 else 8.,)*3
@@ -75,7 +83,7 @@ def test_cache_hit_is_remeasured_and_slow_hit_triggers_search(monkeypatch):
     monkeypatch.setattr(at, "validate_runner", lambda *a, **kw: None)
 
     def run(inputs):
-        result, _ = at.tune(runner(None), runner(default), ("group",), inputs, config, None, default, compile_variant)
+        result, _ = at.tune(plan, _comparison("base"), inputs, None, compile_variant)
         assert result.runner.choice.width == 3
         return result.fusion_decision.reason
 
@@ -84,15 +92,16 @@ def test_cache_hit_is_remeasured_and_slow_hit_triggers_search(monkeypatch):
     assert "search" in run(args)
     assert "search" in run((torch.ones(3),))
     assert calls == [6, 2, 2, 6, 6]
+    assert built.count(plan.default) == 3
     assert sum(s.width == 3 for s in built) == 4
 
 
 def test_invalid_variants_excluded_and_device_fault_propagates(monkeypatch):
-    at._cache.clear()
-    default = at.Schedule(4, 32, 128)
-    runner = SimpleNamespace(mod=SimpleNamespace(script=lambda: "graph"), kernel_count=1, has_transpose_views=False)
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(4, 32, 128))
 
     def compile_variant(choice):
+        if choice == plan.default:
+            return "default", ()
         if choice.width == 2:
             raise ValueError("does not compile")
         return "invalid", ()
@@ -102,24 +111,23 @@ def test_invalid_variants_excluded_and_device_fault_propagates(monkeypatch):
             raise GraphValidationError("bad result")
 
     def measure(runners, *unused):
-        assert runners == [runner, runner]
+        assert runners == ["base", "default"]
         raise RuntimeError("device error")
 
     monkeypatch.setattr(at, "measure_kernel_plans", measure)
     monkeypatch.setattr(at, "validate_runner", validate)
     with pytest.raises(RuntimeError, match="device error"):
-        at.tune(runner, runner, (), (torch.ones(2),), GraphConfig(), None, default, compile_variant)
+        at.tune(plan, _comparison("base"), (torch.ones(2),), None, compile_variant)
 
 
 @pytest.mark.parametrize("intermediate,expected,base_ms", [(8, "fused", 8), (9.9, "base", 10)])
 def test_single_trace_keeps_two_stage_thresholds(intermediate, expected, base_ms):
-    from torch_tilelang.fusion import KernelComparison, SelectedRunner
+    stage = _comparison("base", "fused")
+    args = (torch.arange(2), torch.empty(2, 4, device="meta"))
 
-    selected = SelectedRunner("base", FusionDecision(False, "baseline"))
-    stage = KernelComparison(selected, "fused")
-    args = (torch.ones(1),)
     def measure(runners, inputs, device, repeats):
         assert runners == ["base", "fused", "trial"]
+        assert device == args[1].device  # A host index vector can precede the table.
         return [(10,) * repeats, (intermediate,) * repeats, (7,) * repeats]
 
     samples = stage.measure(["trial"], args, GraphConfig(), measure)
@@ -128,18 +136,17 @@ def test_single_trace_keeps_two_stage_thresholds(intermediate, expected, base_ms
     assert stage.candidate is None
 
 
-def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch):
-    from torch_tilelang.fusion import KernelComparison, SelectedRunner
-
-    at._cache.clear()
-    default = at.Schedule(6, 16, 128)
+def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch, tmp_path):
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(6, 16, 128))
     cached = at.Schedule(3, 16, 128)
-    plan = at.LoweredPlan(SimpleNamespace(script=lambda: "sample"), GraphConfig())
-    args = (SimpleNamespace(device=SimpleNamespace(type="npu")),)
-    baseline = SimpleNamespace(kernel_count=6, has_transpose_views=False)
+    args = (torch.ones(2),)
+    path = tmp_path / "schedules.sqlite"
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(path))
+    at.schedule_cache.store(path, at._key(plan, args), (3, 16, 128, 0))
+    baseline = SimpleNamespace(kernel_count=6)
     intermediate = SimpleNamespace(kernel_count=4)
     trial = SimpleNamespace(kernel_count=3)
-    stage = KernelComparison(SelectedRunner(baseline, FusionDecision(False, "baseline")), intermediate)
+    stage = _comparison(baseline, intermediate)
     compiled, checked, traces = [], [], []
 
     def compile_variant(schedule):
@@ -150,12 +157,9 @@ def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch
         traces.append(runners)
         return [(10,)*3, (8,)*3, (7,)*3]
 
-    monkeypatch.setattr(at, "_key", lambda *_: "cache-hit")
-    monkeypatch.setattr(at.schedule_cache, "lookup", lambda *_: (3, 16, 128, 0))
-    monkeypatch.setattr(at.schedule_cache, "cache_path", lambda: "test")
     monkeypatch.setattr(at, "measure_kernel_plans", profile)
     monkeypatch.setattr(at, "validate_runner", lambda runner, *args, **kw: checked.append(runner))
-    result, labels = at.tune(baseline, plan, (), args, GraphConfig(), None, default, compile_variant, comparison=stage)
+    result, labels = at.tune(plan, stage, args, None, compile_variant)
     assert compiled == [cached]
     assert checked == [trial]
     assert traces == [[baseline, intermediate, trial]]
@@ -166,25 +170,21 @@ def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch
 
 
 def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch):
-    from torch_tilelang.fusion import KernelComparison, SelectedRunner
-
-    at._cache.clear()
-    baseline = SimpleNamespace(kernel_count=6, has_transpose_views=False)
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(4, 32, 128))
+    baseline = SimpleNamespace(kernel_count=6)
     intermediate = SimpleNamespace(kernel_count=4)
-    trial = SimpleNamespace(kernel_count=3, mod=SimpleNamespace(script=lambda: "no-win"))
-    stage = KernelComparison(SelectedRunner(baseline, FusionDecision(False, "baseline")), intermediate)
+    trial = SimpleNamespace(kernel_count=3)
+    stage = _comparison(baseline, intermediate)
     monkeypatch.setattr(at, "validate_runner", lambda *args, **kwargs: None)
     monkeypatch.setattr(at, "measure_kernel_plans", lambda runners, *args: [(10,)*3, (8,)*3] + [(7.9,)*3]*(len(runners)-2))
     args = (torch.ones(1),)
-    result, _ = at.tune(baseline, trial, (), args, GraphConfig(), None, at.Schedule(4, 32, 128),
-                        lambda _: (trial, ()), comparison=stage)
+    result, _ = at.tune(plan, stage, args, None, lambda _: (trial, ()))
     assert not result.fusion_decision.accepted
-    assert stage.finish(args, GraphConfig()).runner is intermediate
+    assert result.runner is stage.finish(args, plan.config).runner is intermediate
 
 
 def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
     from torch_tilelang.compat import profiler
-    from torch_tilelang.fusion import KernelComparison, SelectedRunner
 
     calls = []
     def measure(runners, *args):
@@ -208,14 +208,11 @@ def test_only_stable_clear_cache_wins_can_stop_sampling(times, clear):
 
 
 def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatch, tmp_path):
-    at._cache.clear()
     monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(tmp_path / "schedule.db"))
-    monkeypatch.setattr(at, "_key", lambda *_: "limited")
     monkeypatch.setattr(at, "validate_runner", lambda *a, **kw: None)
-    monkeypatch.setattr(at, "measure_kernel_plans", lambda runners, *args: [(10,)*3, (7,)*3])
-    args = (SimpleNamespace(device=SimpleNamespace(type="npu")),)
-    base = SimpleNamespace(has_transpose_views=False)
-    plan = at.LoweredPlan(None, GraphConfig())
+    monkeypatch.setattr(at, "measure_kernel_plans", lambda runners, *args, **kwargs: [(10,)*3, (7,)*3])
+    args = (torch.ones(2),)
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(17, 32, 128))
     compiled = []
 
     def build(schedule):
@@ -225,7 +222,7 @@ def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatc
         return SimpleNamespace(kernel_count=2), ("split",)
 
     def run():
-        result, _ = at.tune(base, plan, (), args, plan.config, None, at.Schedule(17, 32, 128), build)
+        result, _ = at.tune(plan, _comparison("base"), args, None, build)
         return result.fusion_decision.reason
 
     assert "search chose w3" in run()
@@ -250,8 +247,6 @@ def test_bag_search_covers_scalar_and_vector_threads_and_respects_pinned_width()
 
 
 def test_horizontal_rules_isolate_vector_capabilities_in_one_plan():
-    from tilelang import tvm
-
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     mod = fx_to_relax(gm, (torch.ones(4),))
     func = mod["relu"]

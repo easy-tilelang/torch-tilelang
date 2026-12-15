@@ -1495,6 +1495,20 @@ def test_compile_failure_reports_eager_fallback(monkeypatch):
     assert "unsupported schedule" in status.fallback_reason
 
 
+def test_profile_skips_generic_fusion_for_a_single_kernel(monkeypatch):
+    import torch_tilelang.fusion as fusion
+
+    monkeypatch.setattr(fusion, "make_fusion_candidate", lambda _: pytest.fail("no kernels to combine"))
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(fusion="profile"))
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    x = torch.randn(8)
+    run = backend(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 1
+    assert not part.fusion_decision.accepted and not part.fusion_decision.baseline_device_ms
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
     import torch_tilelang.fusion as fusion
@@ -1504,7 +1518,7 @@ def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
 
     monkeypatch.setattr(fusion, "make_fusion_candidate", reject)
     backend = _cpu_backend(monkeypatch, config=GraphConfig(target=target, fusion="profile"))
-    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x, y = torch.randn(2, 4), torch.randn(2, 4)
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
@@ -2317,11 +2331,11 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
 
 
 def test_reshape_view_shares_storage_without_kernel():
-    from torch_tilelang.backend import _materialize_views
+    from torch_tilelang.fx_views import materialize_views
 
     x = torch.arange(48.0).view(2, 24)
     gm = _trace_ordered(lambda t: t.view(2, 3, 8), x)
-    _materialize_views(gm)
+    materialize_views(gm)
     mod = fx_to_relax(gm, [x])
     runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
     result = runner(x)
@@ -2333,7 +2347,7 @@ def test_reshape_view_shares_storage_without_kernel():
 
 
 def test_reshape_does_not_reinterpret_noncontiguous_input():
-    from torch_tilelang.backend import _materialize_views
+    from torch_tilelang.fx_views import materialize_views
     from torch_tilelang.fx_ops import reshape_contiguous
 
     x = torch.randn(3, 4).t()
@@ -2342,14 +2356,14 @@ def test_reshape_does_not_reinterpret_noncontiguous_input():
     source, reshape, _ = gm.graph.nodes
     source.meta["val"] = x
     reshape.meta["val"] = x.reshape(-1)
-    _materialize_views(gm)
+    materialize_views(gm)
     assert all(n.target is not reshape_contiguous for n in gm.graph.nodes)
     torch.testing.assert_close(gm(x), x.reshape(-1))
 
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_bmm_fold_only_single_use_rhs(shared):
-    from torch_tilelang.backend import _fold_bmm_transposes
+    from torch_tilelang.fx_views import rewrite_bmm_transposes
     from torch_tilelang.fx_ops import bmm_nt
 
     def f(x, y):
@@ -2359,7 +2373,7 @@ def test_bmm_fold_only_single_use_rhs(shared):
 
     x, y = torch.randn(2, 4, 16), torch.randn(2, 7, 16)
     gm = _trace_ordered(f, x, y)
-    _fold_bmm_transposes(gm)
+    rewrite_bmm_transposes(gm, {})
     assert sum(n.target is bmm_nt for n in gm.graph.nodes) == int(not shared)
     torch.testing.assert_close(gm(x, y), f(x, y))
     if shared:
