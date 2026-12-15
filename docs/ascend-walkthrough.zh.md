@@ -364,7 +364,7 @@ assert activated[2, 1].item() == 5
 
 #### 4.5.3 调度
 
-`_compile_kernel` 调用 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py)。标记为分组 EmbeddingBag 或 Indexed Dot 的函数只走对应的专用调度，标记冲突或计算不匹配会报错。其余函数先尝试逐元素调度，带读对齐或转置缓冲区属性的函数必须在这一步匹配。其他函数再依次尝试拼接、单表 EmbeddingBag、成对索引、重排、Softmax、通用归约、GEMM 以及归约后处理和前处理。
+`_compile_kernel` 调用 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py)。标记为分组 EmbeddingBag、Indexed Dot 或交替归一化的函数只走对应的专用调度，标记冲突或计算不匹配会报错。其余函数先尝试逐元素调度，带读对齐或转置缓冲区属性的函数必须在这一步匹配。其他函数再依次尝试拼接、单表 EmbeddingBag、成对索引、重排、Softmax、通用归约、GEMM 以及归约后处理和前处理。
 
 - **elementwise** 用于本例三个逐元素函数。
   - 检查静态紧凑缓冲区和输出写入块。对受支持的切片，传入指针指向切片首元素。
@@ -379,7 +379,7 @@ assert activated[2, 1].item() == 5
 - **reduction**：支持末轴及三维输入的中间轴，四维及以上的浮点输入还支持倒数第二轴求和，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
   - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程用平衡加法树对一列求和。四维及以上的紧凑浮点输入也支持沿倒数第二轴求和，可保留或移除该维。不限制末轴列数。归约长度为 1 时复制到独立输出，长度为 2 到 8 时逐列求和。只有一列时，归约轴连续，每轮将相邻元素配对相加，落单的尾项留到下一轮。多列时，按归约轴下标的奇偶递归分组求和。交替归一化的短轴求和也按这两种步长选择加法顺序。更长的轴使用通用分块归约，全负零输入可能得到正零。[短轴求和测试](../tests/ascend/test_penultimate_sum.py)
   - 开启 `fusion="profile"` 后可对 `(values.float() * weights).sum(dim=-2)` 尝试融合。紧凑输入为三维及以上的 `[...,R,C]`，要求 `2 ≤ R ≤ 8`、`C ≥ 32`，权重须为 FP32 `[...,R,1]` 且前导维完全相同。输出为 FP32，支持保留归约维。后续降精度转换单独执行。调度检查广播索引和完整求和域。该候选在 AscendC 上关闭乘加收缩，保留各项乘积的 FP32 舍入。若工具链不支持相应编译选项，候选编译失败时保留已验证方案。[加权求和测试](../tests/ascend/test_fused_reduction.py) · [高维输入](../tests/ascend/test_penultimate_weighted_sum.py)
-  - 对三维及以上紧凑 FP32 输入，`fusion="profile"` 可将 `x = x / (x.sum(dim, keepdim=True) + eps)` 沿最后两轴交替执行的连续步骤合成一个内核。每个线程在本地保存一整个小矩阵，按原顺序更新，最后写回。末两维各为 2 到 8，乘积不超过 32。每组 2 到 64 步，要求使用相同的正标量偏移，其值在 FP32 正规数范围内，组内中间结果没有其他消费者。前端核对依赖，调度器复核完整计算与缓冲区布局。候选须通过数值校验和性能选优，不满足要求时保留已有方案。报告以 `alternating_normalization(步数)` 标记该候选。[计算定义](../src/torch_tilelang/ops/normalization.py) · [真机测试](../tests/ascend/test_normalization_kernel.py)
+  - 对三维及以上紧凑 FP32 输入，`fusion="profile"` 可将 `x = x / (x.sum(dim, keepdim=True) + eps)` 沿最后两轴交替执行的连续步骤合成一个内核。每个线程在本地保存一整个小矩阵，按原顺序更新，最后写回。末两维各为 2 到 8，乘积不超过 32。每组 2 到 64 步，要求使用相同的正标量偏移，其值在 FP32 正规数范围内，组内中间结果没有其他消费者。前端核对依赖并按实际输入秩统一正负轴号。连续两步沿同一轴归一化时，从第二步开始新组。例如三维输入的 `(-1, -2, 1, 2)` 会分成两个两步组。调度器复核完整计算与缓冲区布局。候选须通过数值校验和性能选优，不满足要求时保留已有方案。报告以 `alternating_normalization(步数)` 标记该候选。[计算定义](../src/torch_tilelang/ops/normalization.py) · [真机测试](../tests/ascend/test_normalization_kernel.py)
 - **gemm** 和 **batched_gemm** 通常使用 Cube 分块。无后处理的二维 FP32 矩阵乘法在输出仅一列且 `128 ≤ K ≤ 16384` 时，改由每行一个 SIMT 点积计算。线程先将收缩轴前后两半的乘积配对相加，再做并行归约。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
   - 仅 Cube 路径在 M、N、K 任一维度不是 16 的倍数时依赖 TileLang 的 `AscendInsertOOBPadding`。缺少该能力时，调度器拒绝对应的 Cube 尾块，默认配置回退到 Torch。单列 SIMT 点积不依赖这项能力。[调度测试](../tests/ascend/test_operators.py)
   - TileLang 在生成 GM 到 L1 的搬运指令时用有符号 32 位整数计算行跨度。每个稠密输入的物理末维乘以该输入的元素字节数必须小于 `2**31`。FP32 一行最多 536,870,911 个元素，FP16 和 BF16 最多 1,073,741,823 个元素。右矩阵以 `[K, N]` 存储时取 N，以 `[N, K]` 存储时取 K。批次数和 FP32 累加器不参与这项计算。
@@ -437,10 +437,11 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 
 水平候选根据设备的向量核数和 `GraphConfig.num_cores` 中较小的值确定分组容量。设备未提供有效核数时使用配置值。容量为 1 时沿用单算子路径。组数取覆盖连续调用所需的最少批次，各组大小最多相差 1。若编译失败，将实际最大组宽减半并向上取整后重新生成候选，直到编译成功或两路也失败。重试仅发生在执行前，性能仍由分区实测决定。
 
-目前支持以下两项改写。
+可选的 FX 改写包括以下三类。
 
 - `grouped_embedding_bag(N)` 将连续且输入均已就绪的 FP32 求和型 EmbeddingBag 分组，每组 N 张表合为一个内核。例如核预算为 32 时，9 张表合为一组，33 张表分成 17 和 16。调度在进入 SIMT 前按核号分派，每个向量函数只捕获一张表的参数并分配独立的局部累加器。每张表至少分配一个核，剩余核优先分给每核输出块数最多的表，分配总数不超过有效输出块数。支持一维整数索引和偏移，要求 `include_last_offset=False`。遇到依赖或不兼容调用时结束当前组，单个调用沿用原调度。每张表可使用不同的宽度、索引和偏移，输出按原顺序返回。若已生成的 IR 交给更小的核网格执行，同一个核可依次处理多张表。
 - `indexed_dot` 适用于 `bmm_nt(x,y)[:, i, j]`。当 FP32 乘积没有其他消费者、收缩维度不超过 32、两个整数索引向量等长且选取数量不超过矩阵元素数时，直接计算指定的行向量点积，避免写回完整矩阵。
+- `alternating_normalization(N)` 将小矩阵上交替执行的 N 步行、列归一化合并为一个内核。适用范围和分组条件见[调度](#453-调度)。
 
 [水平融合调优](../src/torch_tilelang/autotune.py) 以资源自适应方案为起点，每次改变一个参数。候选包括组宽减半并向上取整、将核预算缩小到组宽的一半以测试核复用、线程数减半和加倍。线程候选取 32 的倍数，范围为 32 到 1024。基础搜索最多评估五种水平方案。若没有可执行且通过校验的方案，继续将组宽减半并向上取整，直到找到首个有效方案或两路也失败。核数和线程数覆盖仅作用于水平融合内核。设 `horizontal_autotune=False` 可保留原先的自适应分组和基线对测，跳过额外搜索。
 

@@ -70,21 +70,50 @@ def _step(node):
     return Step(source, total, offset, node, dim, float(epsilon))
 
 
-def chains(nodes):
-    """Group adjacent dataflow steps without hiding a used intermediate."""
-    found = {}
-    for node in nodes:
+def _successor(step):
+    """Find the next divide only when it and its sum consume the entire result."""
+    users = step.result.users
+    if len(users) == 2:
+        for node in users:
+            following = _step(node)
+            if (following and following.source is step.result and following.total in users
+                    and following.epsilon == step.epsilon and following.dim != step.dim):
+                return following
+    return None
+
+
+def applicable(nodes):
+    """Check dataflow before the importer knows the input ranks."""
+    return any(_successor(step) for node in nodes if (step := _step(node)))
+
+
+def _axis(step, rank):
+    return step.dim if step.dim < 0 else step.dim - rank
+
+
+class ChainMatcher:
+    """Finish each group at its last divide, using the actual imported rank."""
+
+    def __init__(self):
+        self.pending = {}
+
+    def consume(self, node, env):
         step = _step(node)
         if step is None:
-            continue
-        previous = found.get(step.source)
-        if (previous and len(previous) < MAX_STEPS and previous[-1].epsilon == step.epsilon
-                and previous[-1].dim != step.dim and set(step.source.users) == {step.total, node}):
-            found[node] = found.pop(step.source)
-            found[node].append(step)
-        else:
-            found[node] = [step]
-    return {node: group for node, group in found.items() if len(group) >= 2}
+            return None
+        # keepdim preserves the rank throughout the chain. FX metadata may
+        # be absent or refer to an earlier input specialization.
+        rank = env[step.source].struct_info.ndim
+        axis = _axis(step, rank)
+        if axis not in (-1, -2):
+            return None
+        group = self.pending.pop(step.source, [])
+        group.append(step._replace(dim=axis))
+        following = _successor(step)
+        if len(group) < MAX_STEPS and following and _axis(following, rank) == -3 - axis:
+            self.pending[node] = group
+            return None
+        return group if len(group) >= 2 else None
 
 
 def _normalize(x, axis, epsilon):
@@ -120,10 +149,7 @@ def lower_chain(group, source, builder):
     shape = tuple(map(int, info.shape.values))
     if str(info.dtype) != "float32" or not supported_matrix(shape):
         return None
-    axes = [step.dim if step.dim < 0 else step.dim - len(shape) for step in group]
-    if any(axis not in (-1, -2) for axis in axes) or any(a == b for a, b in zip(axes, axes[1:])):
-        return None
-    axis, steps, epsilon = axes[0], len(group), group[0].epsilon
+    axis, steps, epsilon = group[0].dim, len(group), group[0].epsilon
     return builder.emit_te(
         lambda x: alternating_normalization(x, axis, steps, epsilon), source,
         primfunc_name_hint="alternating_normalization",

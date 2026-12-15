@@ -3,10 +3,11 @@
 import pytest
 import torch
 from torch import fx
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang import fx_to_relax
+from torch_tilelang import GraphConfig, candidates, fx_to_relax
 from torch_tilelang.fusion import kernel_count
-from torch_tilelang.ops.normalization import MARKER, MAX_STEPS, chains, match_normalization
+from torch_tilelang.ops.normalization import MARKER, MAX_STEPS, applicable, match_normalization
 from torch_tilelang.schedules.ascend import UnsupportedScheduleError, schedule_primfunc
 
 
@@ -68,13 +69,36 @@ def test_normalization_rejects_unproven_patterns():
     assert not _marked(_import(fn, (2, 4, 4), torch.bfloat16))
 
 
+@pytest.mark.parametrize("shape,dims", [
+    ((5, 3, 4), (-1, -2, 1, 2)),
+    ((2, 5, 3, 4), (2, 3, -1, -2)),
+])
+def test_mixed_axis_aliases_split_normalization_groups(shape, dims, monkeypatch):
+    def fn(x):
+        for dim in dims:
+            x = x / (x.sum(dim, True) + 0.25)
+        return x
+
+    gm = fx.symbolic_trace(fn)
+    x = torch.rand(shape)
+    direct = fx_to_relax(gm, [x], fuse_normalization=True)
+    FakeTensorProp(gm).propagate(x)
+    rules = [rule for rule in candidates.REWRITES if rule.applicable(tuple(gm.graph.nodes))]
+    monkeypatch.setattr(candidates, "build_runner", lambda mod, *args, **kwargs: mod)
+    candidate, labels = candidates._compile_plan(gm, [x], GraphConfig(), rules, [])
+    assert labels == ("alternating_normalization(2)",) * 2
+    for mod in (direct, candidate):
+        assert kernel_count(mod) == 2
+        assert {match_normalization(f) for f in _marked(mod)} == {(shape, axis, 2, 0.25) for axis in (-1, -2)}
+
+
 @pytest.mark.parametrize("epsilon", [0, -1, 1e-50, float("inf"), float("nan")])
 def test_invalid_normalization_offset(epsilon):
     def fn(x):
         x = x / (x.sum(-2, True) + epsilon)
         return x / (x.sum(-1, True) + epsilon)
 
-    assert not chains(fx.symbolic_trace(fn).graph.nodes)
+    assert not applicable(fx.symbolic_trace(fn).graph.nodes)
 
 
 def test_long_normalization_splits_at_group_limit():
@@ -83,6 +107,6 @@ def test_long_normalization_splits_at_group_limit():
             x = x / (x.sum(-1 - i % 2, True) + 0.25)
         return x
 
-    first, second = chains(fx.symbolic_trace(fn).graph.nodes).values()
-    assert (len(first), len(second)) == (MAX_STEPS, 2)
-    assert second[0].source is first[-1].result
+    mod = _import(fn, (2, 3, 4))
+    assert kernel_count(mod) == 2
+    assert candidates._applied(mod, candidates.REWRITES) == (f"alternating_normalization({MAX_STEPS})", "alternating_normalization(2)")

@@ -145,7 +145,7 @@ class _AscendFXImporter(TorchFXImporter):
         self.transpose_views = {}
         self.fuse_bags = False
         self.fuse_gather = False
-        self.normalizations = {}
+        self.normalizations = None
         self.horizontal = HorizontalGroups(horizontal_capacity)
         self.requires_ascend_scalar_rounding = False
         self.requires_fp32_matmul = False
@@ -628,7 +628,7 @@ class _AscendFXImporter(TorchFXImporter):
         return self._binary_arithmetic(node, relax.op.multiply)
 
     def _div(self, node):
-        group = self.normalizations.get(node)
+        group = self.normalizations.consume(node, self.env) if self.normalizations is not None else None
         if group:
             result = normalization.lower_chain(group, self.env[group[0].source], self.block_builder)
             if result is not None:
@@ -862,7 +862,7 @@ def fx_to_relax(
             converter = importer.convert_map[base]
             custom_map[target.__name__] = lambda current, _importer, convert=converter: convert(current)
     if fuse_normalization:
-        importer.normalizations = normalization.chains(gm.graph.nodes)
+        importer.normalizations = normalization.ChainMatcher()
     mod = importer.from_fx(
         gm,
         input_info,

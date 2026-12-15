@@ -50,7 +50,7 @@ REWRITES = (
     Rewrite("fuse_bags", BAG_RULE.applicable, "tl.bag_group", lambda size: f"grouped_embedding_bag({size})",
             horizontal=True, vector_width=bag_vector_width),
     Rewrite("fuse_gather", _has_indexed_dot, "tl.indexed_dot", lambda _: "indexed_dot"),
-    Rewrite("fuse_normalization", lambda nodes: bool(normalization.chains(nodes)), normalization.MARKER,
+    Rewrite("fuse_normalization", normalization.applicable, normalization.MARKER,
             lambda steps: f"alternating_normalization({steps})"),
 )
 
