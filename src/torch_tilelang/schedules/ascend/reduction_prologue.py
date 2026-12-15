@@ -70,25 +70,27 @@ def _matches_sum(block, buffers, extent, make_term):
 
 
 def _broadcast_weighted_sum(func, block, config):
-    """Match sum(float(values) * weights, dim=1) with one weight per input row."""
+    """Match a penultimate sum with one broadcast weight per input row."""
     first, second, output = [func.buffer_map[p] for p in func.params]
-    values, weights = (first, second) if _short_middle_axis(_shape(first)) else (second, first)
+    values, weights = (second, first) if _shape(first)[-1:] == (1,) else (first, second)
     shape = _shape(values)
-    if not _short_middle_axis(shape) or _shape(weights) != (*shape[:2], 1) or str(weights.dtype) != "float32":
+    if len(shape) < 3 or _shape(weights) != (*shape[:-1], 1) or str(weights.dtype) != "float32":
         return None
-    batch, extent, columns = shape
-    if _shape(output) not in ((batch, columns), (batch, 1, columns)):
+    batch, extent, columns = shape[:-2], shape[-2], shape[-1]
+    if not _short_middle_axis((math.prod(batch), extent, columns)):
+        return None
+    if _shape(output) not in ((*batch, columns), (*batch, 1, columns)):
         return None
 
     # Buffer ABI order need not match the operand order of the product.
     for weight_first in (False, True):
-        def term(b, k, col):
-            value = values[b, k, col].astype("float32")
-            weight = weights[b, k, tirx.const(0, b.dtype)]
+        def term(*indices):
+            value = values[indices].astype("float32")
+            weight = weights[(*indices[:-1], tirx.const(0, indices[-1].dtype))]
             return weight * value if weight_first else value * weight
 
-        def expression(_, b, *indices):
-            return term(b, indices[-1], indices[-2])
+        def expression(_, *indices):
+            return term(*indices[:len(batch)], indices[-1], indices[-2])
 
         if _matches_sum(block, [values, weights, output], extent, expression):
             kernel = _column_sum(func, config, shape, term, lambda x: x)
@@ -101,7 +103,7 @@ def try_schedule_reduction_prologue(func, config=None):
     if len(func.params) not in (3, 4, 5) or any(param not in func.buffer_map for param in func.params):
         return None
     output = func.buffer_map[func.params[-1]]
-    if len(output.shape) not in (2, 3) or str(output.dtype) != "float32":
+    if str(output.dtype) != "float32":
         return None
     prepared = _prepare(func)
     if prepared is None:
