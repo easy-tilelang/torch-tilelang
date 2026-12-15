@@ -17,6 +17,28 @@ def test_higher_rank_penultimate_schedule_only_accepts_sum(op):
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("extent,columns", [(4, 1), (5, 1), (4, 4)], ids=["contiguous", "odd-tail", "strided"])
+def test_short_penultimate_sum_order_after_warmup(monkeypatch, target, execution_backend, extent, columns):
+    def model(x):
+        return x.sum(-2)
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    # The wrong pairing loses both small terms in batch 0 and overflows in batch 1.
+    rows = torch.tensor([[1.0, 1.0, -1e10, 1e10, 7.0], [3e38, -3e38, 3e38, -3e38, 7.0]], dtype=torch.float32)[:, :extent]
+    if columns > 1:
+        rows = rows[:, [0, 2, 1, 3]]
+    x = rows[:, None, :, None].repeat(1, 3, 1, columns).npu()
+    warmup = torch.ones_like(x)
+    torch.testing.assert_close(compiled(warmup), model(warmup), rtol=0, atol=0)
+    torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
+    _assert_graph_kernels(reports, kernels, execution_backend, {"middle_axis_sum"})
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 @pytest.mark.parametrize("shape,dim,keepdim,dtype", [
     ((2, 3, 5, 7), -2, True, torch.float32),
     ((1, 2, 3, 8, 35), 3, False, torch.bfloat16),

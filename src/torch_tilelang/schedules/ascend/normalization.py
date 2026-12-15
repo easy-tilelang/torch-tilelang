@@ -5,7 +5,7 @@ import math
 from tilelang.ascend import language as T
 
 from ...ops.normalization import match_normalization
-from .operators import _finish, _pairwise_sum, _settings
+from .operators import _finish, _settings, _short_axis_sum
 
 
 def try_schedule_normalization(func, config=None):
@@ -16,14 +16,8 @@ def try_schedule_normalization(func, config=None):
 
 
 def _sum(values, base, length, stride):
-    """Use the short-axis reduction order for the corresponding physical stride."""
     terms = [values[base + i * stride] for i in range(int(length))]
-    if int(stride) != 1:
-        return _pairwise_sum(terms)
-    # A contiguous row combines adjacent pairs, carrying any odd tail forward.
-    while len(terms) > 1:
-        terms = [terms[i] + terms[i + 1] if i + 1 < len(terms) else terms[i] for i in range(0, len(terms), 2)]
-    return terms[0]
+    return _short_axis_sum(terms, int(stride))
 
 
 def build_normalization(shape: tuple[int, ...], first_axis: int, steps: int, epsilon: float, config=None):

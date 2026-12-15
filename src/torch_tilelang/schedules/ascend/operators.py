@@ -238,11 +238,15 @@ def _short_middle_axis(shape):
     return len(shape) == 3 and 2 <= shape[1] <= 8 and shape[2] >= 32
 
 
-def _pairwise_sum(terms):
-    """Build a balanced tree at compile time, like a strided lane reduction."""
+def _short_axis_sum(terms, stride):
+    """Match Ascend's pairings for contiguous and strided short reductions."""
     if len(terms) == 1:
         return terms[0]
-    return _pairwise_sum(terms[::2]) + _pairwise_sum(terms[1::2])
+    if stride == 1:
+        # Combine neighbors first and carry any odd tail to the next level.
+        pairs = [terms[i] + terms[i + 1] if i + 1 < len(terms) else terms[i] for i in range(0, len(terms), 2)]
+        return _short_axis_sum(pairs, stride)
+    return _short_axis_sum(terms[::2], stride) + _short_axis_sum(terms[1::2], stride)
 
 
 def _column_sum(func, config, shape, term, apply_post):
@@ -265,7 +269,7 @@ def _column_sum(func, config, shape, term, apply_post):
         coords.append(batch % size)
         batch = batch // size
     prefix = (batch, *reversed(coords))
-    total = _pairwise_sum([term(*prefix, k, col) for k in range(extent)])
+    total = _short_axis_sum([term(*prefix, k, col) for k in range(extent)], stride=columns)
     output = func.buffer_map[func.params[-1]]
     indices = [*prefix, col] if len(output.shape) == len(shape) - 1 else [*prefix, 0, col]
     store = tirx.BufferStore(output, apply_post(total), indices)
