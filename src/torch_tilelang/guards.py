@@ -8,7 +8,7 @@ import torch
 from tvm import relax
 
 from .errors import UnsupportedGraphError
-from .layout import is_reshape_view_call
+from .layout import RESHAPE_VIEW_SYMBOL, storage_op
 from .ops.embedding_bag import match_embedding_bag, match_grouped_bags
 from .ops.indexing import index_bounds
 
@@ -90,7 +90,7 @@ def eliminate_dead_code(mod):
             source = expr.args[1].fields[guard.slot]
             if binding.var not in after:
                 removed = True
-                while is_reshape_view_call(before.get(source)):
+                while storage_op(before.get(source)) == RESHAPE_VIEW_SYMBOL:
                     source = before[source].args[1]
                 if source not in slots:
                     raise UnsupportedGraphError("Cannot preserve an eliminated index check for a computed operand")

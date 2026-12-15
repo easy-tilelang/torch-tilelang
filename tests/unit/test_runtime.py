@@ -494,6 +494,18 @@ def test_runner_rejects_invalid_transpose_view_contract(marked, shape):
         build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
 
 
+def test_output_reshape_requires_a_kernel_allocation():
+    from torch_tilelang.layout import RESHAPE_OUTPUT_SYMBOL
+
+    builder = relax.BlockBuilder()
+    arg = relax.Var("x", relax.TensorStructInfo((6, 5), "float32"))
+    with builder.function("main", [arg]):
+        info = relax.TensorStructInfo((2, 3, 5), "float32")
+        builder.emit_func_output(relax.call_pure_packed(RESHAPE_OUTPUT_SYMBOL, arg, sinfo_args=info))
+    with pytest.raises(UnsupportedGraphError, match="fresh kernel result"):
+        build_runner(builder.get(), kernel_compiler=_cpu_kernel_compiler)
+
+
 @pytest.mark.parametrize("transpose", [False, True], ids=["slice", "transpose"])
 def test_reduction_schedule_rejects_direct_view_read(transpose):
     from torch_tilelang.layout import OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR
@@ -967,7 +979,7 @@ def test_implicit_functional_softmax_on_rank_three_reduces_batch():
     assert shapes == {"max": (1, 3, 5), "sum": (1, 3, 5)}
 
 
-@pytest.mark.parametrize("shape,dim", [((2, 3, 5), 0), ((2, 3, 5), (1, 2)), ((2, 3), 0), ((1, 2, 3, 5), -2)])
+@pytest.mark.parametrize("shape,dim", [((2, 3, 5), 0), ((2, 3, 5), (1, 2)), ((2, 3), 0), ((1, 2, 3, 5), -3)])
 def test_ordered_keeps_other_reduction_axes_native(monkeypatch, shape, dim):
     x = torch.empty(shape)
     gm = _trace_ordered(lambda x: x.sum(dim=dim), x)
@@ -2393,6 +2405,61 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
     assert set(part.node_names) == {n.name for n in gm.graph.nodes if n.target in ("half", torch.relu)}
     assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
     assert [n.name for n in run.graph_report.native_nodes] == [n.name for n in gm.graph.nodes if n.target in (op, "float", torch.sin)]
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+@pytest.mark.parametrize("through_cast", [False, True])
+def test_cached_batched_linear_rechecks_input_view_dispatch(monkeypatch, policy, through_cast):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def model(x, weight):
+        return torch.nn.functional.linear(x.float() if through_cast else x, weight)
+
+    compilations = []
+
+    def compiler(func, config):
+        compilations.append(func)
+        return lambda x, weight, out: out.copy_(torch.nn.functional.linear(x, weight))
+
+    x, weight = torch.randn(2, 3, 7), torch.randn(5, 7)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy), compiler=compiler)
+    gm = torch.fx.symbolic_trace(model)
+    FakeTensorProp(gm).propagate(x, weight)
+    run = backend(gm, (x, weight))
+    part, = run.graph_report.partitions
+    torch.testing.assert_close(run(x, weight), model(x, weight))
+    # The projection flattens only x. A change on the weight must not evict the plan.
+    weight.view = lambda *args: pytest.fail("Unexpected weight view")
+    torch.testing.assert_close(run(x, weight), model(x, weight))
+    assert len(compilations) == 1 and part.compiled_calls == 2
+
+    x.view = lambda *args: pytest.fail("Unexpected input view")
+    torch.testing.assert_close(run(x, weight), model(x, weight))
+    assert part.fallback_calls == 1 and "dispatch" in part.fallback_reason
+    del x.view
+    torch.testing.assert_close(run(x, weight), model(x, weight))
+    assert part.compiled_calls == 3 and part.fallback_reason is None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_input_reshape_checks_dispatch_before_validation(monkeypatch, strict):
+    def model(x):
+        return torch.relu(torch.reshape(x, (-1,)))
+
+    x = torch.randn(2, 3)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(strict=strict))
+    run = backend(torch.fx.symbolic_trace(model), (x,))
+    part, = run.graph_report.partitions
+    x.view = lambda *args: pytest.fail("Unexpected input view")
+    if strict:
+        with pytest.raises(UnsupportedGraphError, match="dispatch"):
+            run(x)
+    else:
+        torch.testing.assert_close(run(x), model(x))
+        assert part.fallback_calls == 1 and "dispatch" in part.fallback_reason
+    del x.view
+    torch.testing.assert_close(run(x), model(x))
+    assert part.compiled_calls == 1 and part.fallback_reason is None
 
 
 def test_reshape_view_shares_storage_without_kernel():

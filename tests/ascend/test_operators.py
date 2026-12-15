@@ -122,7 +122,7 @@ def test_last_axis_reduction_codegen(op, target):
         assert "asc_vf_call" in source
 
 
-@pytest.mark.parametrize("shape,dim", [((64, 128), 0), ((5, 5, 5), 0), ((2, 5, 5, 5), 2)])
+@pytest.mark.parametrize("shape,dim", [((64, 128), 0), ((5, 5, 5), 0), ((2, 5, 5, 5), 1)])
 def test_unsupported_reduction_axis_is_not_misidentified(shape, dim):
     assert try_schedule_reduction(reduction_program(shape=shape, dim=dim)) is None
 

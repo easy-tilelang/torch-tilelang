@@ -241,7 +241,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。启用融合选优后，连续的末两轴交替归一化可由<a href="../src/torch_tilelang/schedules/ascend/normalization.py">单内核</a>执行。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -306,7 +306,7 @@
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/ordered.py">有序分区限制</a></dd>
         </div>
         <div>
-          <dt>末轴、三维中间轴归约与 Softmax</dt>
+          <dt>末轴归约、倒数第二轴求和与 Softmax</dt>
           <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 均有保留或移除归约轴的路径。一维 FP32 输入（如长度 7）的 <code>x.mean(-1)</code> 返回标量时，当前调度会拒绝该分区；<code>x.mean(-1, keepdim=True)</code> 可编译。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
           <dd>末轴 Softmax 满足<a href="ascend-walkthrough.zh.md#453-调度">单内核调度条件</a>时，前端生成一个包含完整计算的 <code>call_tir</code>。调度器核对函数体后，在一个内核中用 FP32 逐行计算最大值、指数、总和及归一化结果。其他受支持的 Softmax 沿用分解计算。<a href="../src/torch_tilelang/softmax.py">前端计算定义</a> · <a href="../src/torch_tilelang/schedules/ascend/softmax.py">专用调度</a></dd>
           <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。已在 Ascend 950PR 上复现：FP32 <code>[2,9,3]</code> 全为 <code>-0.0</code> 时，中间轴求和和均值在 AscendC、PTO 返回 <code>+0.0</code>，同设备 eager 返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
@@ -319,7 +319,7 @@
         </div>
         <div>
           <dt>二维矩阵乘与三维批量矩阵乘</dt>
-          <dd><code>F.linear</code> 在 FP32 下累加并加上可选偏置，输出转回输入类型。二维 FP32 快速路径直接读取 <code>[N,K]</code> 权重。矩阵运算需要 autocast 隐式转换或 FP32 矩阵运算启用 HF32 时，默认由 Torch 执行，详见<a href="ascend-walkthrough.zh.md#input-contract">输入契约</a>。</dd>
+          <dd><code>F.linear</code> 在 FP32 下累加并加上可选偏置，输出转回输入类型。二维 FP32 快速路径及 K 大于 1 的无偏置 FP16、BF16 投影直接读取 <code>[N,K]</code> 权重。三维及以上无偏置投影可通过视图合并前导维，复用同一权重，适用条件见<a href="ascend-walkthrough.zh.md">前端转换说明</a>。矩阵运算需要 autocast 隐式转换或 FP32 矩阵运算启用 HF32 时，默认由 Torch 执行，详见<a href="ascend-walkthrough.zh.md#input-contract">输入契约</a>。</dd>
           <dd><code>mm</code>、<code>matmul</code>、<code>@</code>。两个连续矩阵须同为 FP16、BF16 或 FP32。Cube 用 FP32 累加，输出回到输入类型。每个矩阵最多有 2³¹−1 个元素，Cube 输入的行步长最多为 2³¹−1 字节。尾块读取以实际形状为界，K 方向补零，只写回有效行列。FP16 的 K 为 1 时使用广播乘法，保留乘积的零符号。</dd>
           <dd><code>torch.bmm(a, b)</code>、<code>a.bmm(b)</code> 和 <code>aten.bmm.default</code> 接受 <code>[B,M,K]</code> 和 <code>[B,K,N]</code>，输出 <code>[B,M,N]</code>。每个输入和输出张量最多有 2³¹−1 个元素，计数包含批次。K 为 1 时使用逐元素乘法。B 为 1 时保留批次轴。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">批量矩阵乘与融合图测试</a></dd>

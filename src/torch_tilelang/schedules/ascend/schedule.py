@@ -8,6 +8,7 @@ from tvm import tirx
 
 from ...config import GraphConfig
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
+from ...ops.normalization import MARKER as NORMALIZATION
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
 
 
@@ -29,22 +30,25 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
         )
     # Explicit rewrite markers restrict dispatch. An invalid marked program
     # must not fall through to a different family based on its buffer shapes.
-    if func.attrs is not None and "tl.bag_group" in func.attrs:
+    if func.attrs is not None:
         from .embedding_bag import try_schedule_grouped_bags
-
-        if "tl.indexed_dot" in func.attrs:
-            raise UnsupportedScheduleError("Conflicting tl.bag_group and tl.indexed_dot markers")
-        scheduled = try_schedule_grouped_bags(func, config)
-        if scheduled is None:
-            raise UnsupportedScheduleError("tl.bag_group requires canonical grouped sum reductions")
-        return scheduled
-    if func.attrs is not None and "tl.indexed_dot" in func.attrs:
         from .getitem import try_schedule_indexed_dot
+        from .normalization import try_schedule_normalization
 
-        scheduled = try_schedule_indexed_dot(func, config)
-        if scheduled is None:
-            raise UnsupportedScheduleError("tl.indexed_dot requires a canonical indexed dot product")
-        return scheduled
+        rewrites = {
+            "tl.bag_group": try_schedule_grouped_bags,
+            "tl.indexed_dot": try_schedule_indexed_dot,
+            NORMALIZATION: try_schedule_normalization,
+        }
+        marked = [key for key in rewrites if key in func.attrs]
+        if len(marked) > 1:
+            raise UnsupportedScheduleError(f"Conflicting rewrite markers: {', '.join(marked)}")
+        if marked:
+            marker, = marked
+            scheduled = rewrites[marker](func, config)
+            if scheduled is None:
+                raise UnsupportedScheduleError(f"{marker} requires its canonical computation and buffer layout")
+            return scheduled
     try:
         return schedule_elementwise(func, config)
     except ElementwiseScheduleError as error:

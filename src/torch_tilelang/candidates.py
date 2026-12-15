@@ -18,6 +18,7 @@ from .horizontal import vector_core_budget
 from .frontend import BAG_RULE, fx_to_relax
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
 from .fx_ops import bmm_nt, paired_index_args
+from .ops import normalization
 from .runtime import KernelPool, build_runner
 from .schedules.ascend.embedding_bag import bag_vector_width
 
@@ -49,6 +50,8 @@ REWRITES = (
     Rewrite("fuse_bags", BAG_RULE.applicable, "tl.bag_group", lambda size: f"grouped_embedding_bag({size})",
             horizontal=True, vector_width=bag_vector_width),
     Rewrite("fuse_gather", _has_indexed_dot, "tl.indexed_dot", lambda _: "indexed_dot"),
+    Rewrite("fuse_normalization", normalization.applicable, normalization.MARKER,
+            lambda steps: f"alternating_normalization({steps})"),
 )
 
 

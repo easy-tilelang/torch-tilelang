@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from tvm import relax
 
-from .layout import RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEW_SYMBOL
+from .layout import RESHAPE_OUTPUT_SYMBOL, RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEW_SYMBOL, storage_op
 
 
 @dataclass(eq=False)
@@ -41,6 +41,9 @@ def _expand(func, args, *, groups=None, owner=None, origins=None):
                         target.sources.extend(origins.get(binding.var.vid, ()))
             return visit(expr.body)
         if isinstance(expr, relax.Call):
+            if storage_op(expr) == RESHAPE_OUTPUT_SYMBOL:
+                # The FX operation owns the kernel that produced this buffer.
+                return visit(expr.args[1])
             if getattr(expr.op, "name", None) == "relax.call_tir":
                 name = expr.args[0].name_hint
                 inputs = tuple(map(visit, expr.args[1].fields))

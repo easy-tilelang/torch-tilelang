@@ -23,8 +23,8 @@ from .guards import GuardPlan, check_guards
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL, accepts_input_device, compute_device, input_layout_reason,
-    input_offset_alignment, is_dense_transpose, is_reshape_view_call, is_transpose_view_call,
+    RESHAPE_OUTPUT_SYMBOL, RESHAPE_SYMBOLS, STORAGE_SYMBOLS, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
+    accepts_input_device, compute_device, input_layout_reason, input_offset_alignment, is_dense_transpose, storage_op,
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
@@ -115,7 +115,7 @@ def _transposed_return_buffers(main, *, native):
             return producer(expr.tuple_value, (int(expr.index), *path), flipped)
         if isinstance(expr, relax.Tuple):
             return producer(expr.fields[path[0]], path[1:], flipped)
-        if is_transpose_view_call(expr):
+        if storage_op(expr) == TRANSPOSE_VIEW_SYMBOL:
             return producer(expr.args[1], path, not flipped)
         return (expr, path[0] if path else 0), flipped
 
@@ -220,13 +220,14 @@ class TorchGraphRunner:
 
         def check(expr):
             if isinstance(expr, relax.Call):
-                if is_reshape_view_call(expr):
+                op = storage_op(expr)
+                if op in RESHAPE_SYMBOLS:
                     source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
                     result = _TensorSpec.from_struct_info(expr.struct_info)
                     if source.dtype != result.dtype or math.prod(source.shape) != math.prod(result.shape):
                         raise UnsupportedGraphError("Reshape view requires matching element count and dtype")
                     return
-                if is_transpose_view_call(expr):
+                if op == TRANSPOSE_VIEW_SYMBOL:
                     if not self.has_transpose_views:
                         raise UnsupportedGraphError("Transpose view instruction requires graph layout metadata")
                     source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
@@ -256,7 +257,7 @@ class TorchGraphRunner:
                     if func.attrs is None or "global_symbol" not in func.attrs:
                         func = func.with_attr("global_symbol", name)
                     pending_kernels[name] = func
-            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol in (TRANSPOSE_VIEW_SYMBOL, RESHAPE_VIEW_SYMBOL):
+            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol in STORAGE_SYMBOLS:
                 pass  # Validated together with its call.
             elif isinstance(expr, relax.Constant):
                 _TensorSpec.from_struct_info(expr.struct_info)
@@ -313,6 +314,8 @@ class TorchGraphRunner:
     def _build_execution_plan(self, kernels, transposed_returns, guards):
         """Resolve IR once into Python operations and integer value slots."""
         variables = {param: index for index, param in enumerate(self.main.params)}
+        reshape_inputs = set()
+        kernel_outputs = set()
         constants = {}
         staged = {}
         steps = []
@@ -383,6 +386,8 @@ class TorchGraphRunner:
                 return outputs if returns_tuple else outputs[0]
 
             slot = emit(operands + tuple(guard.slot for guard in local_guards), launch)
+            if not returns_tuple:
+                kernel_outputs.add(slot)
             if transposed_outputs:
                 layouts = tuple(_BufferLayout(transposed=i in transposed_outputs) for i in range(len(specs)))
                 slot_layouts[slot] = layouts if returns_tuple else layouts[0]
@@ -424,21 +429,22 @@ class TorchGraphRunner:
                         slot_layouts[slot] = layout
                 return slot
             if isinstance(expr, relax.Call):
-                if is_reshape_view_call(expr):
+                op = storage_op(expr)
+                if op in RESHAPE_SYMBOLS:
                     source = compile_expr(expr.args[1])
                     if slot_layouts.get(source, _DENSE) != _DENSE:
                         raise UnsupportedGraphError("Reshape view requires a dense contiguous input")
                     shape = _TensorSpec.from_struct_info(expr.struct_info).shape
-                    external = source < len(self.input_specs)
-
-                    def reshape(values, device):
-                        value = values[source]
-                        if external and not is_plain_reshape_source(value):
-                            raise ValueError("Reshape views require standard tensor dispatch")
-                        return value.view(shape)
-
-                    return emit((source,), reshape)
-                if is_transpose_view_call(expr):
+                    if op == RESHAPE_OUTPUT_SYMBOL:
+                        if source not in kernel_outputs:
+                            raise UnsupportedGraphError("Output reshape requires a fresh kernel result")
+                        # Only the restored tensor is visible to Torch. Keep the
+                        # kernel's storage without exposing its private 2-D base.
+                        return emit((source,), lambda values, device: values[source].view(shape).detach())
+                    if source < len(self.input_specs):
+                        reshape_inputs.add(source)
+                    return emit((source,), lambda values, device: values[source].view(shape))
+                if op == TRANSPOSE_VIEW_SYMBOL:
                     source = compile_expr(expr.args[1])
                     layout = slot_layouts.get(source, _DENSE)
 
@@ -461,6 +467,7 @@ class TorchGraphRunner:
             raise UnsupportedGraphError(f"Unsupported graph expression {type(expr).__name__}")
 
         self._result_slot = compile_expr(self.main.body)
+        self.reshape_inputs = tuple(sorted(reshape_inputs))
         # Aliases share slots. A value survives through its final instruction
         # consumer, including tuple packing/projection and the graph return.
         last_use = {}
@@ -477,6 +484,10 @@ class TorchGraphRunner:
                                      for index, (destination, _, execute) in enumerate(steps))
         self._num_slots = len(self.input_specs) + len(steps)
         return variants, launches
+
+    def _check_reshape_inputs(self, args):
+        if self.reshape_inputs and any(not is_plain_reshape_source(args[i]) for i in self.reshape_inputs):
+            raise UnsupportedGraphError("Reshape views require standard tensor dispatch")
 
     def _check_device(self, device):
         if self._requires_npu and device.type != "npu":
@@ -502,6 +513,7 @@ class TorchGraphRunner:
             raise UnsupportedGraphError("Graph execution requires at least one tensor input")
         if self.has_transpose_views and not all(is_plain_tensor(value) for value in args):
             raise ValueError("Transpose views require graph inputs with standard tensor dispatch")
+        self._check_reshape_inputs(args)
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
         device = compute_device(args)

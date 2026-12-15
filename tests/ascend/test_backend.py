@@ -1229,8 +1229,12 @@ def test_linear_nt_live_weights(width, bias):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("dtype,policy", [(torch.float16, "conservative"), (torch.bfloat16, "ordered")])
-def test_linear_rounds_before_float_on_reuse(dtype, policy):
+@pytest.mark.parametrize("dtype,policy,with_bias", [
+    (torch.float16, "conservative", False),
+    (torch.bfloat16, "ordered", False),
+    (torch.bfloat16, "ordered", True),
+])
+def test_linear_rounds_before_float_on_reuse(dtype, policy, with_bias):
     def model(x, weight, bias):
         return torch.nn.functional.linear(x, weight, bias).float()
 
@@ -1240,7 +1244,7 @@ def test_linear_rounds_before_float_on_reuse(dtype, policy):
     with torch.inference_mode():
         x = torch.zeros(16, 16, dtype=dtype, device="npu")
         weight = torch.full_like(x, 128)
-        bias = torch.zeros(16, dtype=dtype, device="npu") if dtype == torch.bfloat16 else None
+        bias = torch.zeros(16, dtype=dtype, device="npu") if with_bias else None
         torch.testing.assert_close(compiled(x, weight, bias), model(x, weight, bias))
         # A quarter-ULP increment disappears at 128 but survives cancellation by bias.
         x[0, 0], x[0, 1] = 1, torch.finfo(dtype).eps / 4
@@ -1251,6 +1255,11 @@ def test_linear_rounds_before_float_on_reuse(dtype, policy):
     (report,) = reports
     (part,) = report.partitions
     assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
+    if not with_bias:
+        # The two calls are the NT projection and its downstream FP32 cast.
+        assert part.kernel_count == 2
+        assert any(kernel.name.startswith("linear_nt") for kernel in part.kernels)
+        assert not any("transpose" in kernel.name for kernel in part.kernels)
 
 
 @tilelang.testing.requires_ascend

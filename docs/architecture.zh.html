@@ -673,7 +673,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。只有与最近一次调用的签名相同才能复用 runner。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
+      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>
@@ -813,7 +813,7 @@ y2 = compiled(x2, bias)</code></pre>
         <ul>
           <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>匹配逐元素计算和支持的只读输入布局。</span></li>
           <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>核对末轴 Softmax 的形状、类型和计算表达式，匹配时生成单内核。</span></li>
-          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、二维 GEMM 和同批次的三维 bmm。</span></li>
+          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、高维倒数第二轴求和、二维 GEMM 和同批次的三维 bmm。</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="fusion">
@@ -963,7 +963,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>复用与可观察的降级</h3>
-          <p>每个分区保留最近一次输入签名和 runner，相同签名复用执行计划；内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。默认允许编译或校验失败后降级；设备执行错误直接传播。</p>
+          <p>每个分区保留最近一次输入签名和 runner，签名和运行条件仍匹配时复用执行计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。默认允许编译或校验失败后降级；设备执行错误直接传播。</p>
           <a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a>
         </article>
       </div>
@@ -1080,7 +1080,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 540,
+    "start": 558,
     "lines": [
       "        support = _SupportedOperators(placeholders)",
       "        report = GraphReport()",
@@ -1099,19 +1099,23 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 396,
+    "start": 370,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
       "        signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)",
       "        run_with_storage_formats = None",
       "        with self._compile_lock:",
-      "            if signature != self._signature:",
+      "            if signature != self._signature or (",
+      "                self._matmul_mode is not None and npu_matmul_mode(compute_device(args)) != self._matmul_mode",
+      "            ) or (",
+      "                self._reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in self._reshape_dispatch)",
+      "            ):",
       "                if self.diagnostics is None:",
-      "                    runner, fallback_reason = self._prepare(args)",
+      "                    runner, fallback_reason, mode = self._prepare(args)",
       "                else:",
       "                    with self.diagnostics.capture(self.report.name, args):",
-      "                        runner, fallback_reason = self._prepare(args)",
+      "                        runner, fallback_reason, mode = self._prepare(args)",
       "                        record(\"event\", \"final\", fallback=fallback_reason, decision=getattr(runner, \"fusion_decision\", None))",
       "                        record(\"finish\", runner)"
     ]
@@ -1119,7 +1123,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "fx_to_relax",
-    "start": 800,
+    "start": 867,
     "lines": [
       "    mod = importer.from_fx(",
       "        gm,",
@@ -1134,19 +1138,19 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 353,
+    "start": 373,
     "lines": [
       "            def launch(values, device):",
-      "                for guard in local_guards:",
-      "                    guard.check(values)",
+      "                if local_guards:",
+      "                    check_guards(local_guards, values)",
       "                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)",
       "                if transposed_inputs:",
-      "                    operands = [values[index] for index in inputs]",
+      "                    buffers = [values[index] for index in operands]",
       "                    for i in transposed_inputs:",
-      "                        operands[i] = operands[i].t()",
-      "                    kernels[key](*operands, *outputs)",
+      "                        buffers[i] = buffers[i].t()",
+      "                    kernels[key](*buffers, *outputs)",
       "                else:",
-      "                    kernels[key](*(values[index] for index in inputs), *outputs)",
+      "                    kernels[key](*(values[index] for index in operands), *outputs)",
       "                if transposed_outputs:",
       "                    outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))",
       "                return outputs if returns_tuple else outputs[0]"
@@ -1155,11 +1159,12 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 524,
+    "start": 552,
     "lines": [
-      "                    value.record_stream(stream)",
-      "            for guard in self._input_guards:",
-      "                guard.check(values)",
+      "                    if value.device == device:",
+      "                        value.record_stream(stream)",
+      "            if self._input_guards:",
+      "                check_guards(self._input_guards, values)",
       "            for destination, execute, releases in self._execution_plan:",
       "                values[destination] = execute(values, device)",
       "                for slot in releases:",
@@ -1170,7 +1175,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 534,
+    "start": 563,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1326,7 +1331,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 388,
+    "start": 403,
     "lines": [
       "    outer = math.prod(source_shape[:axis])",
       "    inner = math.prod(source_shape[axis + 1:])",

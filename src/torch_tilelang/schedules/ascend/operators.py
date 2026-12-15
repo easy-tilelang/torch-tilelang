@@ -208,7 +208,7 @@ def _reduction_axis(block, source, input_value, source_shape, output_shape):
     if not isinstance(load, tirx.BufferLoad) or not _same(load.buffer, source):
         return None
     axis = next((i for i, index in enumerate(load.indices) if _equal(index, reduction.var)), None)
-    if axis != rank - 1 and not (rank == 3 and axis == 1):
+    if axis != rank - 1 and not (rank >= 3 and axis == rank - 2):
         return None
     squeezed = source_shape[:axis] + source_shape[axis + 1:]
     if output_shape not in (squeezed, (*squeezed[:axis], 1, *squeezed[axis:])):
@@ -238,12 +238,23 @@ def _short_middle_axis(shape):
     return len(shape) == 3 and 2 <= shape[1] <= 8 and shape[2] >= 32
 
 
+def _short_axis_sum(terms, stride):
+    """Match Ascend's pairings for contiguous and strided short reductions."""
+    if len(terms) == 1:
+        return terms[0]
+    if stride == 1:
+        # Combine neighbors first and carry any odd tail to the next level.
+        pairs = [terms[i] + terms[i + 1] if i + 1 < len(terms) else terms[i] for i in range(0, len(terms), 2)]
+        return _short_axis_sum(pairs, stride)
+    return _short_axis_sum(terms[::2], stride) + _short_axis_sum(terms[1::2], stride)
+
+
 def _column_sum(func, config, shape, term, apply_post):
     """Each lane accumulates one column, with adjacent lanes reading adjacent values."""
     from .elementwise import make_simt_kernel
 
-    batch, extent, columns = shape
-    rows = batch * columns
+    extent, columns = shape[-2:]
+    rows = math.prod(shape[:-2]) * columns
     cores, threads = _settings(config, rows)
     cores = min(cores, math.ceil(rows / threads))
     steps = math.ceil(rows / (cores * threads))
@@ -252,24 +263,22 @@ def _column_sum(func, config, shape, term, apply_post):
     step = tirx.Var("step", "int32")
     # extent >= 2, so even the padded output domain fits signed int32.
     row = (step * cores + core) * threads + lane
-    b, col = row // columns, row % columns
-
-    def pairwise(terms):
-        # Build a balanced tree at compile time, like a strided lane reduction.
-        if len(terms) == 1:
-            return terms[0]
-        return pairwise(terms[::2]) + pairwise(terms[1::2])
-
-    total = pairwise([term(b, k, col) for k in range(extent)])
+    batch, col = row // columns, row % columns
+    coords = []
+    for size in reversed(shape[1:-2]):
+        coords.append(batch % size)
+        batch = batch // size
+    prefix = (batch, *reversed(coords))
+    total = _short_axis_sum([term(*prefix, k, col) for k in range(extent)], stride=columns)
     output = func.buffer_map[func.params[-1]]
-    indices = [b, col] if len(output.shape) == 2 else [b, 0, col]
+    indices = [*prefix, col] if len(output.shape) == len(shape) - 1 else [*prefix, 0, col]
     store = tirx.BufferStore(output, apply_post(total), indices)
     loop = tirx.For(step, 0, steps, tirx.ForKind.SERIAL, tirx.IfThenElse(row < rows, store, None))
     return make_simt_kernel(func, loop, core_var=core, thread_var=lane, grid=cores, threads=threads)
 
 
 def try_schedule_reduction(func, config=None):
-    """Schedule a complete last-axis or rank-three middle-axis sum, mean or max.
+    """Schedule last-axis and rank-three middle reductions, plus higher-rank penultimate sums.
 
     Float16 and bfloat16 inputs are accumulated in float32. Max also tracks
     NaNs and all-negative-infinity rows explicitly instead of relying on
@@ -314,6 +323,9 @@ def try_schedule_reduction(func, config=None):
     axis = _reduction_axis(block, source, input_value, source_shape, output_shape)
     if axis is None:
         return None
+    sum_only = len(source_shape) > 3 and axis == len(source_shape) - 2
+    if sum_only and op != "sum":
+        return None
     extent = source_shape[axis]
     scale = 1.0
     scalar = tirx.Var("graph_reduction_result", str(update.buffer.dtype))
@@ -328,6 +340,8 @@ def try_schedule_reduction(func, config=None):
         post = _strip_cast(final.value)
         if _load(post, update.buffer):
             pass
+        elif sum_only:
+            return None
         elif op == "sum" and isinstance(post, tirx.Div) and _load(post.a, update.buffer) and _number(post.b) == extent:
             scale = 1.0 / extent
         elif op == "sum" and isinstance(post, tirx.Mul):
@@ -376,12 +390,12 @@ def try_schedule_reduction(func, config=None):
         # A singleton middle sum/mean preserves -0 and subnormal values.
         # Copy to the result buffer without adding the reduction's +0 seed.
         x = te.placeholder(source_shape, dtype=str(source.dtype), name="input")
-        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
+        y = te.compute(output_shape, lambda *indices: apply_post(x[(*indices[:axis], 0, indices[-1])]), name="singleton_sum")
         return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
 
-    if axis == 1 and op == "sum" and _short_middle_axis(source_shape):
-        def term(b, k, col):
-            return tirx.Cast("float32", source[b, k, col])
+    if (axis == 1 and op == "sum" and _short_middle_axis(source_shape)) or (sum_only and 2 <= extent <= 8):
+        def term(*indices):
+            return tirx.Cast("float32", source[indices])
 
         kernel = _column_sum(normalized, config, source_shape, term, apply_post)
         return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
