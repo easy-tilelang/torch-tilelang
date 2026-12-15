@@ -16,24 +16,32 @@ def _project(x, w):
 
 @pytest.mark.parametrize("op", [_project, lambda x, w: torch.ops.aten.linear.default(x, w)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_batched_linear_view_abi(dtype, op):
-    args = torch.randn(2, 3, 1, 7, dtype=dtype), torch.randn(5, 7, dtype=dtype)
+@pytest.mark.parametrize("shape", [(6, 7), (2, 3, 1, 7)])
+def test_linear_view_abi(dtype, op, shape):
+    args = torch.randn(shape, dtype=dtype), torch.randn(5, 7, dtype=dtype)
     mod = fx_to_relax(torch.fx.symbolic_trace(op), args, matrix_matmul_only=True)
     assert kernel_count(mod) == 1 and "linear_nt" in mod
     attrs = mod["main"].attrs
     assert bool(attrs.get(FP32_MATMUL_ATTR)) == (dtype == torch.float32)
     assert attrs[NPU_AUTOCAST_ATTR] == ("disabled" if dtype == torch.float32 else str(dtype).removeprefix("torch."))
+    outputs = []
 
     def compiler(func, config):
         def project(x, w, out):
             assert x.shape == (6, 7) and x.data_ptr() == args[0].data_ptr()
             assert w.shape == (5, 7) and w.data_ptr() == args[1].data_ptr()
+            if len(shape) == 2:
+                assert x is args[0]
+            outputs.append(out)
             out.copy_(torch.nn.functional.linear(x, w))
 
         return project
 
     runner = build_runner(mod, kernel_compiler=compiler)
-    torch.testing.assert_close(runner(*args), op(*args), check_stride=True)
+    actual = runner(*args)
+    torch.testing.assert_close(actual, op(*args), check_stride=True)
+    if len(shape) == 2:
+        assert actual is outputs[0]
 
 
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])
