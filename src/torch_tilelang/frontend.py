@@ -22,7 +22,7 @@ from .fx_ops import (
     autocast_dtype, example_value, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
     check_fp32_matmul, has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_matrix_op,
     is_plain_module, is_plain_tensor, matmul_args,
-    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_constraint, rms_norm_args,
+    batched_linear_reason, linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_constraint, rms_norm_args,
     reduction_args, rms_norm_argument_reason, softmax_args, tensor_effect_reason, transpose_view_input,
 )
 from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
@@ -326,7 +326,9 @@ class _AscendFXImporter(TorchFXImporter):
         shape = resolve_view_shape(node.args[1], numel)
         if shape is None:
             raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
+        return self._reshape_view(value, shape)
 
+    def _reshape_view(self, value, shape):
         info = relax.TensorStructInfo(shape, value.struct_info.dtype)
         return self.block_builder.emit(relax.op.call_pure_packed(RESHAPE_VIEW_SYMBOL, value, sinfo_args=info))
 
@@ -432,7 +434,14 @@ class _AscendFXImporter(TorchFXImporter):
         # Keep live weights in Torch's [N, K] layout. The Ascend GEMM schedule
         # recognizes W[j, k] and can add a row bias in the same kernel.
         x, weight, bias = (self.env[arg] if arg is not None else None for arg in linear_args(node))
-        if not linear_uses_nt(x.struct_info, weight.struct_info, bias.struct_info if bias is not None else None):
+        leading = ()
+        if x.struct_info.ndim >= 3 and bias is None:
+            reason = batched_linear_reason(x.struct_info, weight.struct_info)
+            if reason:
+                raise UnsupportedGraphError(reason)
+            leading = tuple(map(int, x.struct_info.shape.values[:-1]))
+            x = self._reshape_view(x, (math.prod(leading), int(x.struct_info.shape[-1])))
+        elif not linear_uses_nt(x.struct_info, weight.struct_info, bias.struct_info if bias is not None else None):
             # Round once after adding the bias, before any downstream cast.
             if bias is not None:
                 bias = self._cast_value(bias, "float32")
@@ -444,13 +453,20 @@ class _AscendFXImporter(TorchFXImporter):
 
         def linear_nt(a, w, b=None):
             axis = te.reduce_axis((0, k), name="k")
-            product = te.compute((m, n), lambda i, j: te.sum(a[i, axis] * w[j, axis], axis=axis), name="matmul")
+            product = te.compute(
+                (m, n),
+                lambda i, j: te.sum(a[i, axis].astype("float32") * w[j, axis].astype("float32"), axis=axis),
+                name="matmul",
+            )
+            if a.dtype != "float32":
+                return te.compute((m, n), lambda i, j: product[i, j].astype(a.dtype), name="cast")
             if b is None:
                 return product
             return te.compute((m, n), lambda i, j: product[i, j] + b[j], name="add")
 
         operands = (x, weight) if bias is None else (x, weight, bias)
-        return self.block_builder.emit_te(linear_nt, *operands, primfunc_name_hint="linear_nt")
+        result = self.block_builder.emit_te(linear_nt, *operands, primfunc_name_hint="linear_nt")
+        return self._reshape_view(result, (*leading, n)) if leading else result
 
     def _addmm(self, node):
         spec = AddmmSpec.bind(node)

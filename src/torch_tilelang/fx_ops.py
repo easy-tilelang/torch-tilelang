@@ -269,6 +269,20 @@ def linear_uses_nt(x, weight, bias) -> bool:
     )
 
 
+def batched_linear_reason(x, weight) -> str | None:
+    """Check a bias-free projection with all leading dimensions flattened."""
+    if isinstance(x, torch.Tensor) and not is_plain_reshape_source(x):
+        return "Batched linear requires standard tensor view dispatch"
+    dtype = str(x.dtype).removeprefix("torch.")
+    if weight.ndim != 2 or x.dtype != weight.dtype or dtype not in ("float16", "bfloat16", "float32"):
+        return "Batched linear requires a matching floating point weight matrix"
+    *leading, k = map(int, x.shape)
+    if k == 1:
+        return "Single-product batched linear requires native signed-zero handling"
+    n, width = map(int, weight.shape)
+    return gemm_shape_reason((math.prod(leading), k), (width, n), batched=False)
+
+
 def has_default_matmul_output(node: torch.fx.Node) -> bool:
     return len(node.args) <= 2 and node.kwargs.get("out_dtype") is None and node.kwargs.get("out") is None
 
@@ -390,7 +404,7 @@ def npu_autocast_constraint(node: torch.fx.Node, submodules, dtype: str) -> str 
 
 
 def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) -> str | None:
-    """Matrix lowerings preserve operand dtype. A later cast can hide an implicit conversion."""
+    """Check matrix precision and the validity of any implicit input flattening."""
     name = node.target if node.op == "call_method" else function_name(node.target)
     if name not in _MATRIX_OPS:
         return None
@@ -401,6 +415,11 @@ def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) 
             return "Matrix operands require native Torch autocast"
         if isinstance(value, torch.Tensor) and isinstance(output, torch.Tensor) and value.dtype != output.dtype:
             return "Matrix output dtype differs from the operand dtype"
+    if name == "linear":
+        lhs, rhs, bias = linear_args(node)
+        x, weight = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
+        if bias is None and x is not None and x.ndim >= 3 and weight is not None:
+            return batched_linear_reason(x, weight)
     return None
 
 
@@ -502,9 +521,13 @@ def gemm_dma_inputs(node: torch.fx.Node, placeholders) -> tuple[tuple[int, ...],
         return None
     a, b = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
     rank = 3 if name in ("bmm", "bmm_nt") else 2
-    if a is None or b is None or a.ndim != rank or b.ndim != rank:
+    if a is None or b is None or b.ndim != rank:
         return None
     if a.dtype != b.dtype or a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    if name == "linear" and a.ndim >= 3 and bias is None:
+        return (math.prod(a.shape[:-1]), a.shape[-1]), b.shape, a.dtype.itemsize
+    if a.ndim != rank:
         return None
     if matmul_uses_multiply(name, a.shape, b.shape, a.dtype):
         return None

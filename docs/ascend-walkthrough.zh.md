@@ -338,7 +338,7 @@ assert activated[2, 1].item() == 5
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
-   - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。
+   - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。三维及以上的紧凑无偏置输入 `[...,K]` 与同类型权重 `[N,K]` 在 `K > 1` 时，可用共享存储的视图合并前导维度，直接读取原权重，一次矩阵乘后恢复输出形状 `[...,N]`。支持 FP16、BF16、FP32，沿用矩阵规模、搬运跨度及精度检查。K 为 1 时保留原生执行，避免改变零的符号。[高维线性投影测试](../tests/ascend/test_batched_linear_kernel.py)
    - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。开启融合选优后，若静态紧凑输入均为 FP16 或均为 BF16，拼接后立即转为 FP32，可在同一个内核中按段读取、转换并写回。其他类型组合或额外变换不走此候选。[拼接测试](../tests/ascend/test_concat_cast.py)
    - 张量索引支持三维输入的 `x[:, i, j]`，其中 `i` 和 `j` 是等长的一维整数向量。两种分区策略都将 `x[0]` 这类张量整数索引留给 Torch。直接导入不支持的索引时抛出 `UnsupportedGraphError`。
    - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。按当前 Ascend 求和语义，`include_last_offset=True` 时袋数为偏移数减一，末袋读至索引向量末尾，即使末偏移小于索引总数。CPU eager 在这种情况下可能提前截断。[真机测试](../tests/ascend/test_embedding_bag_execution.py)
