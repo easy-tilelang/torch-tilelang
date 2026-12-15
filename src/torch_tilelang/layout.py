@@ -27,6 +27,11 @@ def compute_device(inputs) -> torch.device | None:
     return next((v.device for v in inputs if isinstance(v, torch.Tensor)), None)
 
 
+def accepts_input_device(value: torch.Tensor, device: torch.device) -> bool:
+    """Only host index and offset tensors may reside off the compute device."""
+    return value.device == device or (value.device.type == "cpu" and value.dtype in (torch.int32, torch.int64))
+
+
 def _is_view_call(expr, symbol) -> bool:
     """Identify the graph executor's explicit storage-sharing instruction."""
     from tvm import relax

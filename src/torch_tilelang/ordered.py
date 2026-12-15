@@ -12,7 +12,7 @@ from .frontend import UnsupportedGraphError
 from .fx_embedding_bag import BAG_SUM_TARGETS
 from .fx_ops import (
     GEMM_NAMES, reshape_contiguous, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args,
-    native_function_reason, softmax_args, transpose_view_input,
+    native_function_reason, reduction_args, softmax_args, transpose_view_input,
 )
 from .layout import LINEAR_NPU_STORAGE_ERROR, has_compact_strides, has_linear_npu_storage, is_dense_transpose
 
@@ -135,7 +135,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
             # Ordered regions admit only explicit dimensions.
             dim = softmax_args(node, submodules[target] if node.op == "call_module" else None).dim
         else:
-            dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
+            try:
+                dim = reduction_args(node).dim
+            except UnsupportedGraphError as error:
+                return str(error)
         if isinstance(dim, (tuple, list)) and len(dim) == 1:
             dim = dim[0]
         if dim is None and x.ndim == 1 and name != "softmax":

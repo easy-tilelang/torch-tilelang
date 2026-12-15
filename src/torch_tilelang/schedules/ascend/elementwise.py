@@ -22,6 +22,47 @@ class ElementwiseScheduleError(ValueError):
     """A valid TIR function is outside the initial injective schedule family."""
 
 
+def _contains(expr, predicate):
+    found = False
+
+    def visit(node):
+        nonlocal found
+        found = found or predicate(node)
+
+    tirx.stmt_functor.post_order_visit(expr, visit)
+    return found
+
+
+def has_predicated_access(func):
+    """Check before inlining can erase predicates on intermediate stores."""
+    return _contains(func.body, lambda node: isinstance(node, (tirx.BufferLoad, tirx.BufferStore)) and node.predicate is not None)
+
+
+def preserve_product_rounding(kernel, expression):
+    """Round FP32 products before addition in both CCE and its SIMT optimizer."""
+    def consumes_product(node):
+        return isinstance(node, (tirx.Add, tirx.Sub)) and str(node.dtype) == "float32" and (
+            isinstance(node.a, tirx.Mul) or isinstance(node.b, tirx.Mul)
+        )
+
+    if _contains(expression, consumes_product):
+        return kernel.with_attr("tilelang_compile_flags", ["-ffp-contract=off", "-mllvm", "-cce-simt-fpmath-combine=false"])
+    return kernel
+
+
+def _subtract(lhs, rhs):
+    # TVM cancels (x + y) - y, y - (x + y), and x - x even for floats.
+    # Bind the producer before subtraction to retain rounding and NaN/Inf.
+    # Select can also expose a cancellation when distributed over subtraction.
+    if str(lhs.dtype) in _FLOAT_DTYPES:
+        value = tirx.Var("sub_operand", lhs.dtype)
+        if isinstance(rhs, (tirx.Add, tirx.Select)):
+            return tirx.Let(value, rhs, tirx.Sub(lhs, value))
+        if isinstance(lhs, (tirx.Add, tirx.Select)) or tirx.analysis.expr_deep_equal(lhs, rhs):
+            return tirx.Let(value, lhs, tirx.Sub(value, rhs))
+    return tirx.Sub(lhs, rhs)
+
+
 @tirx.functor.mutator
 class _LegalizeScalarArithmetic(tirx.PyStmtExprMutator):
     """Keep low-precision operation boundaries and Torch NaN propagation.
@@ -43,7 +84,7 @@ class _LegalizeScalarArithmetic(tirx.PyStmtExprMutator):
         return self._arithmetic(op, tirx.Add)
 
     def visit_sub_(self, op):
-        return self._arithmetic(op, tirx.Sub)
+        return self._arithmetic(op, _subtract)
 
     def visit_mul_(self, op):
         return self._arithmetic(op, tirx.Mul)
@@ -159,6 +200,8 @@ def _validate_unscheduled_structure(func: tirx.PrimFunc, output: tirx.Buffer) ->
     output. Check each realization against its enclosing loop domains rather
     than dropping the original control flow and silently filling missing data.
     """
+    if has_predicated_access(func):
+        raise ElementwiseScheduleError("Predicated buffer accesses require a different schedule")
     parameters = set(func.buffer_map.values())
     domains = {}
     output_writers = 0
@@ -473,6 +516,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     inputs = [inlined.buffer_map[param] for param in inlined.params[:-1]]
     coordinates, expression = _scalar_output(inlined, output)
     _validate_scalar(expression, coordinates, shape, inputs)
+    inlined = preserve_product_rounding(inlined, expression)
     expression = legalize_scalar_arithmetic(expression)
 
     tile_size = int(getattr(config, "tile_size", 1024))

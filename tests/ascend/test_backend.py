@@ -1450,3 +1450,22 @@ def test_indexed_dot_live_repeated_and_negative_indices():
     i.fill_(-1)
     j.fill_(0)
     torch.testing.assert_close(runner(x, y, i, j), gm(x, y, i, j), rtol=1e-4, atol=1e-5)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("sample_device", ["cpu", "npu"])
+def test_direct_runner_rechecks_npu_autocast(target, execution_backend, sample_device):
+    config = _config(target, execution_backend)
+    x = torch.tensor([[1.0, 2**-8], [1.0, 2**-9]], dtype=torch.bfloat16, device="npu")
+    gm = torch.fx.symbolic_trace(lambda x: x.sum(1))
+    runner = build_runner(fx_to_relax(gm, (x.to(sample_device),)), config)
+    torch.testing.assert_close(runner(x), gm(x))
+    with torch.autocast("npu", dtype=torch.bfloat16):
+        assert gm(x).dtype == torch.float32
+        with pytest.raises(UnsupportedGraphError, match="autocast"):
+            runner(x)
+        explicit = torch.fx.symbolic_trace(lambda x: x.sum(1, dtype=torch.bfloat16))
+        fixed = build_runner(fx_to_relax(explicit, (x.to(sample_device),)), config)
+        torch.testing.assert_close(fixed(x), explicit(x))
+    torch.testing.assert_close(runner(x), gm(x))

@@ -13,6 +13,25 @@ from tests.ascend.test_backend import _capture_backend, _config
 
 
 @tilelang.testing.requires_ascend
+def test_host_index_outputs_preserve_identity_and_storage():
+    def gather(x, i, j):
+        return x[:, i, j], i, i.reshape(-1)
+
+    x = torch.arange(24, device="npu", dtype=torch.float32).view(2, 3, 4)
+    i, j = torch.tensor([0, 2]), torch.tensor([0, -1])
+    args = x, i, j
+    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(gather), args), _config("ascend", "tvm_ffi"))
+    for first in (0, 1):
+        expected = gather(*args)
+        actual = runner(*args)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        _, original, view = actual
+        assert original is i and view is not i and view.data_ptr() == i.data_ptr()
+        view[0] = first + 1
+        assert i[0] == first + 1
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("fusion", ["off", "profile"])
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])
 def test_cached_gather_wraps_negative_indices(fusion, policy):
@@ -90,3 +109,27 @@ def test_invalid_first_call_does_not_poison_cached_gather():
     (report,) = reports
     (part,) = report.partitions
     assert part.compiled and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_cached_zero_beta_keeps_gather_errors_without_launching_gather(policy):
+    def model(x, i, j, a, b):
+        return torch.addmm(x[:, i, j], a, b, beta=0)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    args = (torch.ones(3, 4, 5, device="npu"), torch.tensor([1, 2, 3], device="npu"),
+            torch.tensor([1, 2, 3], device="npu"), torch.eye(3, device="npu"), torch.eye(3, device="npu"))
+    with torch.inference_mode():
+        torch.testing.assert_close(compiled(*args), model(*args))
+        (report,) = reports
+        (part,) = report.partitions
+        assert part.kernel_count == 1 and not report.native_nodes and not part.fallback_calls
+        args[1][1] = 4
+        with pytest.raises(IndexError):
+            compiled(*args)
+        args[1][1] = 0
+        torch.testing.assert_close(compiled(*args), model(*args))
+        assert part.compiled_calls == 3

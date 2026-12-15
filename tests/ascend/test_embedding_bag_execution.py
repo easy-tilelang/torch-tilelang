@@ -5,7 +5,29 @@ import torch
 
 import tilelang.testing
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _capture_backend, _config
+from tests.ascend.test_backend import _BACKENDS, _capture_backend, _config
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution", _BACKENDS)
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_last_bag_follows_live_ascend_offsets(target, execution, policy):
+    def model(i, o, w):
+        return torch.nn.functional.embedding_bag(i, w, o, mode="sum", include_last_offset=True)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config(target, execution, partition_policy=policy))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    i = torch.arange(4, device="npu")
+    o = torch.tensor([0, 2, 4], device="npu")
+    w = torch.arange(64, dtype=torch.float32, device="npu").reshape(4, 16)
+    with torch.inference_mode():
+        for end in (4, 3, 2, 4):
+            o[-1] = end
+            torch.testing.assert_close(compiled(i, o, w), model(i, o, w), rtol=0, atol=0)
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 4 and not part.fallback_calls
 
 
 @tilelang.testing.requires_ascend
@@ -27,6 +49,7 @@ def test_aten_primary_with_keyword_last_offset_uses_one_kernel(policy, fusion):
             torch.testing.assert_close(compiled(w, i, o), expected, rtol=1e-4, atol=1e-5)
             w.add_(1)
             o[1] = 1
+            o[-1] = 3
     (report,) = reports
     (part,) = report.partitions
     assert not report.native_nodes and not part.fallback_calls

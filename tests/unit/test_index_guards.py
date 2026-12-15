@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.fusion import validate_runner
+from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from torch_tilelang.fx_ops import bmm_nt, reshape_contiguous
 
 
@@ -91,6 +91,30 @@ def test_shared_index_must_fit_both_axes():
     assert not launches
 
 
+def test_host_views_and_kernel_operands_use_distinct_slots():
+    # A meta tensor models the compute device without requiring hardware.
+    gm = torch.fx.symbolic_trace(lambda x, i, j: (x[:, i, j], x[:, j, i], i, i.view(-1)))
+    x = torch.empty((2, 3, 4), device="meta")
+    i, j = torch.tensor([0, 1], dtype=torch.int32), torch.tensor([2, -1])
+    launches = []
+
+    def kernel(data, rows, cols, out):
+        assert rows.device == cols.device == data.device == out.device == x.device
+        launches.append((rows, cols))
+
+    runner = build_runner(fx_to_relax(gm, (x, i, j)), kernel_compiler=lambda *_: kernel)
+    _, _, original, view = runner(x, i, j)
+    assert original is i and view is not i and view.data_ptr() == i.data_ptr()
+    assert launches[0][0] is launches[1][1] and launches[0][1] is launches[1][0]
+    view[0] = 3
+    with pytest.raises(IndexError):
+        runner(x, i, j)
+    assert len(launches) == 2
+    view[0] = 1
+    runner(x, i, j)
+    assert launches[0][0] is not launches[2][0]
+
+
 def test_shared_kernel_checks_each_call_site():
     gm = torch.fx.symbolic_trace(lambda x, i, j, k: (x[:, i, j], x[:, i, k]))
     args = (torch.randn(2, 3, 5), torch.tensor([0, 1]), torch.tensor([0, 2]), torch.tensor([1, 3]))
@@ -121,6 +145,51 @@ def test_intermediate_index_checked_after_reshape():
     with pytest.raises(IndexError, match="dimension 1"):
         validate_runner(runner, lambda *_: pytest.fail("Invalid index reached reference"), args)
     assert not launches
+
+
+@pytest.mark.parametrize("consumer", ["addmm", "to", "type_as"])
+def test_dead_gather_keeps_input_checks_through_fusion(consumer):
+    from tests.unit.test_runtime import _cpu_kernel_compiler
+
+    def model(x, i, j, a, b):
+        value = x[:, i.reshape(-1), j]
+        if consumer == "addmm":
+            return torch.addmm(value, a, b, beta=0)
+        return a.half().to(value).relu() if consumer == "to" else a.half().type_as(value).relu()
+
+    gm = torch.fx.symbolic_trace(model)
+    args = (torch.full((3, 4, 5), torch.nan), torch.tensor([[1, 2, 3]]), torch.tensor([0, -1, 4]), torch.eye(3), torch.eye(3))
+    mod = fx_to_relax(gm, args)
+    assert "getitem" not in mod
+    runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+    torch.testing.assert_close(runner(*args), gm(*args))
+    candidate = build_runner(make_fusion_candidate(mod), kernel_compiler=lambda *_: lambda *_: pytest.fail("Reached kernel"))
+    for index, bad in ((args[1][0], 4), (args[2], -6)):
+        index[1] = bad
+        for plan in (runner, candidate):
+            with pytest.raises(IndexError):
+                validate_runner(plan, lambda *_: pytest.fail("Reached reference"), args)
+        index[1] = -1
+        torch.testing.assert_close(runner(*args), gm(*args))
+
+
+@pytest.mark.parametrize("bag_first", [True, False])
+@pytest.mark.parametrize("bag_live", [True, False])
+def test_dead_and_live_accesses_check_inputs_in_source_order(bag_first, bag_live):
+    def model(x, i, j, table, rows, offsets):
+        if bag_first:
+            bag = torch.nn.functional.embedding_bag(rows, table, offsets, mode="sum")
+        gathered = x[:, i, j]
+        if not bag_first:
+            bag = torch.nn.functional.embedding_bag(rows, table, offsets, mode="sum")
+        return bag.type_as(gathered) if bag_live else gathered.type_as(bag)
+
+    args = (torch.randn(2, 3, 4), torch.tensor([3]), torch.tensor([1]), torch.randn(2, 4), torch.tensor([-1]), torch.tensor([0]))
+    mod = fx_to_relax(torch.fx.symbolic_trace(model), args)
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda *_: pytest.fail("Reached kernel"))
+    assert runner.kernel_count == 1
+    with pytest.raises(RuntimeError if bag_first else IndexError):
+        runner(*args)
 
 
 @pytest.mark.parametrize("i", [torch.tensor([0.0, 1.0]), torch.tensor([0]), torch.tensor([[0, 1]])])

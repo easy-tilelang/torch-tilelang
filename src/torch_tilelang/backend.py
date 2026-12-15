@@ -7,7 +7,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import logging
 import operator
-import inspect
 import threading
 
 import torch
@@ -26,7 +25,7 @@ from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, autocast_dtype, example_value,
     function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    reshape_contiguous, rms_norm_argument_reason, transpose_view_input,
+    reshape_contiguous, rms_norm_argument_reason, tensor_effect_reason, transpose_view_input,
 )
 from .fx_reference import PartitionSources
 from .fx_views import bmm_transpose_operands, is_reshape_call, materialize_views, reshape_view_args, rewrite_bmm_transposes
@@ -65,27 +64,6 @@ class GraphReport:
 
 _METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
 _MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
-_ALIAS_METHODS = frozenset(
-    {"flatten", "transpose", "permute", "expand", "as_strided", "detach", "contiguous", "narrow", "select"}
-)
-_INPLACE_OPERATORS = frozenset(
-    {
-        operator.iadd,
-        operator.isub,
-        operator.imul,
-        operator.itruediv,
-        operator.ifloordiv,
-        operator.imod,
-        operator.ipow,
-        operator.iand,
-        operator.ior,
-        operator.ixor,
-        operator.ilshift,
-        operator.irshift,
-        operator.imatmul,
-        operator.setitem,
-    }
-)
 _PURE_TORCH_BOUNDARIES = frozenset({
     torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu, torch.addmm,
     torch.rms_norm, torch.nn.functional.rms_norm,
@@ -138,10 +116,10 @@ def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
                 return True
             proven_views.add(node)
             continue
+        if node.op in ("call_method", "call_function") and tensor_effect_reason(node) is not None:
+            return True
         if node.op == "call_method":
             name = str(node.target)
-            if (name.endswith("_") and not name.startswith("__")) or name in _ALIAS_METHODS or name == "__setitem__":
-                return True
             if name not in _METHOD_NAMES and name not in _PURE_METHOD_BOUNDARIES:
                 return True
         elif node.op == "call_module":
@@ -169,19 +147,6 @@ def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
                 if random_tag is not None and random_tag in getattr(target, "tags", ()):
                     return True
             name = function_name(target)
-            if (name.endswith("_") and not name.startswith("__")) or node.kwargs.get("out") is not None:
-                return True
-            if target in _INPLACE_OPERATORS:
-                return True
-            if node.kwargs.get("inplace", False):
-                return True
-            try:
-                bound = inspect.signature(target).bind_partial(*node.args, **node.kwargs)
-            except (TypeError, ValueError):
-                pass
-            else:
-                if bound.arguments.get("inplace", False):
-                    return True
             module = getattr(target, "__module__", "")
             if schema is None and not module.startswith(("torch", "_operator", "operator", "math")):
                 return True
@@ -264,7 +229,7 @@ class _SupportedOperators(OperatorSupportBase):
             module = submodules[node.target]
             if type(module) is torch.nn.GELU:
                 return is_plain_module(module, torch.nn.GELU) and gelu_partition_reason(node, self.placeholders, module) is None
-            return is_plain_module(module, *_MODULE_TYPES)
+            return is_plain_module(module, *_MODULE_TYPES) and not getattr(module, "inplace", False)
         if node.op != "call_function":
             return False
         if _is_dtype_query(node):
@@ -451,6 +416,39 @@ def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
         gm.recompile()
 
 
+def _module_options(module):
+    """Only options baked into the partition, leaving live tensor reads alone."""
+    if not is_plain_module(module, *_MODULE_TYPES, torch.nn.GELU, torch.nn.RMSNorm):
+        return None
+    if type(module) is torch.nn.ReLU:
+        return (module.inplace,)
+    if type(module) is torch.nn.Softmax:
+        return (module.dim,)
+    if type(module) is torch.nn.GELU:
+        return (module.approximate,)
+    return (tuple(module.normalized_shape), module.eps, module.weight is not None)
+
+
+def _manual_graph_guard(gm):
+    # A manually supplied GraphModule has no Dynamo guards. GraphModule's
+    # structural copy retains the original objects, not subsequent rebindings.
+    bindings = []
+    for target in dict.fromkeys(n.target for n in gm.graph.nodes if n.op in ("get_attr", "call_module")):
+        read = operator.attrgetter(target)
+        original = read(gm)
+        bindings.append((read, original, _module_options(original)))
+
+    def changed():
+        if _has_forward_hooks(gm):
+            return "Graph contains forward hooks"
+        for read, original, options in bindings:
+            if read(gm) is not original or _module_options(original) != options:
+                return "FX graph binding or module options changed"
+        return None
+
+    return changed
+
+
 def make_backend(config: GraphConfig | None = None) -> Callable:
     """Create a Dynamo backend with an immutable compilation configuration."""
     def backend(gm: fx.GraphModule, example_inputs, **kwargs):
@@ -577,12 +575,15 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 status.targets = tuple(map(target_name, ops))
             partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))
 
+        guard = _manual_graph_guard(gm) if original is gm else None
+
         def run(*args):
-            # A global hook can also be registered after this graph was cached.
-            if has_global_forward_hooks():
+            # Check before any partition or native effect runs.
+            reason = guard() if guard is not None else ("Graph contains global forward hooks" if has_global_forward_hooks() else None)
+            if reason:
                 if local_config.strict:
-                    raise UnsupportedGraphError("Graph execution with global forward hooks requires Torch")
-                report.fallback_reason = "Graph contains global forward hooks"
+                    raise UnsupportedGraphError(reason)
+                report.fallback_reason = reason
                 return original(*args)
             report.fallback_reason = None
             return partitioned(*args)

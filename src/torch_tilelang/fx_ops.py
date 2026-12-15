@@ -52,6 +52,41 @@ FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | BAG_NAMES | {
     "reshape_contiguous",
 }
 
+# The generic FX converters may turn a view into a copy, or remove a
+# required copy. Explicit view instructions have separate storage proofs.
+_UNSUPPORTED_STORAGE_OPS = frozenset({
+    "as_strided", "broadcast_to", "chunk", "clone", "contiguous", "detach", "expand", "expand_as",
+    "flatten", "meshgrid", "narrow", "permute", "select", "split", "squeeze", "unbind", "unsqueeze",
+})
+_INPLACE_OPERATORS = frozenset({
+    operator.iadd, operator.isub, operator.imul, operator.itruediv, operator.ifloordiv, operator.imod,
+    operator.ipow, operator.iand, operator.ior, operator.ixor, operator.ilshift, operator.irshift,
+    operator.imatmul, operator.setitem,
+})
+
+
+def tensor_effect_reason(node: torch.fx.Node) -> str | None:
+    """Reject unmodeled storage effects before dispatch by function or method name."""
+    target = node.target
+    name = target if node.op == "call_method" else function_name(target)
+    if node.kwargs.get("out") is not None:
+        return "explicit output buffer"
+    if name in _UNSUPPORTED_STORAGE_OPS:
+        return f"Unsupported tensor layout or storage semantics for {name}"
+    if (name.endswith("_") and not name.startswith("__")) or name == "__setitem__" or target in _INPLACE_OPERATORS:
+        return "native in-place operation"
+    if node.kwargs.get("inplace", False) is not False:
+        return "native in-place operation"
+    if inspect.isfunction(target):
+        try:
+            bound = inspect.signature(target).bind_partial(*node.args, **node.kwargs)
+        except (TypeError, ValueError):
+            pass
+        else:
+            if bound.arguments.get("inplace", False) is not False:
+                return "native in-place operation"
+    return None
+
 
 def reshape_contiguous(x, shape, *, require_view=False):
     """Shared-storage marker with the original Torch behavior on fallback."""
@@ -118,6 +153,45 @@ _FRESH_ELEMENTWISE = frozenset({
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
 
 
+class ReductionArgs(NamedTuple):
+    input: torch.fx.Node
+    dim: int | tuple[int, ...] | None
+    keepdim: bool
+    dtype: torch.dtype | None
+
+
+def reduction_args(node: torch.fx.Node) -> ReductionArgs:
+    """Bind sum, mean and amax once for partitioning and lowering."""
+    aten = isinstance(node.target, torch._ops.OpOverload)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    operand = "self" if aten else "input"
+    names = (operand, "dim", "keepdim")
+    if aten and name != "amax" and node.target._overloadname == "default":
+        names = (operand,)
+    args = dict(zip(names, node.args))
+    aliases = {} if aten else {"axis": "dim", "keepdims": "keepdim"}
+    for key, value in node.kwargs.items():
+        key = aliases.get(key, key)
+        if key == "out" and value is None and not aten and node.op == "call_function":
+            continue
+        if key in args or (key not in names and not (key == "dtype" and name != "amax")):
+            raise UnsupportedGraphError(f"Invalid or repeated {name} argument {key}")
+        args[key] = value
+    if len(node.args) > len(names) or not isinstance(args.get(operand), torch.fx.Node):
+        raise UnsupportedGraphError(f"Invalid {name} operands")
+    if name != "amax" and "dim" not in args and ("keepdim" in args or (aten and len(names) > 1)):
+        raise UnsupportedGraphError(f"{name} requires an explicit dim for this overload")
+    dim, keepdim, dtype = args.get("dim"), args.get("keepdim", False), args.get("dtype")
+    if isinstance(dim, (tuple, list)):
+        # Unlike Relax, Torch reduces all axes for an empty dimension list.
+        dim = tuple(dim) or None
+    if dim is not None and not all(type(d) is int for d in (dim if isinstance(dim, tuple) else (dim,))):
+        raise UnsupportedGraphError(f"{name} requires static integer dimensions")
+    if type(keepdim) is not bool or (dtype is not None and not isinstance(dtype, torch.dtype)):
+        raise UnsupportedGraphError(f"{name} requires static keepdim and dtype")
+    return ReductionArgs(args[operand], dim, keepdim, dtype)
+
+
 class SoftmaxArgs(NamedTuple):
     input: torch.fx.Node
     dim: int | torch.fx.Node | None
@@ -136,8 +210,10 @@ def softmax_args(node: torch.fx.Node, module: torch.nn.Softmax | None = None) ->
     tensor = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
     if module is not None:
         return SoftmaxArgs(tensor, module.dim, None)
-    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
     functional = node.target is torch.nn.functional.softmax
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    if node.target is torch.softmax or node.op == "call_method":
+        dim = node.kwargs.get("axis", dim)
     # F.softmax has an extra _stacklevel argument between dim and dtype.
     dtype_index = 3 if functional else 2
     dtype = node.args[dtype_index] if len(node.args) > dtype_index else node.kwargs.get("dtype")
@@ -242,7 +318,7 @@ def has_global_forward_hooks() -> bool:
 
 def is_plain_module(module, *module_types) -> bool:
     return (
-        type(module) in module_types
+        (not module_types or type(module) in module_types)
         and "forward" not in vars(module)
         and module._compiled_call_impl is None
         and not has_global_forward_hooks()
@@ -264,16 +340,20 @@ def autocast_dtype(device: torch.device | None) -> torch.dtype | None:
     return None
 
 
-def npu_autocast_requires_fp32(node: torch.fx.Node, submodules) -> bool:
-    """NPU autocast policies for low-precision results, including unannotated FX graphs."""
-    if node.op == "call_module":
-        return isinstance(submodules[node.target], torch.nn.Softmax)
+def npu_autocast_constraint(node: torch.fx.Node, submodules, dtype: str) -> str | None:
+    """Return the compatible AMP dtype, 'disabled', or None for an unrestricted result."""
+    module = submodules[node.target] if node.op == "call_module" else None
     name = node.target if node.op == "call_method" else function_name(node.target)
-    if name == "softmax":
-        return softmax_args(node).dtype is None
-    if name == "sum":
-        return node.kwargs.get("dtype") is None
-    return name in ("exp", "rsqrt", "square", "pow", "__pow__")
+    if name in _MATRIX_OPS or isinstance(module, torch.nn.Linear):
+        return dtype if dtype in ("float16", "bfloat16") else "disabled"
+    if dtype in ("float16", "bfloat16") and (
+        isinstance(module, torch.nn.Softmax)
+        or (name == "softmax" and softmax_args(node).dtype is None)
+        or (name == "sum" and node.kwargs.get("dtype") is None)
+        or name in ("exp", "rsqrt", "square", "pow", "__pow__")
+    ):
+        return "disabled"
+    return None
 
 
 def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) -> str | None:
@@ -462,10 +542,6 @@ def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:
         return node.target in _FRESH_ELEMENTWISE
     if node.op != "call_function" or function_name(node.target) not in _FRESH_ELEMENTWISE:
         return False
-    if node.target is torch.nn.functional.relu:
-        inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
-        if inplace is not False:
-            return False
     return native_function_reason(node) is None
 
 
@@ -493,6 +569,10 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
+    if reason := tensor_effect_reason(node):
+        return reason
+    if target is getattr and len(node.args) == 2 and node.args[1] in ("dtype", "shape"):
+        return None
     if target is operator.getitem:
         return getitem_reason(node)
     if transpose_view_input(node) is not None:
@@ -519,10 +599,6 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             return "native ATen overload outside the TileLang capability set"
     elif isinstance(target, torch._ops.OpOverloadPacket):
         return "native operator without an explicit overload"
-    elif target is torch.nn.functional.silu:
-        inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
-        if inplace is not False:
-            return "native in-place SiLU"
     elif (
         target is not pow
         and target is not torch._C._nn.linear

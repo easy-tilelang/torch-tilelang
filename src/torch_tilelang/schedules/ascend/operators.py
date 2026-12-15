@@ -13,6 +13,7 @@ from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
 from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
+from .elementwise import has_predicated_access
 from .schedule import UnsupportedScheduleError
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
@@ -140,7 +141,7 @@ def _prepare(func):
     if any(_shape(func.buffer_map[param]) is None for param in func.params):
         return None
     output = func.buffer_map[func.params[-1]]
-    if not _complete_regions(func, output):
+    if not _complete_regions(func, output) or has_predicated_access(func):
         return None
     blocks = [block for block in _nodes(func.body, tirx.SBlock) if block.iter_vars]
     reductions = [block for block in blocks if any(it.iter_type == tirx.IterVar.CommReduce for it in block.iter_vars)]

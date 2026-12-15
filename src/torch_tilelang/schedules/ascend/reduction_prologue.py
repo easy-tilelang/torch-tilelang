@@ -6,6 +6,7 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import tirx
 
+from .elementwise import preserve_product_rounding
 from .operators import _column_sum, _equal, _finish, _nodes, _prepare, _settings, _shape, _short_middle_axis
 
 
@@ -91,10 +92,7 @@ def _broadcast_weighted_sum(func, block, config):
 
         if _matches_sum(block, [values, weights, output], extent, expression):
             kernel = _column_sum(func, config, shape, term, lambda x: x)
-            # Eager rounds each FP32 product before summation. Both the CCE
-            # frontend and its SIMT optimizer can contract the multiply-add.
-            kernel = kernel.with_attr("tilelang_compile_flags", ["-ffp-contract=off", "-mllvm", "-cce-simt-fpmath-combine=false"])
-            return _finish(kernel, func, "fused_middle_axis_weighted_sum")
+            return _finish(preserve_product_rounding(kernel, block.body.value), func, "fused_middle_axis_weighted_sum")
     return None
 
 
@@ -104,9 +102,6 @@ def try_schedule_reduction_prologue(func, config=None):
         return None
     output = func.buffer_map[func.params[-1]]
     if len(output.shape) not in (2, 3) or str(output.dtype) != "float32":
-        return None
-    # compute_inline can erase a predicate on an intermediate store.
-    if any(stmt.predicate is not None for stmt in _nodes(func.body, (tirx.BufferLoad, tirx.BufferStore))):
         return None
     prepared = _prepare(func)
     if prepared is None:
@@ -181,7 +176,7 @@ def try_schedule_reduction_prologue(func, config=None):
     kernel = tirx.PrimFunc(
         [*inputs, *weighted_sum.params], weighted_sum.body, weighted_sum.ret_type, buffer_map, weighted_sum.attrs
     )
-    return _finish(kernel, func, rule)
+    return _finish(preserve_product_rounding(kernel, reduction.body.value), func, rule)
 
 
 def _prologue_buffers(func, block):

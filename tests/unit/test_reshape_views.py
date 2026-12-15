@@ -116,6 +116,38 @@ def test_other_storage_contracts_stay_native(fn):
         fx_to_relax(gm, (x,))
 
 
+@pytest.mark.parametrize("fn", [
+    pytest.param(lambda x: x.clone(), id="method-copy"),
+    pytest.param(lambda x: torch.clone(x), id="function-copy"),
+    pytest.param(lambda x: x.flatten(), id="method-flatten"),
+    pytest.param(lambda x: torch.flatten(x), id="function-flatten"),
+    pytest.param(torch.nn.Sequential(torch.nn.Flatten(0)), id="module-flatten"),
+    pytest.param(lambda x: x.permute(1, 0), id="method-permute"),
+    pytest.param(lambda x: torch.permute(x, (1, 0)), id="function-permute"),
+    pytest.param(lambda x: x.unsqueeze(0), id="unsqueeze"),
+    pytest.param(lambda x: x.transpose(0, 0), id="identity-transpose"),
+    pytest.param(lambda x: x.fill_(4), id="method-write"),
+])
+def test_direct_import_declines_unmodeled_storage_effects(fn):
+    x = _data()
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(torch.fx.symbolic_trace(fn), (x,))
+    torch.testing.assert_close(x, _data())
+
+
+def test_direct_import_does_not_expose_a_materialized_bmm_operand():
+    x, y = torch.randn(2, 3, 4), torch.randn(2, 5, 4)
+    product = torch.fx.symbolic_trace(lambda x, y: torch.bmm(x, y.transpose(1, 2)))
+    fx_to_relax(product, (x, y))
+
+    def expose(x, y):
+        view = y.transpose(1, 2)
+        return torch.bmm(x, view), view
+
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(torch.fx.symbolic_trace(expose), (x, y))
+
+
 def test_unsafe_view_preserves_separate_version_counter(monkeypatch):
     def model(x):
         return aten._unsafe_view.default(x, [2, 3]), torch.relu(x)

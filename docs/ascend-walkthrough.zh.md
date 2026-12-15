@@ -257,7 +257,9 @@ print([node.target for node in report.native_nodes])
 print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.partitions])
 ```
 
-本例应看到一个 `sin` 原生节点，以及按执行顺序计数的两个分区 `[(2, 1, 0), (1, 1, 0)]`。若直接向 `make_backend` 提供已有 FX 图，应在建图前注册模块级 hook。后来替换根模块上的 buffer，或在分区编译后新加局部 hook 时，需要从更新后的 FX 模块重新构造运行器，旧运行器可能继续读取原 buffer 或跳过新 hook。
+本例应看到一个 `sin` 原生节点，以及按执行顺序计数的两个分区 `[(2, 1, 0), (1, 1, 0)]`。
+
+直接向 `make_backend` 提供已有 FX 图时，运行器在执行前核对图引用的属性、子模块、已折入图中的选项和前向 hook。原位更新 buffer 的值时仍可复用计划。替换根模块的 buffer、修改 ReLU 的 `inplace` 或新加局部 hook 时，默认执行当前原图，严格模式抛出 `UnsupportedGraphError`。还原这些状态后可以继续复用。要按新状态编译或更改 FX 图结构，需重新构造运行器。[状态回归测试](../tests/unit/test_fx_state.py)
 
 回到第 3 节的主示例，`add → relu → mul` 三节点全部受支持且相邻，形成 **1 个分区**。
 
@@ -279,7 +281,7 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 - 输入列表非空，每个输入都是张量，各维为正的静态整数。启用梯度时，输入不能要求梯度。
 - 浮点输入支持 `float16`、`bfloat16` 和 `float32`，须在同一 NPU 上。离线转换允许使用 CPU 或 Meta 样例。
 - 对 `linear`、`mm`、`matmul`、`bmm` 和 `addmm`，若 FX 记录的输出类型与操作数不同，后端将该运算留给 Torch。例如在 BF16 autocast 下，FP32 的 `F.linear(x, w) + residual` 需要先舍入操作数及线性层结果，再与 FP32 残差相加。即使最终输出为 FP32，也要保留这些舍入。直接调用 `fx_to_relax` 时，若需要隐式转换或在 autocast 下无法确认操作数类型，导入会抛出 `UnsupportedGraphError`。[精度准入测试](../tests/unit/test_gemm_precision.py)
-- 成对索引和 EmbeddingBag 的索引、偏移向量可用 `int32` 或 `int64`。`TorchGraphRunner` 会在执行前将主机上的整数向量复制到计算设备。整数输入的支持范围由算子决定。
+- 成对索引和 EmbeddingBag 的索引、偏移向量可用 `int32` 或 `int64`。`TorchGraphRunner` 在内核读取时才将主机向量复制到计算设备。同一次调用内复用该副本，图若同时返回原向量或其视图，仍保留 CPU 设备和共享存储关系。
 - 直接传给内核的 NPU 张量须按逻辑轴顺序线性存储。默认配置会把使用 `FRACTAL_NZ` 权重的矩阵乘交回 Torch。
 - 输入不能带有延迟取负标记。常规输入须连续。读取非零偏移切片或标准二维转置的分区，其他输入也须采用标准连续步幅或该分区支持的转置步幅。标准连续步幅的检查包含长度为 1 的维度。
 
@@ -338,22 +340,24 @@ assert activated[2, 1].item() == 5
    - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。
    - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。
    - 张量索引支持三维输入的 `x[:, i, j]`，其中 `i` 和 `j` 是等长的一维整数向量。两种分区策略都将 `x[0]` 这类张量整数索引留给 Torch。直接导入不支持的索引时抛出 `UnsupportedGraphError`。
-   - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。调用方须保证索引在表内，偏移从零开始、非递减且不超过索引总数。
+   - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。按当前 Ascend 求和语义，`include_last_offset=True` 时袋数为偏移数减一，末袋读至索引向量末尾，即使末偏移小于索引总数。CPU eager 在这种情况下可能提前截断。[真机测试](../tests/ascend/test_embedding_bag_execution.py)
    - `torch.addmm`、`Tensor.addmm` 和 `aten.addmm.default` 使用相同的参数规则。矩阵与可广播的偏置均为 FP32、`alpha=1`、`beta` 为 0 或 1 时，后端可将其转换为矩阵乘和可选的偏置加法。`beta=0` 时仍校验偏置形状和类型，但不读取其数值，避免传播 NaN。
    - `addmm` 的其他缩放、显式输出类型和写入输出缓冲区的调用由 PyTorch 执行。`alpha=0, beta=1` 时必须广播并返回独立结果，直接返回偏置会导致后续原位写污染输入。较小的非零系数在 Ascend 原生操作与分步乘法中也可能产生不同结果。直接调用 `fx_to_relax` 遇到这些调用会抛出 `UnsupportedGraphError`。
    - 对 `torch.bmm(x, y.transpose(1, 2))` 及等价的 `transpose(-1, -2)` 写法，若连续的三维右操作数只在紧随其后的 BMM 中使用该转置，且收缩维度大于 1，后端可将最后两维的转置折入 `bmm_nt`。该内核直接读取 `y[b, j, k]`，无需转置拷贝。分区报告保留被折叠的 FX 节点。
    - 对普通 `view` 和 `reshape`，后端按实际重载和参数绑定判断能否共享存储。输入连续、存储偏移为零且类型、元素数不变时，运行器只更新形状。每次重新编译都按当前输入解析 `-1`。回退时，`view` 仍要求布局兼容，`reshape` 必要时可以复制。
    - `view_copy` 要求独立存储，`out=` 要写入指定缓冲区，`view(dtype)` 重新解释类型，`_unsafe_view` 与源张量使用不同的版本计数器。这些调用由 PyTorch 执行。直接调用 `fx_to_relax` 时，不支持的存储语义会触发 `UnsupportedGraphError`。
-   - `sum/mean/amax/softmax`：fp32 归约与数值稳定 softmax；
+   - `sum/mean/amax` 采用 FP32 归约。分区和导入共用[参数绑定](../src/torch_tilelang/fx_ops.py)，Python 函数和张量方法接受 `axis`、`keepdims` 别名，空维度列表表示归约所有轴。ATen 按所选重载绑定。`torch.softmax` 和 `Tensor.softmax` 也可用 `axis` 指定归一化轴。
    - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，CPU 注入的参考运行器会在执行内核前拒绝这类图，原生后端只执行 NPU 输入。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；
    - `to/float/half/bfloat16/type_as`：仅 dtype 转换，不做布局/设备变更。
-3. 检查显式 ATen 重载，为受支持的重载登记转换器。直接调用公开的 `fx_to_relax` 时，需先确认自定义函数目标。当前底层导入器可能把名为 `neg` 的自定义 Python 函数当作取负算子。
-4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。导入器逐个核对 FX 中有类型信息的张量运算与对应 Relax 结果的类型。类型不符时，默认配置让整个分区回退到 Torch。直接导入或开启严格模式时会抛出 `UnsupportedGraphError`。
+3. 核对函数身份和显式 ATen 重载，为受支持的重载登记转换器。直接调用 `fx_to_relax` 会拒绝与内置算子同名的外部函数、原位写入，以及无法保留复制或共享存储语义的 `clone`、`flatten`、`permute` 等调用。
+   - 模块须使用标准 `forward`。依赖训练态随机采样的 Dropout 和会更新运行统计量的归一化模块不能直接导入。非原位 Dropout 在评估模式且概率为合法静态值时保留输入对象。
+4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。导入器逐个核对有 FX 元数据的张量运算与对应 Relax 结果的类型和静态形状。按新输入形状重新特化时跳过已过期的形状信息。检查失败时，默认配置让分区回退到 Torch。直接导入或开启严格模式时会抛出 `UnsupportedGraphError`。
    - 例如，NPU autocast 下的 BF16 输入执行 `x.sum(1).view(-1).float()` 时，求和应返回 FP32。若中间结果已舍入为 BF16，末尾的 `.float()` 无法恢复精度。即使预热输入全为零，导入阶段也能拒绝这条执行计划。
    - NPU autocast 开启时，导入器还会按当前上下文检查未指定输出类型的求和、Softmax 及需要 FP32 的逐元素计算，覆盖直接传入的无类型标注 FX 图。显式指定 `dtype`、显式转换和合法的混合类型提升仍按 Torch 的结果类型检查。[真机回归测试](../tests/ascend/test_backend.py)
+   - `build_runner` 返回的固定计划在执行前复核图中记录的 NPU autocast 条件，包括从 CPU 样例离线导入的图。若当前上下文会改变矩阵操作数或中间结果的精度，运行器会拒绝调用。恢复兼容上下文后可继续使用同一计划。
 5. `LegalizeOps` 对 add/sub/mul/div 使用 `_legalize_binary`：**操作数含 0 标量常量时改用 `bb.call_te(topi.xxx)`**，防止 `x*0→0`、`x+0→x` 丢失 NaN/±0；
-6. `AnnotateTIROpPattern` + `DeadCodeElimination`。
+6. `AnnotateTIROpPattern` 标注计算模式。执行 `DeadCodeElimination` 时保留被删除计算的动态索引检查。例如 `type_as` 只需要索引结果的类型，`addmm(beta=0)` 不读取偏置的值，但上游索引越界仍须报错。若被删除的检查无法追溯到分区输入，则拒绝该转换。
 
 主示例生成 **3 个 `call_tir`**（add、relu、multiply），对应 `kernel_count = 3`。
 
@@ -364,7 +368,8 @@ assert activated[2, 1].item() == 5
 - **elementwise** 用于本例三个逐元素函数。
   - 检查静态紧凑缓冲区和输出写入块。对受支持的切片，传入指针指向切片首元素。
   - 内联 injective producer。对标准二维转置参数，`transform_layout` 同时交换物理参数形状和访问坐标。
-  - 检查输出索引、输入访问边界和支持的标量表达式。
+  - 检查输出索引、输入访问边界和支持的标量表达式。逐元素、归约和矩阵乘调度在内联或重建前拒绝无法保留条件的带谓词读写。
+  - 对融合后可能相消的浮点减法，保留中间值的舍入与非有限值传播。对独立 FP32 乘法后接加减的逐元素表达式，在 AscendC 上禁止乘加收缩。[数值回归测试](../tests/ascend/test_numeric_semantics.py)
   - 低精度算术提升为 fp32 运算再 cast（`_LegalizeScalarArithmetic`）；
   - `relu` 将小于等于零的输入写为正零，并保留 NaN；
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
@@ -402,6 +407,8 @@ tilelang.compile(func, target=config.target, execution_backend=config.execution_
 1. 遍历 `main` 中可达的调用点，检查内核 ABI 为输入缓冲区后接输出缓冲区，收集输出规格和常量。
 2. `_build_execution_plan` 把调用编成槽位操作，确定各调用需要的布局和对齐条件，并计算槽位最后一次使用的位置。
 3. 按执行计划编译所需的内核变体。运行时常量通过 `source.to(device)` 装载，计算结果用 `torch.empty` 分配，转置视图共享源存储。
+
+[动态检查](../src/torch_tilelang/guards.py)随每次调用读取当前索引和偏移值，包括复用同一张量且原位更新的情况。成对索引允许各轴范围内的负下标，越界抛出 `IndexError`。单表和分组 EmbeddingBag 要求每个索引在对应表的非负行号范围内，偏移从零开始、非递减且不超过索引总数，违反时抛出 `RuntimeError`。在 NPU 上检查这些向量需要主机同步，普通计算分区不做这项同步。
 
 #### 4.5.6 分区参考与输出校验
 
