@@ -19,10 +19,10 @@ from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
     FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt,
-    autocast_dtype, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
+    autocast_dtype, example_value, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
-    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, rms_norm_args, rms_norm_argument_reason,
-    softmax_args, transpose_view_input,
+    linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_requires_fp32, rms_norm_args,
+    rms_norm_argument_reason, softmax_args, transpose_view_input,
 )
 from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
 from .gelu import gelu_exact_bf16
@@ -144,6 +144,19 @@ class _AscendFXImporter(TorchFXImporter):
         self.fuse_gather = False
         self.horizontal = HorizontalGroups(horizontal_capacity)
         self.requires_ascend_scalar_rounding = False
+
+    def check_result_dtypes(self, *, npu_autocast):
+        # A later cast can hide a lossy intermediate from partition output validation.
+        for node, result in self.env.items():
+            info = getattr(result, "struct_info", None)
+            if not node.op.startswith("call_") or not isinstance(info, relax.TensorStructInfo):
+                continue
+            expected = example_value(node, {})
+            if isinstance(expected, torch.Tensor) and info.dtype != self._convert_data_type(expected.dtype):
+                raise UnsupportedGraphError(f"{node.name} has Relax dtype {info.dtype}, but FX expects {expected.dtype}")
+            # Direct imports may have no metadata or have been traced with autocast off.
+            if npu_autocast and info.dtype in ("float16", "bfloat16") and npu_autocast_requires_fp32(node, self.named_modules):
+                raise UnsupportedGraphError(f"{node.name} requires float32 under NPU autocast")
 
     def create_convert_map(self):
         mapping = super().create_convert_map()
@@ -792,6 +805,7 @@ def fx_to_relax(
         no_bind_return_tuple=False,
         custom_convert_map=custom_map,
     )
+    importer.check_result_dtypes(npu_autocast=device.type == "npu" and amp_dtype is not None)
     has_transposes = bool(transposes or importer.transpose_views)
     if (any(alignments) or has_transposes) and not all(has_compact_strides(v) or is_dense_transpose(v) for v in example_inputs):
         # A zero-offset operand with unusual singleton strides can determine

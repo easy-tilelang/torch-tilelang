@@ -264,6 +264,18 @@ def autocast_dtype(device: torch.device | None) -> torch.dtype | None:
     return None
 
 
+def npu_autocast_requires_fp32(node: torch.fx.Node, submodules) -> bool:
+    """NPU autocast policies for low-precision results, including unannotated FX graphs."""
+    if node.op == "call_module":
+        return isinstance(submodules[node.target], torch.nn.Softmax)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name == "softmax":
+        return softmax_args(node).dtype is None
+    if name == "sum":
+        return node.kwargs.get("dtype") is None
+    return name in ("exp", "rsqrt", "square", "pow", "__pow__")
+
+
 def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) -> str | None:
     """Matrix lowerings preserve operand dtype. A later cast can hide an implicit conversion."""
     name = node.target if node.op == "call_method" else function_name(node.target)

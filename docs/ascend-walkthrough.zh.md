@@ -349,7 +349,9 @@ assert activated[2, 1].item() == 5
    - `pow`：仅支持常数指数 2；
    - `to/float/half/bfloat16/type_as`：仅 dtype 转换，不做布局/设备变更。
 3. 检查显式 ATen 重载，为受支持的重载登记转换器。直接调用公开的 `fx_to_relax` 时，需先确认自定义函数目标。当前底层导入器可能把名为 `neg` 的自定义 Python 函数当作取负算子。
-4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。
+4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。导入器逐个核对 FX 中有类型信息的张量运算与对应 Relax 结果的类型。类型不符时，默认配置让整个分区回退到 Torch。直接导入或开启严格模式时会抛出 `UnsupportedGraphError`。
+   - 例如，NPU autocast 下的 BF16 输入执行 `x.sum(1).view(-1).float()` 时，求和应返回 FP32。若中间结果已舍入为 BF16，末尾的 `.float()` 无法恢复精度。即使预热输入全为零，导入阶段也能拒绝这条执行计划。
+   - NPU autocast 开启时，导入器还会按当前上下文检查未指定输出类型的求和、Softmax 及需要 FP32 的逐元素计算，覆盖直接传入的无类型标注 FX 图。显式指定 `dtype`、显式转换和合法的混合类型提升仍按 Torch 的结果类型检查。[真机回归测试](../tests/ascend/test_backend.py)
 5. `LegalizeOps` 对 add/sub/mul/div 使用 `_legalize_binary`：**操作数含 0 标量常量时改用 `bb.call_te(topi.xxx)`**，防止 `x*0→0`、`x+0→x` 丢失 NaN/±0；
 6. `AnnotateTIROpPattern` + `DeadCodeElimination`。
 
@@ -369,9 +371,10 @@ assert activated[2, 1].item() == 5
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **专用 Softmax**：连续、零偏移的三维输入沿末轴归一化且输入输出同类型时，BF16 宽度 128、FP32 宽度 128、256、512 或 1024 可使用单内核。其他受支持的形状、轴或类型组合沿用分解路径。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
 - **reduction**：支持末轴及三维输入的中间轴，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
-  - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程在本地展开累加一列。其他多项归约沿用线程间归约。
-  - 同一范围内，开启 `fusion="profile"` 后可对 `(values.float() * weights).sum(dim=1)` 尝试融合。权重须为 FP32 `[B,R,1]`，输出为 FP32，支持保留归约维。调度检查广播索引和完整求和域，验证和计时通过后才采用候选。
-- **gemm** 和 **batched_gemm** 通常使用 Cube 分块。无后处理的二维 FP32 矩阵乘法在输出仅一列且 `128 ≤ K ≤ 16384` 时，改由每行一个 SIMT 点积计算，避免填充整块输出。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
+  - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程用平衡加法树对一列求和。其他多项归约沿用线程间归约。
+  - 同一范围内，开启 `fusion="profile"` 后可对 `(values.float() * weights).sum(dim=1)` 尝试融合。权重须为 FP32 `[B,R,1]`，输出为 FP32，支持保留归约维。调度检查广播索引和完整求和域。该候选在 AscendC 上关闭乘加收缩，保留各项乘积的 FP32 舍入。若工具链不支持相应编译选项，候选编译失败时保留已验证方案。[加权求和测试](../tests/ascend/test_fused_reduction.py)
+- **gemm** 和 **batched_gemm** 通常使用 Cube 分块。无后处理的二维 FP32 矩阵乘法在输出仅一列且 `128 ≤ K ≤ 16384` 时，改由每行一个 SIMT 点积计算。线程先将收缩轴前后两半的乘积配对相加，再做并行归约。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
+  - 仅 Cube 路径在 M、N、K 任一维度不是 16 的倍数时依赖 TileLang 的 `AscendInsertOOBPadding`。缺少该能力时，调度器拒绝对应的 Cube 尾块，默认配置回退到 Torch。单列 SIMT 点积不依赖这项能力。[调度测试](../tests/ascend/test_operators.py)
   - TileLang 在生成 GM 到 L1 的搬运指令时用有符号 32 位整数计算行跨度。每个稠密输入的物理末维乘以该输入的元素字节数必须小于 `2**31`。FP32 一行最多 536,870,911 个元素，FP16 和 BF16 最多 1,073,741,823 个元素。右矩阵以 `[K, N]` 存储时取 N，以 `[N, K]` 存储时取 K。批次数和 FP32 累加器不参与这项计算。
   - 两种分区策略在布局已知时提前检查，超限的操作交给 PyTorch。调度器还会检查实际 TIR 输入缓冲区。收缩维度为 1 时，只有转换成逐元素乘法的 `bmm` 和二维 FP16 `mm/matmul` 跳过这项检查。[边界测试](../tests/unit/test_gemm_dma.py)
 
@@ -502,7 +505,7 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 ### 6.2 数值语义
 
-- 逐元素调度会为低精度浮点算术显式保留计算和舍入边界。归约使用 FP32 累加，按前端确定的输出 dtype 写回。
+- 逐元素调度会为低精度浮点算术显式保留计算和舍入边界。归约使用 FP32 累加，按前端确定的输出 dtype 写回。短轴求和与单列点积通过配对相加缩短串行累加链。累加顺序仍可能与 eager 不同，长点积或正负项强烈相消时，建议用实际数据对照预热后各批次的误差。[相消回归测试](../tests/ascend/test_backend.py)
 - 首次校验比较 NaN 和零的符号。同一签名的后续输入可能暴露新差异。在 Ascend 950PR 上，FP32 的 `y / torch.sqrt(x)` 用全 1 输入预热后，令 `x=1e-40`、`y=1`，两个后端都返回 `inf`，NPU eager 约为 `1e20`。对全为 `-0.0` 的 `(2,9,3)` 输入沿 `dim=1` 求和或均值，编译版得到 `+0.0`，eager 得到 `-0.0`。[归约测试中的符号位范围](../tests/ascend/test_backend.py) · [当前使用限制与复验方法](roadmap.zh.md#known-limits)
 - 二元算子遇到零标量常量时，合法化步骤保留该操作数，以免代数化简改变 NaN 或零的符号。
 

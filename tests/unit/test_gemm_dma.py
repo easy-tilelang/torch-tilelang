@@ -1,7 +1,8 @@
-"""Exercise huge physical row strides with metadata only."""
+"""Check matrix input constraints during partitioning with metadata only."""
 
 import pytest
 import torch
+from tilelang import tvm
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend
@@ -14,6 +15,20 @@ def _plan(monkeypatch, fn, shapes, dtype, policy):
     FakeTensorProp(gm).propagate(*inputs)
     run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, inputs)
     return gm, inputs, run.graph_report
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch, policy):
+    get_global_func = tvm.get_global_func
+
+    def without_padding(name, *args, **kwargs):
+        if name == "tl.transform.AscendInsertOOBPadding":
+            return None
+        return get_global_func(name, *args, **kwargs)
+
+    monkeypatch.setattr(tvm, "get_global_func", without_padding)
+    _, _, report = _plan(monkeypatch, lambda a, b: a @ b, ((3, 257), (257, 1)), torch.float32, policy)
+    assert len(report.partitions) == 1
 
 
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])

@@ -862,6 +862,27 @@ def test_frontend_honors_explicit_reduction_dtype():
     torch.testing.assert_close(runner(x), x.sum(-1, dtype=torch.float32))
 
 
+@pytest.mark.parametrize("key", ["example_value", "val"])
+def test_frontend_checks_intermediate_dtype_before_final_cast(key):
+    x = torch.zeros(2, 4, dtype=torch.bfloat16)
+    gm = torch.fx.symbolic_trace(lambda x: x.sum(-1).float())
+    # Simulate a graph captured with implicit FP32 promotion, then imported without autocast.
+    reduced = next(n for n in gm.graph.nodes if n.target == "sum")
+    reduced.meta[key] = torch.empty(2, dtype=torch.float32, device="meta")
+    with pytest.raises(UnsupportedGraphError, match="sum.*bfloat16.*float32"):
+        fx_to_relax(gm, (x,))
+
+
+def test_frontend_accepts_matching_promotion_and_explicit_cast():
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    x, y = torch.ones(2, 4, dtype=torch.bfloat16), torch.ones(4)
+    gm = torch.fx.symbolic_trace(lambda x, y: (x + y).half())
+    FakeTensorProp(gm).propagate(x, y)
+    runner = build_runner(fx_to_relax(gm, (x, y)), kernel_compiler=_cpu_kernel_compiler)
+    torch.testing.assert_close(runner(x, y), gm(x, y))
+
+
 def test_ordered_middle_axis_accepts_keyword_inputs(monkeypatch):
     from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 

@@ -403,7 +403,7 @@ def test_gemm_input_dma_overflow_declines_full_dispatch(n, k, nt):
         schedule_primfunc(program)
 
 
-def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
+def test_gemm_requires_bounded_dma_only_for_cube_tails(monkeypatch):
     get_global_func = tilelang.tvm.get_global_func
 
     def without_padding(name, *args, **kwargs):
@@ -412,10 +412,14 @@ def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
         return get_global_func(name, *args, **kwargs)
 
     monkeypatch.setattr(tilelang.tvm, "get_global_func", without_padding)
-    assert try_schedule_gemm(gemm_program(m=17)) is None
+    matvec = dict(m=3, n=1, k=257, dtype="float32")
+    assert calls(schedule_primfunc(gemm_program(**matvec)), "tl.reducer_update")
+    # A fused bias keeps the same single-column shape on the Cube path.
+    for program in (gemm_program(**matvec, bias=True), gemm_program(m=17), _bmm_program(m=17)):
+        with pytest.raises(UnsupportedScheduleError, match="AscendInsertOOBPadding"):
+            schedule_primfunc(program)
     assert try_schedule_gemm(gemm_program()) is not None
-    # The batch count is three in both cases. Only matrix axes need padding.
-    assert try_schedule_gemm(_bmm_program(m=17)) is None
+    # The batch count is three. Only matrix axes need padding.
     assert try_schedule_gemm(_bmm_program()) is not None
 
 

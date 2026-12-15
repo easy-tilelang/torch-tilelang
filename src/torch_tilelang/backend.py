@@ -17,7 +17,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-from .compat.tilelang import KernelReport, gemm_dma_reason
+from .compat.tilelang import KernelReport, gemm_stride_reason
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
@@ -223,7 +223,7 @@ class _SupportedOperators(OperatorSupportBase):
             return reason
         dma = gemm_dma_inputs(node, self.placeholders)
         if dma is not None:
-            return gemm_dma_reason(*dma)
+            return gemm_stride_reason(*dma)
         return None
 
     def is_node_supported(self, submodules, node: fx.Node) -> bool:

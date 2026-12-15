@@ -628,7 +628,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
     </article>
     <article id="flow-lower" class="flow-panel">
       <h3>为每个内核选择 Ascend 调度</h3>
-      <p><code>build_runner</code> 收集主函数引用的 PrimFunc。执行器先根据调用顺序、张量布局和最后一次使用位置生成执行计划，再编译计划所需的内核变体。调度器依次尝试逐元素、专用末轴 Softmax、归约和矩阵乘规则。带视图布局标记的函数需要匹配逐元素规则。匹配成功后，兼容层调用 <code>tilelang.compile</code>。</p>
+      <p><code>build_runner</code> 收集主函数引用的 PrimFunc。执行器先根据调用顺序、张量布局和最后一次使用位置生成执行计划，再编译计划所需的内核变体。调度器根据计算和布局匹配逐元素、末轴 Softmax、归约、矩阵乘等<a href="ascend-walkthrough.zh.md#453-调度">调度规则</a>。带视图布局标记的函数需要匹配逐元素规则。匹配成功后，兼容层调用 <code>tilelang.compile</code>。</p>
       <details class="flow-example">
         <summary>示例 · 用加法内核看 455 个元素怎么分工</summary>
         <p>把 <code>7 × 65</code> 个输出按行编号为 0 到 454。默认每个块容纳 1024 个元素，本例只需一个块，由一个逻辑核上的 128 个线程处理。每行 65 个元素，调度器在这里选择向量宽度 1。</p>
@@ -811,8 +811,8 @@ y2 = compiled(x2, bias)</code></pre>
       <div class="dep-group" data-from="schedule">
         <h4>调度分派 · <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a></h4>
         <ul>
-          <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>首先尝试逐元素调度。</span></li>
-          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>匹配 BF16 三维张量、宽度为 128 的末轴 Softmax。</span></li>
+          <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>匹配逐元素计算和支持的只读输入布局。</span></li>
+          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>核对末轴 Softmax 的形状、类型和计算表达式，匹配时生成单内核。</span></li>
           <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、二维 GEMM 和同批次的三维 bmm。</span></li>
         </ul>
       </div>
@@ -1119,7 +1119,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "fx_to_relax",
-    "start": 787,
+    "start": 800,
     "lines": [
       "    mod = importer.from_fx(",
       "        gm,",
@@ -1275,19 +1275,19 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "schedule": {
     "file": "../src/torch_tilelang/schedules/ascend/schedule.py",
     "symbol": "schedule_primfunc",
-    "start": 21,
+    "start": 64,
     "lines": [
-      "    try:",
-      "        return schedule_elementwise(func, config)",
-      "    except ElementwiseScheduleError as error:",
-      "        if func.attrs is not None and (KERNEL_ALIGNMENT_ATTR in func.attrs or TIR_TRANSPOSE_ATTR in func.attrs):",
-      "            raise UnsupportedScheduleError(f\"View inputs require a read-only elementwise schedule: {error}\") from error",
-      "        elementwise_error = error",
-      "",
-      "    from .operators import try_schedule_gemm, try_schedule_reduction",
-      "    from .softmax import try_schedule_softmax",
-      "",
-      "    for schedule in (try_schedule_softmax, try_schedule_reduction, try_schedule_gemm):",
+      "    for schedule in (",
+      "        try_schedule_concat,",
+      "        try_schedule_embedding_bag,",
+      "        try_schedule_getitem,",
+      "        try_schedule_reshape,",
+      "        try_schedule_softmax,",
+      "        try_schedule_reduction,",
+      "        try_schedule_gemm,",
+      "        try_schedule_reduction_epilogue,",
+      "        try_schedule_reduction_prologue,",
+      "    ):",
       "        scheduled = schedule(func, config)",
       "        if scheduled is not None:",
       "            return scheduled",
@@ -1297,17 +1297,18 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "compile": {
     "file": "../src/torch_tilelang/compat/tilelang.py",
     "symbol": "compile_kernel",
-    "start": 66,
+    "start": 107,
     "lines": [
       "def compile_kernel(func, config: GraphConfig):",
       "    \"\"\"Compile a scheduled PrimFunc with caller-owned output buffers.\"\"\"",
+      "    func = named_primfunc(func, config)",
       "    return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])"
     ]
   },
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 468,
+    "start": 478,
     "lines": [
       "    tile_size = int(getattr(config, \"tile_size\", 1024))",
       "    threads = int(getattr(config, \"threads\", 128))",
@@ -1325,7 +1326,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 330,
+    "start": 388,
     "lines": [
       "    outer = math.prod(source_shape[:axis])",
       "    inner = math.prod(source_shape[axis + 1:])",
@@ -1358,7 +1359,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "error": {
     "file": "../src/torch_tilelang/errors.py",
     "symbol": "MeasurementUnavailableError",
-    "start": 4,
+    "start": 8,
     "lines": [
       "class MeasurementUnavailableError(RuntimeError):",
       "    \"\"\"Profiling produced no usable measurements; device failures are separate.\"\"\""
@@ -1431,7 +1432,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "walkthrough": {
     "file": "ascend-walkthrough.zh.md",
     "symbol": "Dynamo 后端入口注册",
-    "start": 103,
+    "start": 138,
     "lines": [
       "[project.entry-points.\"torch_dynamo_backends\"]",
       "tilelang = \"torch_tilelang.backend:tilelang_backend\"",
@@ -1441,7 +1442,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 137,
+    "start": 156,
     "lines": [
       "def partition_in_order(gm, placeholders, support, validate_inputs, report):",
       "    submodules = dict(gm.named_modules())",
@@ -1460,7 +1461,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "softmax": {
     "file": "../src/torch_tilelang/schedules/ascend/softmax.py",
     "symbol": "try_schedule_softmax",
-    "start": 17,
+    "start": 13,
     "lines": [
       "def try_schedule_softmax(func, config=None):",
       "    marker = func.attrs.get(SOFTMAX_ATTR) if func.attrs is not None else None",
@@ -1473,12 +1474,15 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    if shape is None or _shape(output) != shape or not supports_softmax_last_axis(shape, source.dtype, output.dtype, -1):",
       "        return None",
       "",
-      "    # The marker is a dispatch hint. Verify the computation, including the",
-      "    # parameter order and iteration domains, before replacing its body.",
-      "    x = te.placeholder(source.shape, source.dtype, name=source.name)",
-      "    canonical = te.create_prim_func([x, softmax_last_axis(x)], str(source.shape[-1].dtype))",
-      "    if not tvm.ir.structural_equal(_without_attrs(func), _without_attrs(canonical)):",
-      "        return None"
+      "    if not matches_te(func, softmax_last_axis):",
+      "        return None",
+      "",
+      "    batch, m, width = shape",
+      "    rows = batch * m",
+      "    cores, threads = _settings(config, rows)",
+      "    dtype = str(source.dtype)",
+      "    # A power-of-two row divides evenly across these lanes.",
+      "    threads = 1 \u003c\u003c (min(threads, width).bit_length() - 1)"
     ]
   }
 }

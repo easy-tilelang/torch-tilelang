@@ -12,7 +12,8 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
-from ...compat.tilelang import gemm_dma_reason
+from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
+from .schedule import UnsupportedScheduleError
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 
@@ -251,9 +252,14 @@ def _column_sum(func, config, shape, term, apply_post):
     # extent >= 2, so even the padded output domain fits signed int32.
     row = (step * cores + core) * threads + lane
     b, col = row // columns, row % columns
-    total = tirx.const(0, "float32")
-    for k in range(extent):
-        total = total + term(b, k, col)
+
+    def pairwise(terms):
+        # Build a balanced tree at compile time, like a strided lane reduction.
+        if len(terms) == 1:
+            return terms[0]
+        return pairwise(terms[::2]) + pairwise(terms[1::2])
+
+    total = pairwise([term(b, k, col) for k in range(extent)])
     output = func.buffer_map[func.params[-1]]
     indices = [b, col] if len(output.shape) == 2 else [b, 0, col]
     store = tirx.BufferStore(output, apply_post(total), indices)
@@ -357,6 +363,28 @@ def try_schedule_reduction(func, config=None):
             return None
 
         post_template = tirx.stmt_functor.ir_transform(tirx.Evaluate(final.value), None, replace_result).value
+
+    from .elementwise import legalize_scalar_arithmetic, schedule_elementwise
+
+    post_template = legalize_scalar_arithmetic(post_template)
+
+    def apply_post(value):
+        return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
+
+    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
+        # A singleton middle sum/mean preserves -0 and subnormal values.
+        # Copy to the result buffer without adding the reduction's +0 seed.
+        x = te.placeholder(source_shape, dtype=str(source.dtype), name="input")
+        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
+        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
+
+    if axis == 1 and op == "sum" and _short_middle_axis(source_shape):
+        def term(b, k, col):
+            return tirx.Cast("float32", source[b, k, col])
+
+        kernel = _column_sum(normalized, config, source_shape, term, apply_post)
+        return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
+
     outer = math.prod(source_shape[:axis])
     inner = math.prod(source_shape[axis + 1:])
     rows = outer * inner
@@ -369,26 +397,6 @@ def try_schedule_reduction(func, config=None):
     row_dtype = "uint32" if row_tiles * cores >= 2**31 else "int32"
     threads = min(threads, 1 << (extent - 1).bit_length())
     in_dtype, out_dtype = str(source.dtype), str(output.dtype)
-    from .elementwise import legalize_scalar_arithmetic, schedule_elementwise
-
-    post_template = legalize_scalar_arithmetic(post_template)
-
-    def apply_post(value):
-        return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
-
-    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
-        # A singleton middle sum/mean preserves -0 and subnormal values.
-        # Copy to the result buffer without adding the reduction's +0 seed.
-        x = te.placeholder(source_shape, dtype=in_dtype, name="input")
-        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
-        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
-
-    if axis == 1 and op == "sum" and _short_middle_axis(source_shape):
-        def term(b, k, col):
-            return tirx.Cast("float32", source[b, k, col])
-
-        kernel = _column_sum(normalized, config, source_shape, term, apply_post)
-        return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
 
     def max_class(value):
         # Ordered floating comparisons in generated PTO can lose NaNs.
@@ -489,6 +497,7 @@ class _Epilogue(tirx.PyStmtExprMutator):
 def _schedule_matvec(func, config, a_shape, b_shape):
     """Use contiguous SIMT dot products for a single FP32 output column."""
     rows, width = a_shape
+    half = (width + 1) // 2
     cores, threads = _settings(config, rows)
 
     @T.prim_func
@@ -502,8 +511,12 @@ def _schedule_matvec(func, config, a_shape, b_shape):
                         dot = T.alloc_reducer((1,), "float32", op="sum")
                         value = T.alloc_fragment((1,), "float32")
                         T.reducer_init(dot)
-                        for k in T.Parallel(width):
-                            T.reducer_update(dot[0], A[row, k] * vector[k])
+                        # Pair the two contiguous halves to shorten each lane's
+                        # serial sum. Only an odd width leaves an unpaired term.
+                        for k in T.Parallel(half):
+                            first = A[row, k] * vector[k]
+                            second = T.if_then_else(k + half < width, A[row, k + half] * vector[k + half], T.float32(0))
+                            T.reducer_update(dot[0], first + second)
                         T.finalize_reducer(dot, value)
                         for i in T.Parallel(1):
                             C[row, i] = value[i]
@@ -535,7 +548,7 @@ def try_schedule_gemm(func, config=None):
     batch_shape = out_shape[:-2]
     if a_shape[:-2] != batch_shape or b_shape[:-2] != batch_shape or (batched and len(buffers) != 3):
         return None
-    if gemm_dma_reason(a_shape, b_shape, a.dtype.itemsize) is not None:
+    if gemm_stride_reason(a_shape, b_shape, a.dtype.itemsize) is not None:
         return None
     m_size, k_size = a_shape[-2:]
     # The FX bmm converter emits a multiply for K=1 to preserve signed
@@ -625,6 +638,9 @@ def try_schedule_gemm(func, config=None):
     if (not batched and n_size == 1 and 128 <= k_size <= 16384 and epilogue is None
             and str(a.dtype) == str(output.dtype) == "float32"):
         return _schedule_matvec(func, config, a_shape, b_shape)
+
+    if not supports_cube_tiles(m_size, n_size, k_size):
+        raise UnsupportedScheduleError("Cube GEMM tail tiles require AscendInsertOOBPadding in this TileLang build")
 
     def tile_extent(size):
         return next((tile for tile in (64, 32) if size % tile == 0), 16)

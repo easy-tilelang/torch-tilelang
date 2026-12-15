@@ -12,16 +12,20 @@ from ..config import DEFAULT_ASCEND_TARGET, GraphConfig
 from ..errors import UnsupportedGraphError
 
 
-def gemm_dma_reason(a_shape, b_shape, element_bytes: int) -> str | None:
-    """Check GM-to-L1 copies for dense, same-dtype inputs in their physical layouts."""
+def gemm_stride_reason(a_shape, b_shape, element_bytes: int) -> str | None:
+    """Check dense, same-dtype input row strides in their physical layouts."""
     # TileLang converts the row stride to bytes in signed int32. The right
     # operand's physical width is N for NN and K for NT, even for batched GEMM.
     if max(a_shape[-1], b_shape[-1]) * element_bytes > 2**31 - 1:
         return "GEMM input row stride exceeds the signed 32-bit byte limit"
-    if any(size % 16 for size in (*a_shape[-2:], *b_shape[-2:])):
-        if tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is None:
-            return "GEMM tail tiles require AscendInsertOOBPadding in this TileLang build"
     return None
+
+
+def supports_cube_tiles(m: int, n: int, k: int) -> bool:
+    """Only partial Cube tiles require bounded GM-to-L1 copies and zero padding."""
+    if all(size % 16 == 0 for size in (m, n, k)):
+        return True
+    return tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is not None
 
 
 def resolve_graph_context(config: GraphConfig):

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import GraphConfig, make_backend
+from torch_tilelang import GraphConfig, UnsupportedGraphError, make_backend
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate, validate_runner
 from torch_tilelang.runtime import build_runner
@@ -803,6 +803,30 @@ def test_torch_compile_gemm_tails(m, n, k, dtype, policy, epilogue, target, exec
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_fp32_pairwise_sums_after_warmup(target, execution_backend, monkeypatch):
+    def model(x, a, b):
+        return x.sum(1), a @ b
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    gen = torch.Generator().manual_seed(42)
+    x, a, b = (torch.randn(shape, generator=gen).to("npu") for shape in ((2, 4, 257), (35, 4096), (4096, 1)))
+    torch.testing.assert_close(compiled(x, a, b), model(x, a, b), rtol=1e-4, atol=1e-4)
+
+    # Small terms disappear if the same lane repeatedly adds them to a large partial sum.
+    x[:, 0], x[:, 2], x[:, 1::2] = 16384, -16384, 0.0008
+    a.zero_()
+    a[:, 0], a[:, 2] = 128, -128
+    a[:, 256::256] = a[:, 257::256] = 2**-17
+    b.fill_(1)
+    torch.testing.assert_close(compiled(x, a, b), model(x, a, b), rtol=1e-4, atol=1e-4)
+    _assert_graph_kernels(reports, kernels, execution_backend, {"middle_axis_sum", "gemm"})
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_torch_compile_gemm_singleton_k(dtype, target, execution_backend, monkeypatch):
     torch._dynamo.reset()
@@ -1251,6 +1275,55 @@ def test_autocast_linear_preserves_rounding_after_warmup(policy, dtype, residual
     (part,) = report.partitions
     assert "linear" not in part.node_names
     assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("op,dtype", [
+    pytest.param(lambda x: x.sum(1), torch.bfloat16, id="sum"),
+    pytest.param(lambda x: x.softmax(-1), torch.bfloat16, id="softmax"),
+    pytest.param(lambda x: x.exp(), torch.float16, id="exp"),
+    pytest.param(lambda x: x.pow(2), torch.bfloat16, id="pow"),
+    pytest.param(lambda x: x.square(), torch.bfloat16, id="square"),
+    pytest.param(lambda x: x.rsqrt(), torch.float16, id="rsqrt"),
+])
+def test_autocast_intermediate_before_view_and_cast(op, dtype):
+    def model(x):
+        return op(x).view(-1).float()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target="ascend", execution_backend="tvm_ffi"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode(), torch.autocast("npu", dtype=dtype):
+        x = torch.zeros(2, 4, 128, dtype=dtype, device="npu")
+        # Unannotated direct FX imports must respect the live autocast context too.
+        with pytest.raises(UnsupportedGraphError, match="autocast"):
+            fx_to_relax(torch.fx.symbolic_trace(model), (x,))
+        torch.testing.assert_close(compiled(x), model(x))
+        x.copy_(torch.randn(x.shape, generator=torch.Generator().manual_seed(123)).abs())
+        x[0, 0, 0] = 12  # Finite in FP32, but exp(12) overflows FP16.
+        assert op(x).dtype == torch.float32
+        torch.testing.assert_close(compiled(x), model(x))
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.fallback_calls == 2 and "dtype" in part.fallback_reason
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.bfloat16])
+def test_matching_reduction_dtype_still_compiles(dtype):
+    def model(x):
+        return x.sum(1, dtype=dtype).view(-1).float()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi"))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16, enabled=dtype is not None):
+        x = torch.zeros(2, 4, 128, device="npu", dtype=torch.bfloat16)
+        x[:, 0], x[:, 1] = 1, 2**-8
+        torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled_calls == 1 and not part.fallback_calls
 
 
 @tilelang.testing.requires_ascend

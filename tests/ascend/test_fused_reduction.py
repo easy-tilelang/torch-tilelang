@@ -217,6 +217,23 @@ def test_fused_reduction_executes_on_ascend(model, spec, rule, target, execution
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+def test_broadcast_weighted_sum_rounds_products_before_cancellation(target, execution_backend):
+    def weighted(x, w):
+        return (x * w).sum(1)
+
+    mod, _ = _candidate(weighted, [_MIDDLE, ((2, 2, 1), _FP)])
+    runner = build_runner(mod, GraphConfig(target=target, execution_backend=execution_backend))
+    x = torch.zeros(2, 2, 64, device="npu")
+    w = torch.full((2, 2, 1), 127.984375, device="npu")
+    torch.testing.assert_close(runner(x, w), weighted(x, w))
+    # The first pair cancels after rounding. The second overflows to +inf and -inf.
+    x[0, 0], x[0, 1] = 128.015625, -128.015625
+    x[1, 0], x[1, 1] = 1e38, -1e38
+    torch.testing.assert_close(runner(x, w), weighted(x, w), rtol=0, atol=0, equal_nan=True)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 def test_weighted_sum_preserves_reordered_input_abi(target, execution_backend):
     spec = [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE]
     mod, func = _candidate(weighted_sum, spec)

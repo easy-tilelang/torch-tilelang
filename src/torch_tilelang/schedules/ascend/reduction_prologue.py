@@ -91,6 +91,9 @@ def _broadcast_weighted_sum(func, block, config):
 
         if _matches_sum(block, [values, weights, output], extent, expression):
             kernel = _column_sum(func, config, shape, term, lambda x: x)
+            # Eager rounds each FP32 product before summation. Both the CCE
+            # frontend and its SIMT optimizer can contract the multiply-add.
+            kernel = kernel.with_attr("tilelang_compile_flags", ["-ffp-contract=off", "-mllvm", "-cce-simt-fpmath-combine=false"])
             return _finish(kernel, func, "fused_middle_axis_weighted_sum")
     return None
 
