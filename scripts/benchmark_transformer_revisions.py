@@ -98,6 +98,9 @@ def source_hash(source):
 
 def software_versions():
     versions = {name: version(name) for name in ("torch", "torch-npu", "tilelang")}
+    # A source checkout on PYTHONPATH can override the installed distribution.
+    if "tilelang" in sys.modules:
+        versions["tilelang_runtime"] = sys.modules["tilelang"].__version__
     cann = os.environ.get("ASCEND_TOOLKIT_HOME")
     manifests = {"driver": (Path("/usr/local/Ascend/driver/version.info"), "Version=")}
     if cann:

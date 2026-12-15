@@ -21,7 +21,6 @@ import time
 from unittest.mock import patch
 
 import torch
-from tilelang.jit.kernel import JITKernel
 import torch_tilelang
 from torch_tilelang import GraphConfig, build_runner, make_backend
 from torch_tilelang.backend import _signature
@@ -30,12 +29,17 @@ from torch_tilelang.runtime import TorchGraphRunner
 
 if __package__:
     from .benchmark_transformer_revisions import software_versions, source_hash
+    from .kernel_replay import capture_launches, preallocated
     from .transformer_timing import benchmark_callables
     from .transformer_workloads import make_workload
 else:
     from benchmark_transformer_revisions import software_versions, source_hash
+    from kernel_replay import capture_launches, preallocated
     from transformer_timing import benchmark_callables
     from transformer_workloads import make_workload
+
+
+_DEVICE_PROFILE_CALLS = 6
 
 
 def add_relu(view, bias):
@@ -69,8 +73,8 @@ def prepare(name, target, device):
 
     # Compare the explicit single-kernel fusion candidate through the same
     # Dynamo and partition wrappers. This experiment does not select defaults.
-    def build_fused(mod, config):
-        return build_runner(make_fusion_candidate(mod), config)
+    def build_fused(mod, config, **kwargs):
+        return build_runner(make_fusion_candidate(mod), config, **kwargs)
 
     fused = name == "transpose_add_relu"
     with patch("torch_tilelang.backend.build_runner", build_fused) if fused else nullcontext():
@@ -91,24 +95,20 @@ def prepare(name, target, device):
     return {"eager": partial(model, *args), "compiled": partial(compiled, *args)}, report, args
 
 
-def capture_launches(fn):
-    """Retain the original physical ABI tensors for preallocated replay."""
-    launches, runners = [], []
-    jit_call, graph_call = JITKernel.__call__, TorchGraphRunner.__call__
+def capture_partition(fn):
+    """Cached partitions enter the runner directly with per-call storage formats."""
+    runners = []
+    run = TorchGraphRunner._run_with_storage_formats
 
-    def capture_kernel(kernel, *args):
-        launches.append((kernel, args))
-        return jit_call(kernel, *args)
+    def capture_runner(runner, args, linear_storage_by_id):
+        runners.append((runner, args, linear_storage_by_id))
+        return run(runner, args, linear_storage_by_id)
 
-    def capture_runner(runner, *args):
-        runners.append((runner, args))
-        return graph_call(runner, *args)
-
-    with patch.object(JITKernel, "__call__", capture_kernel), patch.object(TorchGraphRunner, "__call__", capture_runner):
-        fn()
-    torch.npu.synchronize()
-    (runner, inputs), = runners
-    return launches, runner, inputs
+    with patch.object(TorchGraphRunner, "_run_with_storage_formats", capture_runner):
+        launches, _ = capture_launches(fn)
+    if len(runners) != 1:
+        raise RuntimeError(f"Expected one warmed partition execution, captured {len(runners)}")
+    return launches, *runners[0]
 
 
 def host_round(fn, samples=51):
@@ -123,7 +123,7 @@ def host_round(fn, samples=51):
     return statistics.median(times)
 
 
-def host_probes(launches, runner, inputs, rounds):
+def host_probes(launches, runner, inputs, linear_storage_by_id, rounds):
     # All three workloads use one output per native call; keep native outputs
     # alive during replay, so no allocation, layout conversion or graph wrapper
     # runs inside the adapter submission probe.
@@ -132,16 +132,16 @@ def host_probes(launches, runner, inputs, rounds):
     def allocate():
         return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype, device in allocations]
 
-    def submit():
-        for kernel, abi_args in launches:
-            kernel(*abi_args)
+    def signature():
+        return _signature(inputs, transpose_views=runner.has_transpose_views, linear_storage_by_id={})
 
-    probes = {"partition_signature": partial(_signature, inputs), "fresh_outputs": allocate, "preallocated_submission": submit}
+    probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": preallocated(launches)}
     results = {name: [host_round(fn) for _ in range(rounds)] for name, fn in probes.items()}
     # Retain the actual input validation, stream recording and slot setup.
     # Returning the first input makes this a host-only control invocation.
     with patch.object(runner, "_execution_plan", ()), patch.object(runner, "_result_slot", 0):
-        results["runner_entry"] = [host_round(partial(runner, *inputs)) for _ in range(rounds)]
+        enter = partial(runner._run_with_storage_formats, inputs, linear_storage_by_id)
+        results["runner_entry"] = [host_round(enter) for _ in range(rounds)]
     return results
 
 
@@ -174,7 +174,7 @@ def summarize_marked_tasks(rows, calls):
     return summarize_tasks([row for row in rows if "aclnnNeg" not in row["Name"]], calls)
 
 
-def profile_device(fn, calls=6):
+def profile_device(fn, calls=_DEVICE_PROFILE_CALLS):
     from torch_npu import profiler
 
     # Provide a framework-visible launch in every step, including when all
@@ -199,9 +199,16 @@ def profile_device(fn, calls=6):
             return summarize_marked_tasks(list(csv.DictReader(handle)), calls)
 
 
+def validate_device_profile(profile, part):
+    expected = [kernel.name for kernel in part.kernels]
+    observed = profile["names_in_launch_order"]
+    if len(expected) != part.kernel_count or observed != expected:
+        raise RuntimeError(f"Expected {part.kernel_count} partition kernels in order {expected}, profiler recorded {observed}")
+
+
 def run(name, target, device, rounds):
     variants, report, args = prepare(name, target, device)
-    launches, runner, inputs = capture_launches(variants["compiled"])
+    launches, runner, inputs, formats = capture_partition(variants["compiled"])
     part, = report.partitions
     execution = "tvm_ffi" if target == "ascendc" else "pto"
     if (len(launches) != part.kernel_count or part.execution_backend != execution
@@ -215,8 +222,7 @@ def run(name, target, device, rounds):
     torch.npu.synchronize()
     timing = benchmark_callables({name: variants}, device, repeats=rounds)
     profile = {variant: profile_device(fn) for variant, fn in variants.items()}
-    if len(profile["compiled"]["names_in_launch_order"]) != len(launches):
-        raise RuntimeError("Profiler device task count disagrees with native kernel launches")
+    validate_device_profile(profile["compiled"], part)
     return {
         "input_shapes": [list(arg.shape) for arg in args], "input_strides": [list(arg.stride()) for arg in args],
         "forced_fusion_candidate": name == "transpose_add_relu", "partition": asdict(part),
@@ -224,13 +230,16 @@ def run(name, target, device, rounds):
         "kernel_symbols": [str(kernel.prim_func.attrs["global_symbol"]) for kernel, _ in launches],
         "adapters": sorted({type(kernel.adapter).__name__ for kernel, _ in launches}),
         "timing": timing["scopes"][name], "timing_protocol": timing["protocol"],
-        "isolated_host_us": host_probes(launches, runner, inputs, rounds), "device_profile": profile,
+        "isolated_host_us": host_probes(launches, runner, inputs, formats, rounds), "device_profile": profile,
     }
 
 
 def device_snapshot(physical):
-    return {kind: subprocess.check_output(["npu-smi", "info", "-t", kind, "-i", physical], text=True).strip()
-            for kind in ("proc-mem", "usages")}
+    try:
+        return {kind: subprocess.check_output(["npu-smi", "info", "-t", kind, "-i", physical], text=True).strip()
+                for kind in ("proc-mem", "usages")}
+    except (OSError, subprocess.CalledProcessError) as error:
+        return {"unavailable": str(error)}
 
 
 def verify_revision(revision, digest):
@@ -264,7 +273,7 @@ def main():
     data = {"source_sha256": source_hash(source), "versions": software_versions(), "seed": 0, "dtype": "bfloat16",
             "device": torch.npu.get_device_name(0), "physical_device": int(physical),
             "cpu_affinity": sorted(os.sched_getaffinity(0)), "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
-            "host_samples_per_round": 51, "backends": {}}
+            "host_samples_per_round": 51, "device_profile_calls": _DEVICE_PROFILE_CALLS, "backends": {}}
     if args.source_revision:
         data["source_revision"] = verify_revision(args.source_revision, data["source_sha256"])
     for target in ("ascendc", "pto"):
