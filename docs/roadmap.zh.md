@@ -22,7 +22,7 @@
 | FP32 极小输入的平方根 | 在 Ascend 950PR 上，用两份独立的全 1 张量预热 `y / torch.sqrt(x)`，再以相同签名传入 `x=1e-40`、`y=1`。AscendC 与 PTO 均得到 `inf`，同卡 eager 约为 `1e20`。 | 若输入可能包含 FP32 次正规数，对照 eager 检查后续调用的值和有限性。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) |
 | 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 会令整个分区回退。 | 用 `signbit()` 检查零符号；分别测试 `keepdim=True/False` 和分区计数。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
 | FX 入口和调用参数 | 使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 在保守策略下整段回退，有序策略只编译 ReLU。 | 此加法用位置参数可编译两个内核。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
-| 签名复用与性能归因 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。当前归因脚本在缓存命中时捕获不到 runner，首项工作负载即中止。 | 分别记录分区准备次数和实际内核数。重现已发布的归因数据请使用文中指定的源码与脚本版本。[运行器缓存](../src/torch_tilelang/backend.py) · [归因复现说明](benchmarks/transformer/attribution.zh.md) |
+| 签名复用 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。 | 分别记录分区准备次数和实际内核数。[运行器缓存](../src/torch_tilelang/backend.py) |
 
 ## 已交付的里程碑
 
@@ -53,7 +53,7 @@
 
 该次测量使用 `331ddd7` 和物理 5 号卡。转置加偏置与 ReLU 融合成单内核后，两个后端的设备任务仍需约 61–67 µs，eager 约为 16 µs。完整前馈层的八次内核提交也是可测量的开销，PTO 的预分配提交探针约为 60 µs。[配对测量与波动说明](benchmarks/transformer/attribution.zh.md)
 
-布局优化计划先在转置加偏置上验证分块读取的设备耗时，再扩展覆盖。对当前实现做新一轮性能归因，需要先修正上述探针。验收用例包括 `x[:, ::2] + bias`、连续偏移切片的末轴求和，以及 `A @ B.T`，分别核对寻址、复制情况、数值及输出步幅。
+布局优化计划先在转置加偏置上验证分块读取的设备耗时，再扩展覆盖。[当前归因探针](benchmarks/launches.zh.md) 已能在分区命中缓存时记录运行器和实际内核调用。验收用例包括 `x[:, ::2] + bias`、连续偏移切片的末轴求和，以及 `A @ B.T`，分别核对寻址、复制情况、数值及输出步幅。
 
 <a id="fusion-proposals"></a>
 
@@ -63,10 +63,10 @@
 
 ### P1　评估端到端收益并选择多组融合
 
-[PR #6](https://github.com/easy-tilelang/torch-tilelang/pull/6) 的实验表明，内核累计耗时下降时，主机调度、索引回读和同步仍可能使端到端耗时上升。后续用当前实现验证以下两项设计。
+[PR #6](https://github.com/easy-tilelang/torch-tilelang/pull/6) 的实验表明，内核累计耗时下降时，主机调度、索引回读和同步仍可能使端到端耗时上升。先区分内核收益与完整调用收益，再决定是否扩展选型。
 
-1. **单独测量合并启动的收益。** 参考[启动次数对照实验](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/scripts/benchmark_indexed_launches.py)，固定设备、输入、编译配置和归约实现，预分配输出，交替测量独立启动与合并启动。记录内核启动次数和设备累计耗时，再测量包含分区调度和动态检查的同步端到端耗时。首次编译与稳定执行分开报告，跨进程复测选型是否稳定。
-2. **在同一区域内选择多个融合组。** 对无副作用的连续 FX 子图，以各候选相对基线节省的设备时间为权重，用[加权区间调度](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/src/torch_tilelang/selection.py#L41-L61)选出总收益最大的互不重叠组合。保留组间 Torch 算子的执行顺序，不跨越原位写入。组合后重新校验完整区域并计时。即使各组单独加速，若组合校验失败或端到端耗时回退超过阈值，仍保留原方案。
+1. **已完成合并启动对照基准。** 参考[启动次数对照实验](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/scripts/benchmark_indexed_launches.py)，以同一分组归约实现比较两次启动与一次启动，分别测量预分配回放、完整调用与实际选型。[测量方法与跨进程复测](benchmarks/launches.zh.md)
+2. **待验证同一区域内的多组选择。** 对无副作用的连续 FX 子图，以各候选相对基线节省的设备时间为权重，用[加权区间调度](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/src/torch_tilelang/selection.py#L41-L61)选出总收益最大的互不重叠组合。保留组间 Torch 算子的执行顺序，不跨越原位写入。组合后重新校验完整区域并计时。即使各组单独加速，若组合校验失败或端到端耗时回退超过阈值，仍保留原方案。
 
 验收时，在两组 `Linear + ReLU` 之间保留一次由 Torch 执行的残差加法。用可控计时验证候选重叠、局部编译失败和组合后变慢时的选择与回退逻辑，用真机实测判断是否加速。
 

@@ -1,12 +1,52 @@
 """Regression coverage for the representative transformer benchmark."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch.nn import functional as F
 
 from scripts import benchmark_graph, transformer_timing, transformer_workloads
+from scripts import benchmark_transformer_revisions as revisions
 from torch_tilelang import GraphConfig
 from torch_tilelang.backend import GraphReport, NativeNodeReport, PartitionReport
+
+
+def test_software_versions_distinguish_loaded_source_from_distribution(monkeypatch, tmp_path):
+    loaded = SimpleNamespace(__version__="source", __file__=str(tmp_path / "tilelang" / "__init__.py"))
+    monkeypatch.setitem(sys.modules, "tilelang", loaded)
+    monkeypatch.setattr(revisions, "version", lambda name: "installed")
+    versions = revisions.software_versions()
+    assert versions["tilelang"] == "installed"
+    assert versions["tilelang_runtime"] == "source"
+
+
+@pytest.mark.parametrize("mismatch", [None, "ascendc/after", "pto/before"])
+def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, mismatch):
+    def prepare(source, target, workload, revision):
+        runtime = "other" if f"{target}/{revision}" == mismatch else "worker"
+        return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}
+
+    output = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--rounds", "3", "--output", str(output)])
+    monkeypatch.setitem(sys.modules, "transformer_timing", transformer_timing)
+    monkeypatch.setattr(revisions, "subprocess", SimpleNamespace(check_output=lambda *a, **kw: "baseline", run=lambda *a, **kw: None))
+    monkeypatch.setattr(revisions.shutil, "unpack_archive", lambda *args: None)
+    monkeypatch.setattr(revisions, "ProcessPoolExecutor", lambda **kwargs: ThreadPoolExecutor(max_workers=1))
+    monkeypatch.setattr(revisions, "software_versions", lambda: {"tilelang_runtime": "parent"})
+    monkeypatch.setattr(revisions, "prepare", prepare)
+    monkeypatch.setattr(revisions, "measure", lambda scope, method: 1.0)
+
+    if mismatch:
+        with pytest.raises(RuntimeError, match=mismatch):
+            revisions.main()
+        assert not output.exists()
+    else:
+        revisions.main()
+        assert json.loads(output.read_text())["versions"] == {"tilelang": "installed", "tilelang_runtime": "worker"}
 
 
 @pytest.mark.parametrize("name", ["ffn", "attention"])

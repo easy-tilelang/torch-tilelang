@@ -9,6 +9,7 @@
 | [项目架构导览（HTML）](architecture.zh.html) | 浏览编译流程、模块依赖和 Ascend 推理示例 |
 | [功能开发现状（HTML）](architecture-v2.zh.html) | 按支持程度筛选算子、布局、分区和运行时能力，查找边界与验证入口 |
 | [Ascend 功能完善计划](roadmap.zh.md) | 查看已完成的里程碑、当前限制、后续优先级和验收标准 |
+| [图执行归因与合并启动对照](benchmarks/launches.zh.md) | 对照实际内核调用、预分配回放与同步端到端耗时，复测融合选型 |
 | [DLRM 编译融合实测](benchmarks/dlrm/README.zh.md) · [交互图解](benchmarks/dlrm/index.html) · [TIR 对照](benchmarks/dlrm/index.html#tir) | 跟踪 feat/support_extend 的 22 个 FX 计算节点如何映射到 11 个设备内核，逐行查看融合前后的 TIR，对比 Eager、关闭融合和开启融合的实测耗时 |
 | [Transformer 子图基准](benchmarks/transformer/README.zh.md) | 按测量版本查看前馈层与注意力在 AscendC、PTO 上的分区、耗时和配对测量数据 |
 | [Transformer 耗时归因](benchmarks/transformer/attribution.zh.md) | 查看转置加法、融合加法与 ReLU、前馈层的设备任务、主机探针及历史复现条件 |

@@ -10,7 +10,6 @@ from contextlib import ExitStack
 from functools import partial
 import hashlib
 from importlib.metadata import version
-from importlib.util import find_spec
 import json
 import multiprocessing
 import os
@@ -54,7 +53,7 @@ def prepare(source, target, workload_name, revision):
         workload_name + "_inputs": [list(value.shape) for value in workload.inputs],
         workload.probe_name + "_input": list(workload.probe_inputs[0].shape),
     }
-    return torch.npu.get_device_name(0), shapes, reports
+    return torch.npu.get_device_name(0), shapes, reports, software_versions()
 
 
 def measure(scope, method):
@@ -63,7 +62,7 @@ def measure(scope, method):
     return _measure_round(_CALLS[scope], "npu:0", method)
 
 
-def compare(target, sources, rounds, workload_name):
+def compare(target, sources, rounds, workload_name, *, versions):
     from transformer_timing import _paired_ratio, benchmark_callables
 
     cases = {}
@@ -72,7 +71,12 @@ def compare(target, sources, rounds, workload_name):
         for name, source in sources.items():
             print(f"{target}: validating {name} {workload_name}", flush=True)
             worker = stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")))
-            device_name, shapes, reports[name] = worker.submit(prepare, source, target, workload_name, name).result()
+            device_name, shapes, reports[name], loaded = worker.submit(prepare, source, target, workload_name, name).result()
+            # The report has one environment for both revisions and both backends.
+            if not versions:
+                versions.update(loaded)
+            elif versions != loaded:
+                raise RuntimeError(f"Inconsistent software versions for {target}/{name}: expected {versions}, got {loaded}")
             for scope in reports[name]:
                 cases.setdefault(scope, {})[name] = (worker, scope)
 
@@ -97,7 +101,11 @@ def source_hash(source):
 
 
 def software_versions():
+    import tilelang
+
     versions = {name: version(name) for name in ("torch", "torch-npu", "tilelang")}
+    # A source checkout on PYTHONPATH can override the installed distribution.
+    versions["tilelang_runtime"] = tilelang.__version__
     cann = os.environ.get("ASCEND_TOOLKIT_HOME")
     manifests = {"driver": (Path("/usr/local/Ascend/driver/version.info"), "Version=")}
     if cann:
@@ -105,8 +113,8 @@ def software_versions():
     for name, (path, prefix) in manifests.items():
         if path.is_file():
             versions[name] = next((line[len(prefix):] for line in path.read_text().splitlines() if line.startswith(prefix)), None)
-    tilelang = Path(find_spec("tilelang").origin).resolve().parents[1]
-    for name, path in (("tilelang_git", tilelang), ("tvm_git", tilelang / "3rdparty/tvm")):
+    checkout = Path(tilelang.__file__).resolve().parents[1]
+    for name, path in (("tilelang_git", checkout), ("tvm_git", checkout / "3rdparty/tvm")):
         if (path / ".git").exists():
             versions[name] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
     return versions
@@ -134,11 +142,13 @@ def main():
             "workload": args.workload, "dtype": "bfloat16", "seed": 0, "partition_policy": "ordered", "fusion": "off",
             "device": "npu:0", "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
             "cpu_affinity": sorted(os.sched_getaffinity(0)), "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
-            "python": platform.python_version(), "versions": software_versions(),
+            "python": platform.python_version(), "versions": {},
             "backends": {},
         }
         for target in ("ascendc", "pto"):
-            result["device_name"], shapes, result["backends"][target] = compare(target, sources, args.rounds, args.workload)
+            result["device_name"], shapes, result["backends"][target] = compare(
+                target, sources, args.rounds, args.workload, versions=result["versions"],
+            )
         result.update(shapes)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + "\n")

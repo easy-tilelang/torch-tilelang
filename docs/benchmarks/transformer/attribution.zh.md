@@ -51,4 +51,4 @@ ASCEND_RT_VISIBLE_DEVICES=5 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/src${PYTHON
   --source-revision 331ddd7 --rounds 6 --output "$bench_dir/graph-attribution.json"
 ```
 
-对 `8a8a84b` 自身做归因时存在已复现的限制。预热后的分区命中缓存会直接调用运行器的 `_run_with_storage_formats`，脚本只在 `TorchGraphRunner.__call__` 上采集运行器。第一项 `ascendc transpose_add` 便会在 `capture_launches` 解包时得到 `ValueError: not enough values to unpack`。上面的命令用于复测历史包。若要测量 `8a8a84b` 的整图 event 和端到端耗时，可以使用 `scripts/benchmark_graph.py --workload ffn --bench` 或 `--workload attention --bench`，这两个入口也记录分区与内核数。[归因探针](../../../scripts/benchmark_graph_attribution.py) · [分区运行器](../../../src/torch_tilelang/backend.py) · [整图基准](../../../scripts/benchmark_graph.py)
+以上命令用于复测历史版本。测量当前代码时请使用[图执行归因与合并启动对照](../launches.zh.md)中的命令。
