@@ -20,7 +20,8 @@ from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBa
 from .fx_ops import (
     AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
     autocast_dtype, example_value, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
-    has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_plain_module, is_plain_tensor, matmul_args,
+    check_fp32_matmul, has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_matrix_op,
+    is_plain_module, is_plain_tensor, matmul_args,
     linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_constraint, rms_norm_args,
     reduction_args, rms_norm_argument_reason, softmax_args, tensor_effect_reason, transpose_view_input,
 )
@@ -42,6 +43,7 @@ BAG_RULE = HorizontalRule(BAG_SUM_TARGETS)
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 ASCEND_SCALAR_ROUNDING_ATTR = "torch_tilelang.requires_ascend_scalar_rounding"
 NPU_AUTOCAST_ATTR = "torch_tilelang.npu_autocast_dtype"
+FP32_MATMUL_ATTR = "torch_tilelang.requires_fp32_matmul"
 
 
 def _has_forward_hooks(gm: torch.fx.GraphModule) -> bool:
@@ -144,6 +146,7 @@ class _AscendFXImporter(TorchFXImporter):
         self.fuse_gather = False
         self.horizontal = HorizontalGroups(horizontal_capacity)
         self.requires_ascend_scalar_rounding = False
+        self.requires_fp32_matmul = False
 
     def check_results(self, inputs, *, npu_autocast) -> str | None:
         # A partition can be re-specialized with new shapes after capture.
@@ -168,6 +171,10 @@ class _AscendFXImporter(TorchFXImporter):
                 if shape != tuple(expected.shape):
                     raise UnsupportedGraphError(f"{node.name} has Relax shape {shape}, but FX expects {tuple(expected.shape)}")
             # Offline imports must carry the same restriction into execution.
+            # Check the source operation even if it lowers to a multiply or
+            # its only consumer will be fused into an indexed dot product.
+            if info.dtype == "float32" and is_matrix_op(node, self.named_modules):
+                self.requires_fp32_matmul = True
             required = npu_autocast_constraint(node, self.named_modules, str(info.dtype))
             if required is not None:
                 if npu_autocast is not None and required != str(npu_autocast).removeprefix("torch."):
@@ -838,6 +845,8 @@ def fx_to_relax(
         custom_convert_map=custom_map,
     )
     autocast_constraint = importer.check_results(inputs, npu_autocast=amp_dtype if device.type == "npu" else None)
+    if importer.requires_fp32_matmul:
+        check_fp32_matmul(device)
     has_transposes = bool(transposes or importer.transpose_views)
     if (any(alignments) or has_transposes) and not all(has_compact_strides(v) or is_dense_transpose(v) for v in example_inputs):
         # A zero-offset operand with unusual singleton strides can determine
@@ -867,5 +876,7 @@ def fx_to_relax(
         mod["main"] = mod["main"].with_attr(ASCEND_SCALAR_ROUNDING_ATTR, 1)
     if autocast_constraint is not None:
         mod["main"] = mod["main"].with_attr(NPU_AUTOCAST_ATTR, autocast_constraint)
+    if importer.requires_fp32_matmul:
+        mod["main"] = mod["main"].with_attr(FP32_MATMUL_ATTR, 1)
     record("lowered", mod, importer.env, [k for k, v in (("fuse_bags", fuse_bags), ("fuse_gather", fuse_gather)) if v])
     return mod

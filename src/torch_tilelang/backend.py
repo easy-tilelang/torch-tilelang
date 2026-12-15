@@ -24,8 +24,8 @@ from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, autocast_dtype, example_value,
     function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
-    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason,
-    reshape_contiguous, rms_norm_argument_reason, tensor_effect_reason, transpose_view_input,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason, npu_matmul_mode,
+    UnsupportedMatmulMode, reshape_contiguous, rms_norm_argument_reason, tensor_effect_reason, transpose_view_input,
 )
 from .fx_reference import PartitionSources
 from .fx_views import bmm_transpose_operands, is_reshape_call, materialize_views, reshape_view_args, rewrite_bmm_transposes
@@ -286,6 +286,7 @@ class _CompiledPartition(torch.nn.Module):
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
+        self._matmul_mode = None
         self._signature = None
         self._runner = None
         self.diagnostics = None
@@ -306,7 +307,8 @@ class _CompiledPartition(torch.nn.Module):
             if self.config.strict:
                 raise
             logger.debug("Ascend partition %s uses Torch: %s", self.report.name, error, exc_info=True)
-            return self.reference.forward, f"{type(error).__name__}: {error}"
+            mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
+            return self.reference.forward, f"{type(error).__name__}: {error}", mode
 
         from .fusion import GraphValidationError, validate_runner
 
@@ -315,15 +317,18 @@ class _CompiledPartition(torch.nn.Module):
         except GraphValidationError as error:
             if self.config.strict:
                 raise
-            return self.reference.forward, str(error)
+            return self.reference.forward, str(error), None
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
+        # Only the imported operation knows its dtype after internal casts.
+        mode = "FP32" if baseline.requires_fp32_matmul else None
         if self.config.fusion != "profile":
-            return baseline, None
+            return baseline, None, mode
 
         from .candidates import profile_rewrites
 
         selected, comparison = self._initial_fusion(mod, baseline, args, pool)
-        return profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison), None
+        runner = profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
+        return runner, None, mode
 
     def _initial_fusion(self, mod, baseline, args, pool):
         """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""
@@ -363,12 +368,14 @@ class _CompiledPartition(torch.nn.Module):
         signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
         run_with_storage_formats = None
         with self._compile_lock:
-            if signature != self._signature:
+            if signature != self._signature or (
+                self._matmul_mode is not None and npu_matmul_mode(compute_device(args)) != self._matmul_mode
+            ):
                 if self.diagnostics is None:
-                    runner, fallback_reason = self._prepare(args)
+                    runner, fallback_reason, mode = self._prepare(args)
                 else:
                     with self.diagnostics.capture(self.report.name, args):
-                        runner, fallback_reason = self._prepare(args)
+                        runner, fallback_reason, mode = self._prepare(args)
                         record("event", "final", fallback=fallback_reason, decision=getattr(runner, "fusion_decision", None))
                         record("finish", runner)
                 self.report.kernel_count = getattr(runner, "kernel_count", 0)
@@ -380,6 +387,7 @@ class _CompiledPartition(torch.nn.Module):
                 self.report.execution_backend = getattr(runner, "execution_backend", None) or self.report.execution_backend
                 self._runner = runner
                 self._signature = signature
+                self._matmul_mode = mode
             else:
                 runner = self._runner
                 run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)

@@ -340,12 +340,45 @@ def autocast_dtype(device: torch.device | None) -> torch.dtype | None:
     return None
 
 
+def is_matrix_op(node: torch.fx.Node, submodules) -> bool:
+    if node.op == "call_module":
+        return isinstance(submodules[node.target], torch.nn.Linear)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    return name in _MATRIX_OPS
+
+
+class UnsupportedMatmulMode(UnsupportedGraphError):
+    """The fallback is valid only while this matrix precision mode is active."""
+
+    def __init__(self, mode: str):
+        super().__init__(f"FP32 matrix multiplication in {mode} mode requires native Torch")
+        self.mode = mode
+
+
+def npu_matmul_mode(device: torch.device | None) -> str:
+    """Return the effective mode for matrix operations with FP32 operands."""
+    if device is None or device.type != "npu":
+        return "FP32"
+    matmul = torch.npu.matmul
+    # Explicit Cube modes take precedence, including KEEP_DTYPE (zero).
+    mode = getattr(matmul, "cube_math_type", None)
+    if mode is not None:
+        return "FP32" if mode == torch.npu.CubeMathType.KEEP_DTYPE else mode.name
+    return "HF32" if matmul.allow_hf32 else "FP32"
+
+
+def check_fp32_matmul(device: torch.device) -> None:
+    mode = npu_matmul_mode(device)
+    if mode != "FP32":
+        raise UnsupportedMatmulMode(mode)
+
+
 def npu_autocast_constraint(node: torch.fx.Node, submodules, dtype: str) -> str | None:
     """Return the compatible AMP dtype, 'disabled', or None for an unrestricted result."""
+    if is_matrix_op(node, submodules):
+        return dtype if dtype in ("float16", "bfloat16") else "disabled"
     module = submodules[node.target] if node.op == "call_module" else None
     name = node.target if node.op == "call_method" else function_name(node.target)
-    if name in _MATRIX_OPS or isinstance(module, torch.nn.Linear):
-        return dtype if dtype in ("float16", "bfloat16") else "disabled"
     if dtype in ("float16", "bfloat16") and (
         isinstance(module, torch.nn.Softmax)
         or (name == "softmax" and softmax_args(node).dtype is None)

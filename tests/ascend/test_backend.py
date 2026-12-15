@@ -1469,3 +1469,107 @@ def test_direct_runner_rechecks_npu_autocast(target, execution_backend, sample_d
         fixed = build_runner(fx_to_relax(explicit, (x.to(sample_device),)), config)
         torch.testing.assert_close(fixed(x), explicit(x))
     torch.testing.assert_close(runner(x), gm(x))
+
+
+@pytest.fixture
+def matmul_settings():
+    settings = torch.npu.matmul
+    if getattr(settings, "cube_math_type", None) is not None:
+        pytest.skip("An explicit Cube mode overrides allow_hf32")
+    initial = settings.allow_hf32
+    try:
+        yield settings
+    finally:
+        settings.allow_hf32 = initial
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+@pytest.mark.parametrize("initial", [False, True])
+def test_fp32_matmul_tracks_hf32_across_calls(matmul_settings, target, execution_backend, policy, initial):
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target, execution_backend=execution_backend, partition_policy=policy))
+    compiled = torch.compile(torch.mm, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.ones(64, 64, device="npu")
+    w = torch.ones_like(x)
+    # All ones pass initial validation in either mode. Reuse the same inputs
+    # with values that distinguish full FP32 from rounded matrix operands.
+    matmul_settings.allow_hf32 = initial
+    torch.testing.assert_close(compiled(x, w), x.mm(w))
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled == (not initial)
+    x.zero_()
+    x[:, 0], x[:, 1] = 1 + 2**-12, -1
+    matmul_settings.allow_hf32 = True
+    torch.testing.assert_close(compiled(x, w), x.mm(w), atol=0, rtol=0)
+    assert "HF32" in part.fallback_reason
+    matmul_settings.allow_hf32 = False
+    torch.testing.assert_close(compiled(x, w), x.mm(w), atol=0, rtol=0)
+    assert len(reports) == 1 and part.compiled and part.fallback_reason is None
+    assert (part.compiled_calls, part.fallback_calls) == ((1, 2) if initial else (2, 1))
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("entry", ["dynamo", "unannotated_fx"])
+def test_hf32_does_not_invalidate_low_precision_matmul(monkeypatch, matmul_settings, dtype, entry):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config("ascend", "tvm_ffi"))
+    x = torch.ones(16, 16, device="npu", dtype=dtype)
+    w = torch.ones_like(x)
+    if entry == "unannotated_fx":
+        compiled = backend(torch.fx.symbolic_trace(lambda a, b: a.mm(b)), (x, w))
+    else:
+        compiled = torch.compile(torch.mm, backend=backend, fullgraph=True, dynamic=False)
+    for enabled in (False, True):
+        matmul_settings.allow_hf32 = enabled
+        torch.testing.assert_close(compiled(x, w), x.mm(w))
+    (report,) = reports
+    (part,) = report.partitions
+    # The result cast may be a separate kernel. Only one plan was compiled.
+    assert part.compiled_calls == 2 and len(kernels) == part.kernel_count > 0
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_hf32_only_invalidates_fp32_matrix_partition(monkeypatch, matmul_settings, policy):
+    # Native sin separates the matrix product from a compiled FP32 ReLU.
+    def run(x, w):
+        return torch.relu(torch.sin(x @ w))
+
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(GraphConfig(partition_policy=policy))
+    compiled = torch.compile(run, backend=backend, fullgraph=True, dynamic=False)
+    args = tuple(torch.ones(64, 64, device="npu") for _ in range(2))
+    for enabled in (True, False, True):
+        matmul_settings.allow_hf32 = enabled
+        torch.testing.assert_close(compiled(*args), run(*args))
+    (report,) = reports
+    (matrix,) = [p for p in report.partitions if p.fallback_reason]
+    (relu,) = [p for p in report.partitions if p.compiled]
+    assert "HF32" in matrix.fallback_reason and (matrix.compiled_calls, matrix.fallback_calls) == (1, 2)
+    assert (relu.compiled_calls, relu.fallback_calls) == (3, 0)
+    assert len(kernels) == 2
+
+
+@tilelang.testing.requires_ascend
+def test_hf32_rejects_incompatible_fixed_and_strict_plans(matmul_settings):
+    matmul_settings.allow_hf32 = False
+    gm = torch.fx.symbolic_trace(lambda x, w: x @ w)
+    args = tuple(torch.ones(64, 64, device="npu") for _ in range(2))
+    fixed = build_runner(fx_to_relax(gm, tuple(x.cpu() for x in args)))
+    strict = make_backend(GraphConfig(strict=True))(gm, args)
+    torch.testing.assert_close(strict(*args), gm(*args))
+    matmul_settings.allow_hf32 = True
+    with pytest.raises(UnsupportedGraphError, match="HF32"):
+        fx_to_relax(gm, args)
+    for runner in (strict, fixed):
+        with pytest.raises(UnsupportedGraphError, match="HF32"):
+            runner(*args)
+    matmul_settings.allow_hf32 = False
+    for runner in (strict, fixed):
+        torch.testing.assert_close(runner(*args), gm(*args))
