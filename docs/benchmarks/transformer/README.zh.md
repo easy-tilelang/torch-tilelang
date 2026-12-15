@@ -17,6 +17,8 @@ ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 PYTHONPATH="$PWD/src${PYTHONPATH:+
 
 JSON 中的 `graph` 给出两次正确性验证的分区与回退计数，`local_operator` 给出局部算子的执行信息，`timing.scopes` 包含各轮 event 和端到端时间（毫秒）。下方历史表格统一换算为微秒。
 
+当前的跨版本基准由各编译子进程上报[软件版本](../launches.zh.md)，汇总在 JSON 顶层的 `versions`。两版源码在 AscendC 和 PTO 上使用的软件版本必须一致，否则脚本会指出不一致的后端和版本组并停止对照。
+
 ## 优化前的两个子图
 
 | 子图 | 输入和运算 | 每次执行的 TileLang 分区和内核 | 计划内的 Torch 节点 |

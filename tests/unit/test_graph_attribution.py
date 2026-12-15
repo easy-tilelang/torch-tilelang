@@ -48,6 +48,7 @@ def test_device_snapshot_prefers_complete_process_and_usage_data(monkeypatch):
 
 @pytest.mark.parametrize("responses", [
     [FileNotFoundError("npu-smi")],
+    [UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")],
     [subprocess.CompletedProcess([], 0, "processes", ""), subprocess.CompletedProcess([], 1, "", "query failed")],
     [subprocess.TimeoutExpired("npu-smi", 10)],
 ])
@@ -59,11 +60,15 @@ def test_device_snapshot_falls_back_to_asys_for_same_physical_device(monkeypatch
     assert run.call_args.args[0] == ["asys", "info", "-r", "status", "-d", "3"]
 
 
-def test_device_snapshot_rejects_asys_error_with_zero_exit_status(monkeypatch):
-    run = Mock(side_effect=[FileNotFoundError("npu-smi"), subprocess.CompletedProcess([], 0, "\n", "invalid device")])
+@pytest.mark.parametrize(("response", "reason"), [
+    (subprocess.CompletedProcess([], 0, "\n", "invalid device"), "invalid device"),
+    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "invalid start byte"),
+])
+def test_device_snapshot_reports_both_tool_failures(monkeypatch, response, reason):
+    run = Mock(side_effect=[FileNotFoundError("npu-smi"), response])
     monkeypatch.setattr(subprocess, "run", run)
     error = attribution.device_snapshot("3")["unavailable"]
-    assert "npu-smi" in error and "asys" in error and "invalid device" in error
+    assert "npu-smi" in error and "asys" in error and reason in error
 
 
 def test_missing_device_utilities_only_mark_snapshot_unavailable(monkeypatch):

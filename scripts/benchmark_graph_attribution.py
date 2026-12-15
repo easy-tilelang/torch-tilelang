@@ -245,7 +245,7 @@ def device_snapshot(physical):
         for field, options in fields.items():
             try:
                 result = subprocess.run([tool, "info", *options], capture_output=True, text=True, timeout=10)
-            except (OSError, subprocess.TimeoutExpired) as error:
+            except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
                 errors.append(f"{tool}: {error}")
                 break
             # asys can exit successfully with only an error on stderr.

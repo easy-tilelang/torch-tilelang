@@ -7,6 +7,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
+复测时请核对报告中的 `versions`。`tilelang` 是已安装的发行包版本，`tilelang_runtime` 是执行编译的进程实际加载的版本。通过 `PYTHONPATH` 使用源码时，两者可能不同。若能定位 Git 仓库，`tilelang_git` 和 `tvm_git` 还会记录对应提交。
+
 ## 合并启动能节省多少时间
 
 [分组求和基准](../../scripts/benchmark_grouped_launches.py) 使用四张独立的 FP32 表，每张为 `1024 × 16`，默认每表 128 个包，每包 5 个索引。索引与偏移都在设备上，使用 int32。脚本在同一进程内比较两类方案。
@@ -28,7 +30,7 @@ do
 done
 ```
 
-每个进程都使用独立的空调优参数缓存，底层 TileLang 编译缓存仍可复用。实际选型沿用框架默认配置，只指定目标后端和融合模式。比较 `plans.profile.partition` 中的 `fusion_decision`、`kernel_count` 和各轮耗时，确认选型和收益能否复现。使用同一个调优参数缓存路径还可测量缓存复用。源码检出可能覆盖已安装的 TileLang 包，复测时核对 `versions.tilelang_runtime` 和 `versions.tilelang_git`。
+每个进程都使用独立的空调优参数缓存，底层 TileLang 编译缓存仍可复用。实际选型沿用框架默认配置，只指定目标后端和融合模式。比较 `plans.profile.partition` 中的 `fusion_decision`、`kernel_count` 和各轮耗时，确认选型和收益能否复现。使用同一个调优参数缓存路径还可测量缓存复用。
 
 - 调整 `--bags` 可以改变每表工作量。两种方案的每表核数不一致时，脚本会拒绝对照。
 - 默认每张表使用独立索引与偏移。使用 `--target pto` 可测量 PTO。两端都用 int32，避免向量化归约在 PTO 上分配不支持的 int64 局部变量。
@@ -73,4 +75,4 @@ python scripts/benchmark_graph_attribution.py --source-revision HEAD --rounds 6 
 
 `--rounds` 控制主机探针和 event、wall 计时。设备跟踪单独采集每种方案的 6 次调用（`device_profile_calls`）。探针逐项核对编译计划与 `device_profile` 的任务名称和顺序，数量相同但名称或顺序不同也会拒绝生成报告。
 
-每组测量前后的设备快照保存在 `device_before`、`device_after`。探针优先使用 `npu-smi` 查询 `proc-mem` 和 `usages`。命令缺失、超时、失败或返回空结果时，改用 `asys info -r status -d <物理卡号>`，将原始输出保存在 `status`。快照的 `source` 标明实际使用的工具。两种工具都不可用时，`unavailable` 记录原因，基准继续执行。仅凭 `asys` 提供的健康状态、利用率和 HBM 用量无法确认设备独占。
+每组测量前后的设备快照保存在 `device_before`、`device_after`。探针优先使用 `npu-smi` 查询 `proc-mem` 和 `usages`。命令缺失、超时、执行失败、返回空结果或输出无法解码时，改用 `asys info -r status -d <物理卡号>`，将原始输出保存在 `status`。快照的 `source` 标明实际使用的工具。两种工具都不可用时，`unavailable` 记录各自的失败原因，基准继续执行。仅凭 `asys` 提供的健康状态、利用率和 HBM 用量无法确认设备独占。

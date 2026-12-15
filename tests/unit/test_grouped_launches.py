@@ -85,15 +85,23 @@ def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags,
     ("accepted", [1, 1, 2, 1, 1], None),
     ("rejected", [2] * 5, 1),
     ("unavailable", [1] * 5, None),
+    ("initial_only", [1] * 5, None),
     ("not_run", [1] * 5, None),
 ])
 def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monkeypatch, outcome, profile_wall, ratio):
     def select(runners, inputs, device, repeats):
         assert repeats == GraphConfig.benchmark_repeats and len(runners) > 1
-        if outcome == "unavailable":
+        if outcome == "initial_only":
+            assert [runner.kernel_count for runner in runners[:2]] == [4, 4]
+            assert any(runner.kernel_count < 4 for runner in runners[2:])
+        if outcome in ("unavailable", "initial_only"):
             raise MeasurementUnavailableError("incomplete trace")
         trial_ms = 1 if outcome == "accepted" else 3
         return [(2,) * repeats] + [(trial_ms,) * repeats] * (len(runners) - 1)
+
+    def measure_initial(runners, inputs, device, repeats):
+        assert [runner.kernel_count for runner in runners] == [4, 4]
+        return [(2,) * repeats, (1,) * repeats]
 
     def capture(run, counts, repeats, batches):
         assert counts == (2, 1) and batches == 64
@@ -121,6 +129,11 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
     monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "mspti")
     if outcome == "not_run":
         monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 1)
+    if outcome == "initial_only":
+        # Defer the initial candidate to the grouped trace, then resolve it separately on failure.
+        monkeypatch.setattr("torch_tilelang.backend.compute_device", candidates.compute_device)
+        monkeypatch.setattr("torch_tilelang.backend.autocast_dtype", lambda _: None)
+        monkeypatch.setattr(profiler, "measure_kernel_plans", measure_initial)
     monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
     monkeypatch.setattr(benchmark, "benchmark_callables", paired)
@@ -129,11 +142,15 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
     assert cpu_bags == ["off", "off", "off", "profile"]
     assert report["plans"]["off"]["partition"]["fusion_decision"] is None
     profile = report["plans"]["profile"]["partition"]
-    assert profile["fusion_decision"]["accepted"] == (outcome == "accepted")
+    decision = profile["fusion_decision"]
+    assert decision["accepted"] == (outcome in ("accepted", "initial_only"))
+    if outcome == "initial_only":
+        assert decision["baseline_device_ms"] == [2] * GraphConfig.benchmark_repeats
+        assert decision["candidate_device_ms"] == [1] * GraphConfig.benchmark_repeats
     assert profile["kernel_count"] == (1 if outcome == "accepted" else 4)
     if outcome == "not_run":
         assert report["selection_measurement"] == {"status": "not_run"}
-    elif outcome == "unavailable":
+    elif outcome in ("unavailable", "initial_only"):
         assert report["selection_measurement"] == {"status": "unavailable", "reason": "incomplete trace"}
     else:
         assert report["selection_measurement"] == {"status": "measured", "rounds": GraphConfig.benchmark_repeats}
@@ -145,6 +162,7 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
     raw = report["timing"]["preallocated"]
     assert raw["split"]["kernel_ms"] == [0.004] * 5
     assert raw["merged"]["median_kernel_ms"] == 0.002
+    assert report["timing"]["selection"]["off"]["wall_ms"] == [2] * 5
     assert report["timing"]["selection"]["profile"]["wall_ms"] == profile_wall
     assert report["wall_speedup"] == {"split_over_merged": 2, "off_over_profile": ratio}
 
