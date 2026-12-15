@@ -339,7 +339,7 @@ assert activated[2, 1].item() == 5
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
    - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。
-   - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。
+   - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。开启融合选优后，若静态紧凑输入均为 FP16 或均为 BF16，拼接后立即转为 FP32，可在同一个内核中按段读取、转换并写回。其他类型组合或额外变换不走此候选。[拼接测试](../tests/ascend/test_concat_cast.py)
    - 张量索引支持三维输入的 `x[:, i, j]`，其中 `i` 和 `j` 是等长的一维整数向量。两种分区策略都将 `x[0]` 这类张量整数索引留给 Torch。直接导入不支持的索引时抛出 `UnsupportedGraphError`。
    - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。按当前 Ascend 求和语义，`include_last_offset=True` 时袋数为偏移数减一，末袋读至索引向量末尾，即使末偏移小于索引总数。CPU eager 在这种情况下可能提前截断。[真机测试](../tests/ascend/test_embedding_bag_execution.py)
    - `torch.addmm`、`Tensor.addmm` 和 `aten.addmm.default` 使用相同的参数规则。矩阵与可广播的偏置均为 FP32、`alpha=1`、`beta` 为 0 或 1 时，后端可将其转换为矩阵乘和可选的偏置加法。`beta=0` 时仍校验偏置形状和类型，但不读取其数值，避免传播 NaN。

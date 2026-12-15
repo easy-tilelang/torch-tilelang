@@ -67,7 +67,7 @@ def _clamp(value, low, high):
 
 
 def try_schedule_concat(func: tirx.PrimFunc, config=None):
-    """Schedule a canonical ``torch.cat`` PrimFunc; return None when not a match."""
+    """Schedule a canonical cat, optionally followed by widening to float32."""
     if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         return None
     try:
@@ -78,9 +78,18 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     except (ElementwiseScheduleError, ConcatScheduleError):
         return None
 
-    if any(b.dtype != output.dtype for b in inputs):
+    source_dtype = inputs[0].dtype
+    if any(b.dtype != source_dtype for b in inputs):
         return None
-    if not matches_te(func, lambda *xs: topi.concatenate(xs, axis)):
+    widen = source_dtype != output.dtype
+    if widen and output.dtype != "float32":
+        return None
+
+    def reference(*xs):
+        joined = topi.concatenate(xs, axis)
+        return topi.cast(joined, output.dtype) if widen else joined
+
+    if not matches_te(func, reference):
         return None
 
     out_shape = static_shape(output)
@@ -102,6 +111,8 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     for buffer, offset, length in reversed(parts[:-1]):
         load, in_range = value_of(buffer, offset, length)
         expression = tirx.Select(in_range, load, expression)
+    if widen:
+        expression = tirx.Cast(output.dtype, expression)
 
     tile_size = int(getattr(config, "tile_size", 1024))
     threads = int(getattr(config, "threads", 128))
@@ -135,4 +146,6 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
     body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
     scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads)
+    if widen:
+        scheduled = scheduled.with_attr("tl.graph_schedule", "fused_concat_cast")
     return scheduled.with_attr("tl.graph_vector_width", 1)
