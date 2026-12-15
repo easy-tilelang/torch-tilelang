@@ -38,8 +38,14 @@ def test_linear_view_abi(dtype, op, shape):
         return project
 
     runner = build_runner(mod, kernel_compiler=compiler)
-    actual = runner(*args)
-    torch.testing.assert_close(actual, op(*args), check_stride=True)
+    with torch.no_grad():
+        actual = runner(*args)
+        expected = op(*args)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        assert actual.data_ptr() == outputs[0].data_ptr()
+        assert not actual._is_view() and not expected._is_view()
+        actual.detach_()
+    assert runner.output_reductions == (True,)
     if len(shape) == 2:
         assert actual is outputs[0]
 

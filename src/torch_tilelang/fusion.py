@@ -24,7 +24,7 @@ from .diagnostics import record
 from .compat.profiler import measure as _measure
 from .compat.profiler import measure_kernel_pair
 from .errors import MeasurementUnavailableError
-from .layout import compute_device, is_reshape_view_call, is_transpose_view_call
+from .layout import compute_device, storage_op
 
 
 class GraphValidationError(RuntimeError):
@@ -119,7 +119,7 @@ def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
                 for binding in block.bindings:
                     env[binding.var] = evaluate(binding.value)
             return evaluate(expr.body)
-        if is_transpose_view_call(expr) or is_reshape_view_call(expr):
+        if storage_op(expr) is not None:
             return evaluate(expr.args[1])
         if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op) and expr.op.name == "relax.call_tir":
             dependencies, _ = _pytree.tree_flatten(evaluate(expr.args[1]))

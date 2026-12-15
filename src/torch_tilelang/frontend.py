@@ -31,7 +31,7 @@ from .guards import eliminate_dead_code
 from .horizontal import HorizontalGroups, HorizontalRule
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
+    RESHAPE_OUTPUT_SYMBOL, RESHAPE_VIEW_SYMBOL, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
     accepts_input_device, compute_device, has_compact_strides, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .ops import normalization
@@ -328,11 +328,12 @@ class _AscendFXImporter(TorchFXImporter):
         shape = resolve_view_shape(node.args[1], numel)
         if shape is None:
             raise UnsupportedGraphError("reshape_contiguous requires matching element counts")
-        return self._reshape_view(value, shape)
+        return self._reshape_storage(value, shape)
 
-    def _reshape_view(self, value, shape):
+    def _reshape_storage(self, value, shape, *, fresh_output=False):
+        symbol = RESHAPE_OUTPUT_SYMBOL if fresh_output else RESHAPE_VIEW_SYMBOL
         info = relax.TensorStructInfo(shape, value.struct_info.dtype)
-        return self.block_builder.emit(relax.op.call_pure_packed(RESHAPE_VIEW_SYMBOL, value, sinfo_args=info))
+        return self.block_builder.emit(relax.op.call_pure_packed(symbol, value, sinfo_args=info))
 
     def _bmm_nt(self, node):
         lhs, rhs = (self.env[arg] for arg in node.args)
@@ -442,7 +443,7 @@ class _AscendFXImporter(TorchFXImporter):
             if reason:
                 raise UnsupportedGraphError(reason)
             leading = tuple(map(int, x.struct_info.shape.values[:-1]))
-            x = self._reshape_view(x, (math.prod(leading), int(x.struct_info.shape[-1])))
+            x = self._reshape_storage(x, (math.prod(leading), int(x.struct_info.shape[-1])))
         elif not linear_uses_nt(x.struct_info, weight.struct_info, bias.struct_info if bias is not None else None):
             # Round once after adding the bias, before any downstream cast.
             if bias is not None:
@@ -468,7 +469,7 @@ class _AscendFXImporter(TorchFXImporter):
 
         operands = (x, weight) if bias is None else (x, weight, bias)
         result = self.block_builder.emit_te(linear_nt, *operands, primfunc_name_hint="linear_nt")
-        return self._reshape_view(result, (*leading, n)) if leading else result
+        return self._reshape_storage(result, (*leading, n), fresh_output=True) if leading else result
 
     def _addmm(self, node):
         spec = AddmmSpec.bind(node)

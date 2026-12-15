@@ -53,6 +53,41 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy)
     assert "&lt;script&gt;bad()" in html and "<script>bad()" not in html
 
 
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkeypatch, policy):
+    def project(x, weight):
+        out = torch.nn.functional.linear(x, weight)
+        return out, out.view(-1)
+
+    def compiler(func, config):
+        def kernel(x, weight, out):
+            out.copy_(torch.nn.functional.linear(x, weight))
+
+        kernel.prim_func = named_primfunc(func, config)
+        return kernel
+
+    args = torch.randn(2, 3, 7), torch.randn(5, 7)
+    gm = torch.fx.symbolic_trace(project)
+    FakeTensorProp(gm).propagate(*args)
+    config = GraphConfig(partition_policy=policy, diagnostics=str(tmp_path), strict=True)
+    run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
+    with torch.no_grad():
+        out, flat = run(*args)
+        torch.testing.assert_close((out, flat), project(*args), check_stride=True)
+        assert not out._is_view() and flat._base is out
+        out.detach_()
+        flat[0] = 123
+        assert out[0, 0, 0] == 123
+    _, data = _load(run)
+    part, = data["partitions"].values()
+    version, = part["versions"]
+    launch, = version["launches"]
+    assert launch["primitive"] == "linear_nt" and launch["fx"] == ["linear"]
+    assert version["plans"][0]["operations"][0]["fx"] == ["linear"]
+    assert version["views"] == ["view"]
+    assert not version["warnings"] and not version["unmapped"]
+
+
 def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))

@@ -10,20 +10,24 @@ from tests.ascend.test_backend import _BACKENDS, _capture_backend, _config, matm
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
 @pytest.mark.parametrize("dtype, shape, n", [
     (torch.bfloat16, (1, 5, 64), 32),
     (torch.float16, (2, 3, 5, 17), 19),
     (torch.float32, (2, 7, 33), 1),
 ])
-def test_batched_linear_reuses_weights(target, execution_backend, dtype, shape, n):
+def test_batched_linear_reuses_weights(target, execution_backend, mode, dtype, shape, n):
     torch._dynamo.reset()
     backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
     layer = torch.nn.Linear(shape[-1], n, bias=False, dtype=dtype, device="npu").eval()
     model = torch.compile(layer, backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(shape, dtype=dtype, device="npu")
-    with torch.inference_mode():
+    with mode():
         layer.weight.zero_()
-        torch.testing.assert_close(model(x), layer(x), check_stride=True)
+        actual, expected = model(x), layer(x)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        assert actual._is_view() == expected._is_view()
+        actual.detach_()
         # Exercise tail tiles and the rounding of the result before any use.
         layer.weight.fill_(128)
         x[..., 0], x[..., 1] = 1, torch.finfo(dtype).eps / 4

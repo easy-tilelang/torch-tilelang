@@ -24,7 +24,8 @@ from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_
 from .fx_ops import (
     FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, autocast_dtype, example_value,
     function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
-    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_tensor, native_function_reason, npu_matmul_mode,
+    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_reshape_source, is_plain_tensor,
+    native_function_reason, npu_matmul_mode,
     UnsupportedMatmulMode, reshape_contiguous, rms_norm_argument_reason, tensor_effect_reason, transpose_view_input,
 )
 from .fx_reference import PartitionSources
@@ -286,6 +287,7 @@ class _CompiledPartition(torch.nn.Module):
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
+        self._reshape_dispatch = ()
         self._matmul_mode = None
         self._signature = None
         self._runner = None
@@ -299,6 +301,8 @@ class _CompiledPartition(torch.nn.Module):
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
             baseline = build_runner(mod, self.config, kernel_pool=pool)
             baseline._check_device(device)
+            # A no-op dtype conversion can expose a graph input to an implicit view.
+            baseline._check_reshape_inputs(args)
             if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
                 raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         except Exception as error:
@@ -370,6 +374,8 @@ class _CompiledPartition(torch.nn.Module):
         with self._compile_lock:
             if signature != self._signature or (
                 self._matmul_mode is not None and npu_matmul_mode(compute_device(args)) != self._matmul_mode
+            ) or (
+                self._reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in self._reshape_dispatch)
             ):
                 if self.diagnostics is None:
                     runner, fallback_reason, mode = self._prepare(args)
@@ -388,6 +394,12 @@ class _CompiledPartition(torch.nn.Module):
                 self._runner = runner
                 self._signature = signature
                 self._matmul_mode = mode
+                if fallback_reason is None:
+                    self._reshape_dispatch = tuple((i, True) for i in runner.reshape_inputs)
+                else:
+                    # Import can reject an override before a plan exists. Retry
+                    # when standard dispatch is restored on any such input.
+                    self._reshape_dispatch = tuple((i, False) for i, value in enumerate(args) if not is_plain_reshape_source(value))
             else:
                 runner = self._runner
                 run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
