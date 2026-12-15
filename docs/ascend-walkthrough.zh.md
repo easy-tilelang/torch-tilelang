@@ -367,9 +367,11 @@ assert activated[2, 1].item() == 5
   - `relu` 将小于等于零的输入写为正零，并保留 NaN；
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
-- **专用 Softmax**：连续、零偏移的 BF16 `[B,M,128]` 沿末轴归一化且输出 BF16 时使用单内核。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
+- **专用 Softmax**：连续、零偏移的三维输入沿末轴归一化且输入输出同类型时，BF16 宽度 128、FP32 宽度 128、256、512 或 1024 可使用单内核。其他受支持的形状、轴或类型组合沿用分解路径。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
 - **reduction**：支持末轴及三维输入的中间轴，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致整个分区回退。
-- **gemm** 和 **batched_gemm** 共用 Cube 分块。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
+  - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程在本地展开累加一列。其他多项归约沿用线程间归约。
+  - 同一范围内，开启 `fusion="profile"` 后可对 `(values.float() * weights).sum(dim=1)` 尝试融合。权重须为 FP32 `[B,R,1]`，输出为 FP32，支持保留归约维。调度检查广播索引和完整求和域，验证和计时通过后才采用候选。
+- **gemm** 和 **batched_gemm** 通常使用 Cube 分块。无后处理的二维 FP32 矩阵乘法在输出仅一列且 `128 ≤ K ≤ 16384` 时，改由每行一个 SIMT 点积计算，避免填充整块输出。三维 `bmm` 从输出块编号得到批次、行和列，分别读取该批次的两个输入。二维 GEMM 还可融合 bias、ReLU 和类型转换。[调度实现](../src/torch_tilelang/schedules/ascend/operators.py)
   - TileLang 在生成 GM 到 L1 的搬运指令时用有符号 32 位整数计算行跨度。每个稠密输入的物理末维乘以该输入的元素字节数必须小于 `2**31`。FP32 一行最多 536,870,911 个元素，FP16 和 BF16 最多 1,073,741,823 个元素。右矩阵以 `[K, N]` 存储时取 N，以 `[N, K]` 存储时取 K。批次数和 FP32 累加器不参与这项计算。
   - 两种分区策略在布局已知时提前检查，超限的操作交给 PyTorch。调度器还会检查实际 TIR 输入缓冲区。收缩维度为 1 时，只有转换成逐元素乘法的 `bmm` 和二维 FP16 `mm/matmul` 跳过这项检查。[边界测试](../tests/unit/test_gemm_dma.py)
 

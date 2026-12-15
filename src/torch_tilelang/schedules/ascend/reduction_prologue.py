@@ -6,7 +6,7 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import tirx
 
-from .operators import _equal, _finish, _nodes, _prepare, _settings, _shape
+from .operators import _column_sum, _equal, _finish, _nodes, _prepare, _settings, _shape, _short_middle_axis
 
 
 def _product_term(buffers, batch, position, head, column):
@@ -54,7 +54,7 @@ def _matches_sum(block, buffers, extent, make_term):
     domains = [*_shape(output), extent]
     if len(axes) != len(domains):
         return False
-    for axis, size, kind in zip(axes, domains, [tirx.IterVar.DataPar] * 3 + [tirx.IterVar.CommReduce]):
+    for axis, size, kind in zip(axes, domains, [tirx.IterVar.DataPar] * len(output.shape) + [tirx.IterVar.CommReduce]):
         if axis.iter_type != kind or not _equal(axis.dom.min, 0) or not _equal(axis.dom.extent, size):
             return False
     spatial = [axis.var for axis in axes[:-1]]
@@ -68,12 +68,39 @@ def _matches_sum(block, buffers, extent, make_term):
     )
 
 
+def _broadcast_weighted_sum(func, block, config):
+    """Match sum(float(values) * weights, dim=1) with one weight per input row."""
+    first, second, output = [func.buffer_map[p] for p in func.params]
+    values, weights = (first, second) if _short_middle_axis(_shape(first)) else (second, first)
+    shape = _shape(values)
+    if not _short_middle_axis(shape) or _shape(weights) != (*shape[:2], 1) or str(weights.dtype) != "float32":
+        return None
+    batch, extent, columns = shape
+    if _shape(output) not in ((batch, columns), (batch, 1, columns)):
+        return None
+
+    # Buffer ABI order need not match the operand order of the product.
+    for weight_first in (False, True):
+        def term(b, k, col):
+            value = values[b, k, col].astype("float32")
+            weight = weights[b, k, tirx.const(0, b.dtype)]
+            return weight * value if weight_first else value * weight
+
+        def expression(_, b, *indices):
+            return term(b, indices[-1], indices[-2])
+
+        if _matches_sum(block, [values, weights, output], extent, expression):
+            kernel = _column_sum(func, config, shape, term, lambda x: x)
+            return _finish(kernel, func, "fused_middle_axis_weighted_sum")
+    return None
+
+
 def try_schedule_reduction_prologue(func, config=None):
     """Recognize a single fully inlined, zero-initialized FP32 weighted sum."""
-    if len(func.params) not in (4, 5) or any(param not in func.buffer_map for param in func.params):
+    if len(func.params) not in (3, 4, 5) or any(param not in func.buffer_map for param in func.params):
         return None
     output = func.buffer_map[func.params[-1]]
-    if len(output.shape) != 3 or str(output.dtype) != "float32":
+    if len(output.shape) not in (2, 3) or str(output.dtype) != "float32":
         return None
     # compute_inline can erase a predicate on an intermediate store.
     if any(stmt.predicate is not None for stmt in _nodes(func.body, (tirx.BufferLoad, tirx.BufferStore))):
@@ -82,8 +109,14 @@ def try_schedule_reduction_prologue(func, config=None):
     if prepared is None:
         return None
     normalized, blocks, reduction = prepared
+    if len(blocks) != 1:
+        return None
+    if len(func.params) == 3:
+        return _broadcast_weighted_sum(normalized, reduction, config)
+    if len(output.shape) != 3:
+        return None
     buffers = _prologue_buffers(normalized, reduction)
-    if len(blocks) != 1 or (matched := _match_buffers(buffers)) is None:
+    if (matched := _match_buffers(buffers)) is None:
         return None
     rule, extent, make_term = matched
     if not _matches_sum(reduction, buffers, extent, make_term):

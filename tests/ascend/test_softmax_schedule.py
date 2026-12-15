@@ -28,7 +28,7 @@ def test_softmax_replaces_verified_computation(index_dtype):
     assert [str(c.args[1].dtype) for c in calls(scheduled, "tl.reducer_update")] == ["float32"] * 2
 
 
-@pytest.mark.parametrize("shape,dtype", [((2, 7, 127), "bfloat16"), ((2, 7, 128), "float32")])
+@pytest.mark.parametrize("shape,dtype", [((2, 7, 127), "bfloat16"), ((2, 7, 129), "float32")])
 def test_softmax_schedule_checks_buffers(shape, dtype):
     assert try_schedule_softmax(_program(shape, dtype)) is None
 

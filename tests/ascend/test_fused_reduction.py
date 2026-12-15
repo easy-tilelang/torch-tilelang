@@ -44,6 +44,12 @@ _MIDDLE = ((2, 2, 64), _FP)
 _CASES = pytest.mark.parametrize(
     "model,spec,rule",
     [
+        pytest.param(lambda x, w: (w * x.float()).sum(1), [((2, 3, 193), _BF), ((2, 3, 1), _FP)],
+                     "fused_middle_axis_weighted_sum", id="broadcast-weight-first"),
+        pytest.param(lambda x, w: (x.float() * w).sum(1), [((3, 4, 259), _BF), ((3, 4, 1), _FP)],
+                     "fused_middle_axis_weighted_sum", id="broadcast-weight"),
+        pytest.param(lambda x, w: (x * w).sum(1, keepdim=True), [((2, 5, 64), _FP), ((2, 5, 1), _FP)],
+                     "fused_middle_axis_weighted_sum", id="broadcast-weight-keepdim"),
         pytest.param(row_scale, [((2, 7, 256), _FP)], "fused_last_axis_rsqrt", id="row-scale"),
         pytest.param(normalize, [_ROW, _ROW, ((64,), _BF)], "fused_last_axis_rmsnorm", id="bfloat16-weight"),
         pytest.param(normalize, [((9, 32), _FP), ((9, 32), _FP), ((32,), _FP)], "fused_last_axis_rmsnorm", id="float-weight"),
@@ -107,6 +113,14 @@ def _misindexed_denominator():
     return te.create_prim_func([numerator, denom, values, out])
 
 
+def _misindexed_row_weight():
+    values = te.placeholder((3, 5, 64), dtype="float32")
+    weights = te.placeholder((3, 5, 1), dtype="float32")
+    k = te.reduce_axis((0, 5), name="k")
+    out = te.compute((3, 64), lambda b, j: te.sum(values[b, k, j] * weights[0, k, 0], axis=k))
+    return te.create_prim_func([values, weights, out])
+
+
 def _misindexed_product():
     x = te.placeholder((2, 7, 4, 64), dtype="float32")
     y = te.placeholder(x.shape, dtype="float32")
@@ -122,7 +136,7 @@ def _misindexed_product():
     return te.create_prim_func([w1, w2, x, y, out])
 
 
-@pytest.mark.parametrize("make_program", [_misindexed_weight, _misindexed_denominator, _misindexed_product])
+@pytest.mark.parametrize("make_program", [_misindexed_weight, _misindexed_denominator, _misindexed_product, _misindexed_row_weight])
 def test_fused_reduction_rejects_wrong_broadcast_indices(make_program):
     with pytest.raises(UnsupportedScheduleError):
         schedule_primfunc(make_program())

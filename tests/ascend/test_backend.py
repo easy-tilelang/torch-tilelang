@@ -545,6 +545,8 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, policy, targe
     "rows,columns,dim,keepdim,dtype,policy",
     [
         (33, 33, 1, False, torch.float16, "ordered"),
+        (4, 257, 1, False, torch.float32, "ordered"),
+        (8, 32, -2, True, torch.bfloat16, "conservative"),
         (7, 7, -2, True, torch.bfloat16, "conservative"),
         (7, 7, 1, False, torch.float32, "ordered"),
         (16385, 7, -2, True, torch.float32, "ordered"),
@@ -762,6 +764,8 @@ def test_torch_compile_operator_graphs(case, dtype, target, execution_backend, m
         pytest.param(16, 16, 17, torch.bfloat16, "ordered", False, id="k17"),
         pytest.param(17, 19, 33, torch.float16, "ordered", False, id="three_tails"),
         pytest.param(17, 19, 33, torch.bfloat16, "conservative", True, id="three_tails_bias_relu"),
+        pytest.param(3, 1, 257, torch.float32, "ordered", False, id="matvec_tail"),
+        pytest.param(35, 1, 4096, torch.float32, "conservative", False, id="matvec_multi_tile"),
     ],
 )
 def test_torch_compile_gemm_tails(m, n, k, dtype, policy, epilogue, target, execution_backend, monkeypatch):

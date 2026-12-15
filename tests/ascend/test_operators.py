@@ -597,3 +597,19 @@ def test_graph_gemm_pipeline_and_tile_epochs_numerics(target, execution_backend)
     again = compiled(a * 2, b, bias)
     torch.testing.assert_close(actual, previous, rtol=0, atol=0)
     torch.testing.assert_close(again, torch.relu((a.float() * 2 @ b.float()).to(torch.bfloat16) + bias), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("extent,columns,local", [(2, 32, True), (8, 131, True), (9, 128, False), (4, 31, False)])
+def test_column_reduction_dispatch(extent, columns, local):
+    scheduled = try_schedule_reduction(reduction_program(shape=(3, extent, columns), dim=1, dtype="float32"))
+    assert scheduled is not None
+    assert bool(calls(scheduled, "tl.reducer_update")) != local
+
+
+@pytest.mark.parametrize("transpose_b", [False, True])
+@pytest.mark.parametrize("k,n,vector", [(127, 1, False), (128, 1, True), (16384, 1, True), (16385, 1, False), (256, 2, False)])
+def test_single_column_gemm_dispatch(k, n, vector, transpose_b):
+    scheduled = try_schedule_gemm(gemm_program(m=3, n=n, k=k, dtype="float32", transpose_b=transpose_b))
+    assert scheduled is not None
+    assert bool(calls(scheduled, "tl.reducer_update")) == vector
+    assert bool(calls(scheduled, "tl.tileop.gemm")) != vector

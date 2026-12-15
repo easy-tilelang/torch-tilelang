@@ -1,4 +1,4 @@
-"""Exercise the BF16 row Softmax schedule through Dynamo on both Ascend targets."""
+"""Exercise the row Softmax schedule through Dynamo on both Ascend targets."""
 
 import pytest
 import torch
@@ -72,3 +72,24 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, execution_bac
     assert targets.count("bmm") == 2 and targets.count("softmax") == 1
     rules = [kernel.prim_func.attrs.get("tl.graph_schedule") for kernel in kernels]
     assert rules.count("last_axis_softmax") == 1 and rules.count("batched_gemm") == 2
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@pytest.mark.parametrize("width", [128, 256, 512, 1024])
+def test_fp32_softmax_multi_lane_rows(width, target, execution_backend, monkeypatch):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    compiled = torch.compile(lambda x: x.softmax(-1), backend=backend, fullgraph=True, dynamic=False)
+    x = torch.randn(2, 17, width, generator=torch.Generator().manual_seed(17), device="cpu")
+    for special in (False, True):
+        if special:
+            x[0, -1, -1] = float("nan")
+            x[1, 0, 0] = float("inf")
+            x[1, 1].fill_(float("-inf"))
+            x[1, 2, 1:] = float("-inf")
+        value = x.to("npu")
+        torch.testing.assert_close(compiled(value).cpu(), x.softmax(-1), equal_nan=True, atol=1e-7, rtol=1e-5)
+    _assert_graph_kernels(reports, kernels, execution_backend, {"last_axis_softmax"})
+    assert reports[0].partitions[0].kernel_count == 1

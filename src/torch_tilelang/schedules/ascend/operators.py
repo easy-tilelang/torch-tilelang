@@ -231,6 +231,36 @@ def _reduction_axis(block, source, input_value, source_shape, output_shape):
     return axis
 
 
+def _short_middle_axis(shape):
+    # Bound unrolling to eight terms and keep at least a warp of contiguous columns.
+    return len(shape) == 3 and 2 <= shape[1] <= 8 and shape[2] >= 32
+
+
+def _column_sum(func, config, shape, term, apply_post):
+    """Each lane accumulates one column, with adjacent lanes reading adjacent values."""
+    from .elementwise import make_simt_kernel
+
+    batch, extent, columns = shape
+    rows = batch * columns
+    cores, threads = _settings(config, rows)
+    cores = min(cores, math.ceil(rows / threads))
+    steps = math.ceil(rows / (cores * threads))
+    core = tirx.Var("core", "int32")
+    lane = tirx.Var("lane", "int32")
+    step = tirx.Var("step", "int32")
+    # extent >= 2, so even the padded output domain fits signed int32.
+    row = (step * cores + core) * threads + lane
+    b, col = row // columns, row % columns
+    total = tirx.const(0, "float32")
+    for k in range(extent):
+        total = total + term(b, k, col)
+    output = func.buffer_map[func.params[-1]]
+    indices = [b, col] if len(output.shape) == 2 else [b, 0, col]
+    store = tirx.BufferStore(output, apply_post(total), indices)
+    loop = tirx.For(step, 0, steps, tirx.ForKind.SERIAL, tirx.IfThenElse(row < rows, store, None))
+    return make_simt_kernel(func, loop, core_var=core, thread_var=lane, grid=cores, threads=threads)
+
+
 def try_schedule_reduction(func, config=None):
     """Schedule a complete last-axis or rank-three middle-axis sum, mean or max.
 
@@ -353,6 +383,13 @@ def try_schedule_reduction(func, config=None):
         y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
         return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
 
+    if axis == 1 and op == "sum" and _short_middle_axis(source_shape):
+        def term(b, k, col):
+            return tirx.Cast("float32", source[b, k, col])
+
+        kernel = _column_sum(normalized, config, source_shape, term, apply_post)
+        return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
+
     def max_class(value):
         # Ordered floating comparisons in generated PTO can lose NaNs.
         # Reduce a class alongside the value: NaN > +0 > ordinary > -inf.
@@ -447,6 +484,31 @@ class _Epilogue(tirx.PyStmtExprMutator):
         if not all(self.analyzer.can_prove(index < extent) for index, extent in zip(node.indices, shape)):
             raise ValueError("GEMM epilogue bias is too short for the output")
         return node
+
+
+def _schedule_matvec(func, config, a_shape, b_shape):
+    """Use contiguous SIMT dot products for a single FP32 output column."""
+    rows, width = a_shape
+    cores, threads = _settings(config, rows)
+
+    @T.prim_func
+    def matvec(A: T.Tensor(a_shape, "float32"), B: T.Tensor(b_shape, "float32"), C: T.Tensor((rows, 1), "float32")):
+        with T.Kernel(cores) as bx:
+            vector = T.Tensor((width,), "float32", B.data)
+            for tile in T.serial(T.ceildiv(rows, cores)):
+                row = tile * cores + bx
+                if row < rows:
+                    with T.SimtVF(threads=threads):
+                        dot = T.alloc_reducer((1,), "float32", op="sum")
+                        value = T.alloc_fragment((1,), "float32")
+                        T.reducer_init(dot)
+                        for k in T.Parallel(width):
+                            T.reducer_update(dot[0], A[row, k] * vector[k])
+                        T.finalize_reducer(dot, value)
+                        for i in T.Parallel(1):
+                            C[row, i] = value[i]
+
+    return _finish(matvec, func, "gemm")
 
 
 def try_schedule_gemm(func, config=None):
@@ -557,6 +619,12 @@ def try_schedule_gemm(func, config=None):
             epilogue_vars = (rewriter.value, em, en)
     elif len(buffers) != 3:
         return None
+
+    # A single column wastes the rest of every Cube tile. Both NN and NT
+    # right operands are compact vectors here. Keep the reduction in one VF.
+    if (not batched and n_size == 1 and 128 <= k_size <= 16384 and epilogue is None
+            and str(a.dtype) == str(output.dtype) == "float32"):
+        return _schedule_matvec(func, config, a_shape, b_shape)
 
     def tile_extent(size):
         return next((tile for tile in (64, 32) if size % tile == 0), 16)

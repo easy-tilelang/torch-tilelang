@@ -27,14 +27,15 @@ def try_schedule_softmax(func, config=None):
     batch, m, width = shape
     rows = batch * m
     cores, threads = _settings(config, rows)
-    # The SIMT layout must divide the 128 columns evenly across lanes.
+    dtype = str(source.dtype)
+    # A power-of-two row divides evenly across these lanes.
     threads = 1 << (min(threads, width).bit_length() - 1)
 
     @T.prim_func
-    def graph_softmax(X: T.Tensor(shape, "bfloat16"), Y: T.Tensor(shape, "bfloat16")):
+    def graph_softmax(X: T.Tensor(shape, dtype), Y: T.Tensor(shape, dtype)):
         with T.Kernel(cores) as bx:
-            x = T.Tensor((rows, width), "bfloat16", X.data)
-            y = T.Tensor((rows, width), "bfloat16", Y.data)
+            x = T.Tensor((rows, width), dtype, X.data)
+            y = T.Tensor((rows, width), dtype, Y.data)
             for tile in T.serial((rows + cores - 1) // cores):
                 row = tile * cores + bx
                 if row < rows:
@@ -63,6 +64,6 @@ def try_schedule_softmax(func, config=None):
                             # An all -inf row has a zero or NaN denominator
                             # depending on the maximum reducer's initial value.
                             invalid = (maximum[0] == T.float32(math.inf)) | (total[0] == 0)
-                            y[row, j] = T.Cast("bfloat16", T.if_then_else(invalid, T.float32(math.nan), values[j] / total[0]))
+                            y[row, j] = T.Cast(dtype, T.if_then_else(invalid, T.float32(math.nan), values[j] / total[0]))
 
     return _finish(graph_softmax, func, "last_axis_softmax")
