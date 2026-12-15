@@ -300,15 +300,15 @@ def validate_soak(path, backend, execution, seconds, min_calls):
     assert result["calls"] >= min_calls, "Insufficient measured calls"
     cases = result["cases"]
     expected_names = {f"{model}_torch.{dtype}" for model in ("elementwise", "softmax", "rmsnorm", "gemm")
-                      for dtype in ("float16", "bfloat16", "float32") if model != "gemm" or dtype != "float32"}
-    assert len(cases) == 11 and {case["name"] for case in cases} == expected_names, "Incomplete soak cases"
+                      for dtype in ("float16", "bfloat16", "float32")}
+    assert len(cases) == len(expected_names) and {case["name"] for case in cases} == expected_names, "Incomplete soak cases"
     for case in cases:
         partitions = case["partitions"]
         assert partitions and all(p["compiled"] and not p["fallback_calls"] and
                                   (p["target_backend"], p["execution_backend"]) == (backend, execution)
                                   for p in partitions), "Fallback or backend mismatch"
         assert sum(p["compiled_calls"] for p in partitions) == case["calls_including_warmup"], "Call count mismatch"
-    assert sum(case["calls_including_warmup"] for case in cases) == result["calls"] + 110, "Warmup accounting mismatch"
+    assert sum(case["calls_including_warmup"] for case in cases) == result["calls"] + 10 * len(cases), "Warmup accounting mismatch"
     samples = result["memory_samples"]
     assert len(samples) >= 2, "Missing memory samples"
     baseline = samples[0]["allocated_bytes"]

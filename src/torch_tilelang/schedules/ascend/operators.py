@@ -12,7 +12,8 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
-from ...compat.tilelang import gemm_dma_reason
+from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
+from .schedule import UnsupportedScheduleError
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 
@@ -231,6 +232,41 @@ def _reduction_axis(block, source, input_value, source_shape, output_shape):
     return axis
 
 
+def _short_middle_axis(shape):
+    # Bound unrolling to eight terms and keep at least a warp of contiguous columns.
+    return len(shape) == 3 and 2 <= shape[1] <= 8 and shape[2] >= 32
+
+
+def _column_sum(func, config, shape, term, apply_post):
+    """Each lane accumulates one column, with adjacent lanes reading adjacent values."""
+    from .elementwise import make_simt_kernel
+
+    batch, extent, columns = shape
+    rows = batch * columns
+    cores, threads = _settings(config, rows)
+    cores = min(cores, math.ceil(rows / threads))
+    steps = math.ceil(rows / (cores * threads))
+    core = tirx.Var("core", "int32")
+    lane = tirx.Var("lane", "int32")
+    step = tirx.Var("step", "int32")
+    # extent >= 2, so even the padded output domain fits signed int32.
+    row = (step * cores + core) * threads + lane
+    b, col = row // columns, row % columns
+
+    def pairwise(terms):
+        # Build a balanced tree at compile time, like a strided lane reduction.
+        if len(terms) == 1:
+            return terms[0]
+        return pairwise(terms[::2]) + pairwise(terms[1::2])
+
+    total = pairwise([term(b, k, col) for k in range(extent)])
+    output = func.buffer_map[func.params[-1]]
+    indices = [b, col] if len(output.shape) == 2 else [b, 0, col]
+    store = tirx.BufferStore(output, apply_post(total), indices)
+    loop = tirx.For(step, 0, steps, tirx.ForKind.SERIAL, tirx.IfThenElse(row < rows, store, None))
+    return make_simt_kernel(func, loop, core_var=core, thread_var=lane, grid=cores, threads=threads)
+
+
 def try_schedule_reduction(func, config=None):
     """Schedule a complete last-axis or rank-three middle-axis sum, mean or max.
 
@@ -327,6 +363,28 @@ def try_schedule_reduction(func, config=None):
             return None
 
         post_template = tirx.stmt_functor.ir_transform(tirx.Evaluate(final.value), None, replace_result).value
+
+    from .elementwise import legalize_scalar_arithmetic, schedule_elementwise
+
+    post_template = legalize_scalar_arithmetic(post_template)
+
+    def apply_post(value):
+        return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
+
+    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
+        # A singleton middle sum/mean preserves -0 and subnormal values.
+        # Copy to the result buffer without adding the reduction's +0 seed.
+        x = te.placeholder(source_shape, dtype=str(source.dtype), name="input")
+        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
+        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
+
+    if axis == 1 and op == "sum" and _short_middle_axis(source_shape):
+        def term(b, k, col):
+            return tirx.Cast("float32", source[b, k, col])
+
+        kernel = _column_sum(normalized, config, source_shape, term, apply_post)
+        return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
+
     outer = math.prod(source_shape[:axis])
     inner = math.prod(source_shape[axis + 1:])
     rows = outer * inner
@@ -339,19 +397,6 @@ def try_schedule_reduction(func, config=None):
     row_dtype = "uint32" if row_tiles * cores >= 2**31 else "int32"
     threads = min(threads, 1 << (extent - 1).bit_length())
     in_dtype, out_dtype = str(source.dtype), str(output.dtype)
-    from .elementwise import legalize_scalar_arithmetic, schedule_elementwise
-
-    post_template = legalize_scalar_arithmetic(post_template)
-
-    def apply_post(value):
-        return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
-
-    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
-        # A singleton middle sum/mean preserves -0 and subnormal values.
-        # Copy to the result buffer without adding the reduction's +0 seed.
-        x = te.placeholder(source_shape, dtype=in_dtype, name="input")
-        y = te.compute(output_shape, lambda *indices: apply_post(x[indices[0], 0, indices[-1]]), name="singleton_sum")
-        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
 
     def max_class(value):
         # Ordered floating comparisons in generated PTO can lose NaNs.
@@ -426,7 +471,8 @@ class _Epilogue(tirx.PyStmtExprMutator):
         self.m, self.n = m, n
         self.analyzer = tvm.arith.Analyzer()
         for axis, extent in zip((m, n), out_shape):
-            self.analyzer.bind(axis, tvm.ir.Range(0, extent))
+            # Singleton ranges simplify to their minimum, which must retain the index dtype.
+            self.analyzer.bind(axis, tvm.ir.Range(tirx.const(0, axis.dtype), tirx.const(extent, axis.dtype)))
         self.value = tirx.Var("graph_accumulator", "float32")
 
     def visit_buffer_load_(self, node):
@@ -440,12 +486,42 @@ class _Epilogue(tirx.PyStmtExprMutator):
         if not shape or len(shape) > 2:
             raise ValueError("GEMM epilogue supports only static row-major bias tensors")
         expected = [self.n] if len(shape) == 1 else [self.m, self.n]
-        expected = [0 if extent == 1 else index for extent, index in zip(shape, expected)]
+        expected = [tirx.const(0, index.dtype) if extent == 1 else index for extent, index in zip(shape, expected)]
         if len(node.indices) != len(expected) or not all(self.analyzer.can_prove_equal(a, b) for a, b in zip(node.indices, expected)):
             raise ValueError("GEMM epilogue bias uses a non-broadcast index map")
         if not all(self.analyzer.can_prove(index < extent) for index, extent in zip(node.indices, shape)):
             raise ValueError("GEMM epilogue bias is too short for the output")
         return node
+
+
+def _schedule_matvec(func, config, a_shape, b_shape):
+    """Use contiguous SIMT dot products for a single FP32 output column."""
+    rows, width = a_shape
+    half = (width + 1) // 2
+    cores, threads = _settings(config, rows)
+
+    @T.prim_func
+    def matvec(A: T.Tensor(a_shape, "float32"), B: T.Tensor(b_shape, "float32"), C: T.Tensor((rows, 1), "float32")):
+        with T.Kernel(cores) as bx:
+            vector = T.Tensor((width,), "float32", B.data)
+            for tile in T.serial(T.ceildiv(rows, cores)):
+                row = tile * cores + bx
+                if row < rows:
+                    with T.SimtVF(threads=threads):
+                        dot = T.alloc_reducer((1,), "float32", op="sum")
+                        value = T.alloc_fragment((1,), "float32")
+                        T.reducer_init(dot)
+                        # Pair the two contiguous halves to shorten each lane's
+                        # serial sum. Only an odd width leaves an unpaired term.
+                        for k in T.Parallel(half):
+                            first = A[row, k] * vector[k]
+                            second = T.if_then_else(k + half < width, A[row, k + half] * vector[k + half], T.float32(0))
+                            T.reducer_update(dot[0], first + second)
+                        T.finalize_reducer(dot, value)
+                        for i in T.Parallel(1):
+                            C[row, i] = value[i]
+
+    return _finish(matvec, func, "gemm")
 
 
 def try_schedule_gemm(func, config=None):
@@ -466,13 +542,13 @@ def try_schedule_gemm(func, config=None):
     a, b, output = buffers[0], buffers[1], buffers[-1]
     a_shape, b_shape, out_shape = _shape(a), _shape(b), _shape(output)
     rank = len(out_shape)
-    if rank not in (2, 3) or len(a_shape) != rank or len(b_shape) != rank or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16"):
+    if rank not in (2, 3) or len(a_shape) != rank or len(b_shape) != rank or a.dtype != b.dtype or str(a.dtype) not in ("float16", "bfloat16", "float32"):
         return None
     batched = rank == 3
     batch_shape = out_shape[:-2]
     if a_shape[:-2] != batch_shape or b_shape[:-2] != batch_shape or (batched and len(buffers) != 3):
         return None
-    if gemm_dma_reason(a_shape, b_shape) is not None:
+    if gemm_stride_reason(a_shape, b_shape, a.dtype.itemsize) is not None:
         return None
     m_size, k_size = a_shape[-2:]
     # The FX bmm converter emits a multiply for K=1 to preserve signed
@@ -556,6 +632,15 @@ def try_schedule_gemm(func, config=None):
             epilogue_vars = (rewriter.value, em, en)
     elif len(buffers) != 3:
         return None
+
+    # A single column wastes the rest of every Cube tile. Both NN and NT
+    # right operands are compact vectors here. Keep the reduction in one VF.
+    if (not batched and n_size == 1 and 128 <= k_size <= 16384 and epilogue is None
+            and str(a.dtype) == str(output.dtype) == "float32"):
+        return _schedule_matvec(func, config, a_shape, b_shape)
+
+    if not supports_cube_tiles(m_size, n_size, k_size):
+        raise UnsupportedScheduleError("Cube GEMM tail tiles require AscendInsertOOBPadding in this TileLang build")
 
     def tile_extent(size):
         return next((tile for tile in (64, 32) if size % tile == 0), 16)

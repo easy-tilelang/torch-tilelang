@@ -1,0 +1,185 @@
+"""Operator-independent grouping and measured rewrite selection."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from torch_tilelang import GraphConfig, candidates
+from torch_tilelang.fusion import FusionDecision, SelectedRunner
+from torch_tilelang.horizontal import HorizontalGroups, HorizontalRule, core_ranges, vector_core_budget
+
+
+@pytest.mark.parametrize("limit", [2, 3, 5, 8])
+def test_resource_bound_preserves_order(limit):
+    rule = HorizontalRule((torch.neg,), limit)
+    for count in range(100):
+        items = list(range(count))
+        groups = [items[span] for span in rule.groups(count)]
+        assert [x for group in groups for x in group] == items
+        assert all(1 <= len(group) <= limit for group in groups)
+        assert len(groups) == (count + limit - 1) // limit
+        if limit > 2 and count > 1:
+            assert all(len(group) > 1 for group in groups)
+
+
+def test_invalid_resource_bound():
+    with pytest.raises(ValueError):
+        HorizontalRule((torch.neg,), 1)
+
+
+def test_independent_negations_use_the_same_planner():
+    def model(x, y, z):
+        first = torch.neg(x)
+        second = torch.neg(y)
+        third = torch.neg(first)
+        return first, second, third, torch.neg(z)
+
+    gm = torch.fx.symbolic_trace(model)
+    rule = HorizontalRule((torch.neg,), 3)
+    planner = HorizontalGroups()
+    inputs = [torch.randn(3) for _ in range(3)]
+    env = dict(zip((n for n in gm.graph.nodes if n.op == "placeholder"), inputs, strict=True))
+    launches = []
+
+    def emit(values):
+        launches.append(len(values))
+        return torch.neg(torch.stack(values)).unbind()
+
+    assert rule.applicable(tuple(gm.graph.nodes))
+    for node in gm.graph.nodes:
+        if rule.matches(node):
+            env[node] = planner.lower(node, env, rule, lambda n: env[n.args[0]], emit)
+    assert launches == [2, 2]
+    assert not planner.outputs
+    output = next(n for n in gm.graph.nodes if n.op == "output")
+    torch.testing.assert_close(tuple(env[n] for n in output.args[0]), gm(*inputs))
+
+
+def test_incompatible_call_cannot_be_skipped():
+    gm = torch.fx.symbolic_trace(lambda x: (torch.neg(x), torch.neg(x), torch.neg(x)))
+    rule = HorizontalRule((torch.neg,), 3)
+    x, a, b, c, _ = gm.graph.nodes
+    planner = HorizontalGroups()
+    for call in (a, b, c):
+        assert planner.lower(call, {x}, rule, lambda n: None if n is b else x, pytest.fail) is None
+
+
+def _rules():
+    return tuple(candidates.Rewrite(key, lambda _: True, key, str) for key in ("left", "right"))
+
+
+@pytest.mark.parametrize("failure", ["compile", "measurement"])
+def test_composition_failure_retries_against_best_runner(monkeypatch, failure):
+    gm = torch.fx.symbolic_trace(lambda x: torch.neg(x))
+    initial = SelectedRunner("initial", FusionDecision(False, "base"))
+    comparisons = []
+
+    def lower(gm, args, matrix_matmul_only, **options):
+        if len(options) == 2 and failure == "compile":
+            raise ValueError("unsupported composition")
+        return tuple(options)
+
+    def select(base, candidate, args, config, reference):
+        assert reference is gm
+        comparisons.append((base, candidate))
+        accept = candidate == "left"
+        return SelectedRunner(candidate if accept else base, FusionDecision(accept, "measured"))
+
+    monkeypatch.setattr(candidates, "fx_to_relax", lower)
+    monkeypatch.setattr(candidates, "linear_relu_candidate", lambda _: None)
+    monkeypatch.setattr(candidates, "_applied", lambda mod, plan: mod)
+    monkeypatch.setattr(candidates, "build_runner", lambda mod, _, **kw: "+".join(mod))
+    monkeypatch.setattr(candidates, "select_fusion", select)
+    result = candidates.profile_rewrites(gm, initial, (), GraphConfig(), rules=_rules())
+    assert comparisons[-2:] == [("initial", "left"), ("left", "right")]
+    assert result.runner == "left"
+    assert result.fusion_decision.accepted
+    assert "right rejected" in result.fusion_decision.reason
+    expected = "unsupported composition" if failure == "compile" else "left + right rejected"
+    assert expected in result.fusion_decision.reason
+
+
+def test_equal_kernel_count_is_measured_and_device_errors_propagate(monkeypatch):
+    def model(idx, off, a, b):
+        return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum") for w in (a, b))
+
+    gm = torch.fx.symbolic_trace(model)
+    args = (torch.arange(4), torch.arange(4), torch.randn(4, 2), torch.randn(4, 2))
+    runner = SimpleNamespace(kernel_count=1)
+    initial = SelectedRunner(runner, FusionDecision(True, "previous fusion"))
+    monkeypatch.setattr(candidates, "build_runner", lambda mod, _, **kw: runner)
+
+    def select(*args, **kwargs):
+        raise RuntimeError("device fault")
+
+    monkeypatch.setattr(candidates, "select_fusion", select)
+    with pytest.raises(RuntimeError, match="device fault"):
+        candidates.profile_rewrites(gm, initial, args, GraphConfig())
+
+
+@pytest.mark.parametrize("tiles,cores,widths", [
+    ([1, 1, 1], 32, [1, 1, 1]),
+    ([1, 8, 3], 6, [1, 3, 2]),
+    ([2, 2, 10], 14, [2, 2, 10]),
+    ([10, 10, 10], 5, [2, 2, 1]),
+])
+def test_core_ranges_assign_only_useful_cores(tiles, cores, widths):
+    spans = core_ranges(tiles, cores)
+    assert [len(span) for span in spans] == widths
+    assert [core for span in spans for core in span] == list(range(min(cores, sum(tiles))))
+
+
+@pytest.mark.parametrize("available,expected", [(56, 32), (6, 6), (0, 32), (None, 32)])
+def test_vector_core_budget(monkeypatch, available, expected):
+    device = SimpleNamespace(type="npu")
+    props = SimpleNamespace(vector_core_num=available)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_properties=lambda _: props), raising=False)
+    assert vector_core_budget(device, 32) == expected
+    assert vector_core_budget(torch.device("cpu"), 32) == 32
+
+
+def test_compile_pressure_reduces_actual_group_width(monkeypatch):
+    def model(idx, off, a, b, c, d, e):
+        return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum") for w in (a, b, c, d, e))
+
+    gm = torch.fx.symbolic_trace(model)
+    args = (torch.arange(4), torch.arange(4), *(torch.randn(4, 2) for _ in range(5)))
+    attempted = []
+
+    def build(mod, config, **kw):
+        sizes = candidates._applied(mod, candidates.REWRITES)
+        attempted.append(sizes)
+        if len(attempted) == 1:
+            raise ValueError("resource exhaustion")
+        return "smaller"
+
+    monkeypatch.setattr(candidates, "build_runner", build)
+    attempts = []
+    runner, labels = candidates._compile_plan(gm, args, GraphConfig(), candidates.REWRITES[:1], attempts)
+    assert runner == "smaller"
+    assert attempted == [("grouped_embedding_bag(5)",), ("grouped_embedding_bag(3)", "grouped_embedding_bag(2)")]
+    assert labels == attempted[-1]
+    assert "resource exhaustion" in attempts[0] and "retry width 3" in attempts[0]
+
+
+@pytest.mark.parametrize("columns,lanes", [(2, 1), (4, 4)])
+def test_device_limit_only_changes_grouped_functions(monkeypatch, columns, lanes):
+    from torch_tilelang.schedules.ascend import schedule_primfunc
+
+    def model(idx, off, a, b):
+        x = torch.nn.functional.embedding_bag(idx, a, off, mode="sum")
+        y = torch.nn.functional.embedding_bag(idx, b, off, mode="sum")
+        return x + y
+
+    args = (torch.arange(4), torch.arange(4), torch.randn(4, columns), torch.randn(4, columns))
+    monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 2)
+    config = GraphConfig(num_cores=32)
+    plan, _ = candidates._compile_plan(torch.fx.symbolic_trace(model), args, config, candidates.REWRITES[:1], [], defer=True)
+    assert plan.config == config
+    assert plan.default == candidates.Schedule(2, 2, config.threads, lanes)
+    grouped = plan.mod["grouped_embedding_bag"]
+    assert int(grouped.attrs["tl.horizontal_cores"]) == 2
+    assert schedule_primfunc(grouped) is not None
+    assert all(not f.attrs or not f.attrs.get("tl.horizontal_cores") for gv, f in plan.mod.functions.items()
+               if gv.name_hint != "grouped_embedding_bag")

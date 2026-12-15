@@ -12,8 +12,11 @@ def supports_softmax_last_axis(shape, input_dtype, output_dtype, dim):
         len(shape) == 3
         and all(isinstance(n, int) and n > 0 for n in shape)
         and dim in (2, -1)
-        and shape[-1] == 128
-        and str(input_dtype) == str(output_dtype) == "bfloat16"
+        and str(input_dtype) == str(output_dtype)
+        and (
+            (str(input_dtype) == "bfloat16" and shape[-1] == 128)
+            or (str(input_dtype) == "float32" and shape[-1] in (128, 256, 512, 1024))
+        )
         and math.prod(shape) <= 2**31 - 1
     )
 

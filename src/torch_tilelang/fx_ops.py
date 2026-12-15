@@ -8,6 +8,9 @@ from typing import NamedTuple
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from .errors import UnsupportedGraphError
+from .fx_embedding_bag import BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, embedding_bag_sum as embedding_bag_sum
+
 
 _BINARY = ("Tensor", "Scalar")
 _ATEN_OVERLOADS = {
@@ -20,6 +23,8 @@ _ATEN_OVERLOADS = {
     "divide": _BINARY,
     "true_divide": _BINARY,
     "relu": ("default",),
+    "sigmoid": ("default",),
+    "cat": ("default",),
     "gelu": ("default",),
     "silu": ("default",),
     "rms_norm": ("default",),
@@ -30,14 +35,82 @@ _ATEN_OVERLOADS = {
     "matmul": ("default",),
     "mm": ("default",),
     "bmm": ("default",),
+    "linear": ("default",),
+    "addmm": ("default",),
     "rsqrt": ("default",),
     "sqrt": ("default",),
     "exp": ("default",),
     "square": ("default",),
     "pow": ("Tensor_Scalar",),
 }
-FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | {"truediv"}
-GEMM_NAMES = {"mm", "matmul", "bmm"}
+FUNCTION_NAMES = frozenset(_ATEN_OVERLOADS) | BAG_NAMES | {
+    "truediv",
+    "bmm_nt",
+    "transpose_contiguous",
+    "getitem",
+    "paired_index",
+    "reshape_contiguous",
+}
+
+
+def reshape_contiguous(x, shape, *, require_view=False):
+    """Shared-storage marker with the original Torch behavior on fallback."""
+    return x.view(tuple(shape)) if require_view else x.reshape(tuple(shape))
+
+
+def getitem_reason(node):
+    """Admit ``x[:, i, j]`` and the primary output of a multi-output producer."""
+    if node.op != "call_function" or len(node.args) != 2 or node.kwargs:
+        return "native getitem"
+    index = node.args[1]
+    if isinstance(index, int) and not isinstance(index, bool):
+        base = node.args[0]
+        value = base.meta.get("example_value", base.meta.get("val")) if isinstance(base, torch.fx.Node) else None
+        if isinstance(value, (tuple, list)):
+            return None if index == 0 else "secondary multi-output getitem is native"
+        return "integer getitem on a tensor stays native"
+    if not (isinstance(index, tuple) and len(index) == 3):
+        return "getitem requires a three-part index"
+    head, first, second = index
+    if not (isinstance(head, slice) and head.start is None and head.stop is None and head.step is None):
+        return "getitem supports a full leading slice only"
+    if not isinstance(first, torch.fx.Node) or not isinstance(second, torch.fx.Node):
+        return "getitem requires two tensor index operands"
+    return None
+
+
+def paired_index(x, rows, cols):
+    """Tensor advanced indexing, distinct from selecting a tuple result."""
+    return x[:, rows, cols]
+
+
+def paired_index_args(node):
+    """Bind only the supported tensor syntax, including before FX normalization."""
+    if node.target is paired_index:
+        return node.args
+    if node.target is operator.getitem and getitem_reason(node) is None and isinstance(node.args[1], tuple):
+        x, (_, rows, cols) = node.args
+        return x, rows, cols
+    return None
+
+
+def bmm_nt(lhs, rhs):
+    """Dense batched product with a logically transposed right operand."""
+    return torch.bmm(lhs, rhs.transpose(1, 2))
+
+
+def transpose_contiguous(x):
+    """Materialize a contiguous last-two-axis transpose of a rank-3 tensor.
+
+    Inserted by the backend so a rank-3 ``transpose(x, 1, 2)`` feeding a matmul
+    becomes a dense operand. The importer lowers it to a copy kernel; the eager
+    body here keeps validation and fallback numerically identical.
+    """
+    return x.transpose(1, 2).contiguous()
+
+
+GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
+_MATRIX_OPS = GEMM_NAMES | {"linear", "addmm"}
 _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
     "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
@@ -97,6 +170,27 @@ def matmul_args(node: torch.fx.Node):
     lhs = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
     rhs = node.args[1] if len(node.args) > 1 else node.kwargs.get("mat2", node.kwargs.get("other"))
     return lhs, rhs
+
+
+def matmul_uses_multiply(name, lhs_shape, rhs_shape, dtype) -> bool:
+    """Only the signed-zero preserving, single-product lowering bypasses Cube."""
+    matrices = len(lhs_shape) == len(rhs_shape) == 2
+    fp16_mm = name in ("mm", "matmul") and matrices and str(dtype).removeprefix("torch.") == "float16"
+    return (name == "bmm" or fp16_mm) and lhs_shape[-1] == 1
+
+
+def linear_args(node: torch.fx.Node):
+    return tuple(node.args[i] if i < len(node.args) else node.kwargs.get(key) for i, key in enumerate(("input", "weight", "bias")))
+
+
+def linear_uses_nt(x, weight, bias) -> bool:
+    """The FP32 matrix path consumes the live [N, K] weight without a transpose."""
+    return (
+        x.ndim == weight.ndim == 2 and (bias is None or bias.ndim == 1)
+        and all(str(t.dtype).removeprefix("torch.") == "float32" for t in (x, weight, bias) if t is not None)
+        and int(x.shape[1]) == int(weight.shape[1])
+        and (bias is None or int(bias.shape[0]) == int(weight.shape[0]))
+    )
 
 
 def has_default_matmul_output(node: torch.fx.Node) -> bool:
@@ -164,31 +258,197 @@ def example_value(node: torch.fx.Node, placeholders):
     return placeholders.get(node, node.meta.get("example_value", node.meta.get("val")))
 
 
-def transpose_view_input(node: torch.fx.Node) -> torch.fx.Node | None:
-    """Bind the explicit Torch matrix transpose forms, including negative axes."""
-    if node.op == "call_method" and node.target in ("t", "transpose"):
-        names = ("self",) if node.target == "t" else ("self", "dim0", "dim1")
-    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
-        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
-        names = (arg,) if node.target in (torch.t, torch.ops.aten.t.default) else (arg, "dim0", "dim1")
-    else:
+def autocast_dtype(device: torch.device | None) -> torch.dtype | None:
+    if device is not None and device.type in ("cpu", "npu") and torch.is_autocast_enabled(device.type):
+        return torch.get_autocast_dtype(device.type)
+    return None
+
+
+def npu_autocast_requires_fp32(node: torch.fx.Node, submodules) -> bool:
+    """NPU autocast policies for low-precision results, including unannotated FX graphs."""
+    if node.op == "call_module":
+        return isinstance(submodules[node.target], torch.nn.Softmax)
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name == "softmax":
+        return softmax_args(node).dtype is None
+    if name == "sum":
+        return node.kwargs.get("dtype") is None
+    return name in ("exp", "rsqrt", "square", "pow", "__pow__")
+
+
+def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) -> str | None:
+    """Matrix lowerings preserve operand dtype. A later cast can hide an implicit conversion."""
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name not in _MATRIX_OPS:
         return None
+    output = example_value(node, placeholders)
+    for operand in node.all_input_nodes:
+        value = example_value(operand, placeholders)
+        if amp_dtype is not None and (not isinstance(value, torch.Tensor) or value.dtype != amp_dtype):
+            return "Matrix operands require native Torch autocast"
+        if isinstance(value, torch.Tensor) and isinstance(output, torch.Tensor) and value.dtype != output.dtype:
+            return "Matrix output dtype differs from the operand dtype"
+    return None
+
+
+def bind_exact_args(node: torch.fx.Node, names: tuple[str, ...], *, keyword_only: tuple[str, ...] = ()):
+    """Bind required operands, allowing only the specified optional keywords."""
     supplied = dict(zip(names, node.args))
     if len(node.args) > len(names) or supplied.keys() & node.kwargs.keys():
         return None
     supplied.update(node.kwargs)
-    if supplied.keys() != set(names) or not isinstance(supplied[names[0]], torch.fx.Node):
+    if supplied.keys() - set(keyword_only) != set(names):
         return None
-    if len(names) == 3:
-        a, b = supplied["dim0"], supplied["dim1"]
-        if any(type(i) is not int or i not in (-2, -1, 0, 1) for i in (a, b)) or a % 2 == b % 2:
+    return tuple(supplied[name] for name in names)
+
+
+class AddmmSpec(NamedTuple):
+    """The functional FP32 addmm calls representable as a product and optional bias."""
+
+    bias: torch.fx.Node
+    mat1: torch.fx.Node
+    mat2: torch.fx.Node
+    use_bias: bool
+
+    @classmethod
+    def bind(cls, node: torch.fx.Node):
+        options = ("alpha", "beta")
+        if node.op == "call_function" and node.target is torch.addmm:
+            first = "input"
+            if node.kwargs.get("out") is None:
+                options += ("out",)
+        elif (node.op == "call_function" and node.target is torch.ops.aten.addmm.default) or (
+            node.op == "call_method" and node.target == "addmm" and node.args
+        ):
+            first = "self"
+        else:
+            raise UnsupportedGraphError("Unsupported addmm target")
+        args = bind_exact_args(node, (first, "mat1", "mat2"), keyword_only=options)
+        if args is None or not all(isinstance(arg, torch.fx.Node) for arg in args):
+            raise UnsupportedGraphError("addmm requires three tensor operands and the default output type")
+        alpha, beta = node.kwargs.get("alpha", 1), node.kwargs.get("beta", 1)
+        # Returning the bias for alpha=0 loses broadcasting and fresh storage.
+        # Separate multiplies also disagree with Ascend addmm for small scales.
+        if type(alpha) not in (int, float) or alpha != 1 or type(beta) not in (int, float) or beta not in (0, 1):
+            raise UnsupportedGraphError("addmm requires static alpha=1 and beta=0 or 1")
+        return cls(*args, beta == 1)
+
+    def validate_tensors(self, bias, mat1, mat2):
+        """Check Torch examples or Relax struct info, even when beta discards the bias."""
+        operands = (bias, mat1, mat2)
+        if any(str(t.dtype).removeprefix("torch.") != "float32" for t in operands):
+            raise UnsupportedGraphError("addmm requires float32 operands")
+        if any(isinstance(d, torch.SymInt) for t in operands for d in t.shape):
+            raise UnsupportedGraphError("addmm requires static shapes")
+        shape, lhs, rhs = (tuple(map(int, t.shape)) for t in operands)
+        reason = gemm_shape_reason(lhs, rhs, batched=False)
+        if reason is not None:
+            raise UnsupportedGraphError(f"addmm: {reason}")
+        output = (lhs[0], rhs[1])
+        if len(shape) > 2 or any(d not in (1, size) for d, size in zip(reversed(shape), reversed(output))):
+            raise UnsupportedGraphError("addmm bias must broadcast to the matrix product")
+
+
+def addmm_partition_reason(node, placeholders):
+    try:
+        spec = AddmmSpec.bind(node)
+        if placeholders is not None:
+            values = [example_value(arg, placeholders) for arg in (spec.bias, spec.mat1, spec.mat2)]
+            if node.op == "call_method" and values[0] is not None and (
+                not is_plain_tensor(values[0]) or "addmm" in vars(values[0])
+            ):
+                return "addmm requires the standard Tensor.addmm method"
+            if all(isinstance(v, torch.Tensor) for v in values):
+                spec.validate_tensors(*values)
+    except UnsupportedGraphError as error:
+        return str(error)
+    return None
+
+
+def _static_tensor(arg, placeholders):
+    value = example_value(arg, placeholders) if isinstance(arg, torch.fx.Node) else None
+    if isinstance(value, torch.Tensor) and all(type(d) is int for d in value.shape):
+        return value
+    return None
+
+
+def gemm_dma_inputs(node: torch.fx.Node, placeholders) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
+    """Resolve known physical matrix rows. The schedule rechecks the final TIR buffers."""
+    name = node.target if node.op == "call_method" else function_name(node.target)
+    if name in GEMM_NAMES:
+        lhs, rhs = matmul_args(node)
+    elif name == "linear":
+        lhs, rhs, bias = linear_args(node)
+    elif name == "addmm":
+        try:
+            spec = AddmmSpec.bind(node)
+        except UnsupportedGraphError:
             return None
-    return supplied[names[0]]
+        lhs, rhs = spec.mat1, spec.mat2
+    else:
+        return None
+    a, b = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
+    rank = 3 if name in ("bmm", "bmm_nt") else 2
+    if a is None or b is None or a.ndim != rank or b.ndim != rank:
+        return None
+    if a.dtype != b.dtype or a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    if matmul_uses_multiply(name, a.shape, b.shape, a.dtype):
+        return None
+    b_shape = b.shape
+    if name == "linear":
+        bias_value = _static_tensor(bias, placeholders)
+        if bias is not None and bias_value is None:
+            return None
+        if not linear_uses_nt(a, b, bias_value):
+            # Generic Relax linear materializes the transposed weight first.
+            b_shape = (b.shape[1], b.shape[0])
+    return a.shape, b_shape, a.dtype.itemsize
+
+
+def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node | None:
+    """Bind a last-two-axis swap. The caller verifies the actual input rank."""
+    if node.op == "call_method" and node.target in ("t", "transpose") and node.args:
+        arg, short = "self", node.target == "t"
+    elif node.op == "call_function" and node.target in (torch.t, torch.transpose, torch.ops.aten.t.default, torch.ops.aten.transpose.int):
+        arg = "self" if isinstance(node.target, torch._ops.OpOverload) else "input"
+        short = node.target in (torch.t, torch.ops.aten.t.default)
+    elif rank == 3 and node.op == "call_function" and node.target is torch.Tensor.transpose and node.args:
+        arg, short = "self", False
+    else:
+        return None
+    args = bind_exact_args(node, (arg,) if short else (arg, "dim0", "dim1"))
+    if args is None or not isinstance(args[0], torch.fx.Node):
+        return None
+    if short:
+        return args[0] if rank == 2 else None
+    a, b = args[1:]
+    if any(type(i) is not int or not -rank <= i < rank for i in (a, b)):
+        return None
+    return args[0] if {a % rank, b % rank} == {rank - 2, rank - 1} else None
+
+
+def bmm_read_operands(node: torch.fx.Node) -> tuple[torch.fx.Node, torch.fx.Node] | None:
+    """Only a plain BMM with two read operands can consume an elided view."""
+    if node.op == "call_method" and node.target == "bmm" and node.args:
+        arg = "self"
+    elif node.op == "call_function" and node.target in (torch.bmm, torch.ops.aten.bmm.default):
+        arg = "input" if node.target is torch.bmm else "self"
+    else:
+        return None
+    args = bind_exact_args(node, (arg, "mat2"))
+    if args is None or not all(isinstance(value, torch.fx.Node) for value in args):
+        return None
+    return args
 
 
 def is_plain_tensor(value) -> bool:
     """Only standard Torch tensors and their tracing stand-ins have known view dispatch."""
     return type(value) in (torch.Tensor, torch.nn.Parameter, FakeTensor) and not {"t", "transpose"}.intersection(vars(value))
+
+
+def is_plain_reshape_source(value):
+    return is_plain_tensor(value) and not {"view", "reshape"}.intersection(vars(value))
 
 
 def accepts_offset_input(node: torch.fx.Node, submodules) -> bool:
@@ -233,7 +493,21 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
     """Check call identity and arguments, using FX shape hints during partitioning."""
     target = node.target
     name = function_name(target)
+    if target is operator.getitem:
+        return getitem_reason(node)
     if transpose_view_input(node) is not None:
+        return None
+    if name in BAG_NAMES:
+        if target not in BAG_SUM_TARGETS:
+            return "native embedding_bag target or observable ATen tuple"
+        try:
+            spec = EmbeddingBagSpec.bind(node)
+            if placeholders is not None:
+                values = [example_value(arg, placeholders) for arg in (spec.indices, spec.weight, spec.offsets)]
+                if all(isinstance(v, torch.Tensor) for v in values):
+                    spec.validate_tensors(*values)
+        except UnsupportedGraphError as error:
+            return str(error)
         return None
     if isinstance(target, torch._ops.OpOverload):
         schema = target._schema
@@ -249,8 +523,18 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         inplace = node.args[1] if len(node.args) > 1 else node.kwargs.get("inplace", False)
         if inplace is not False:
             return "native in-place SiLU"
-    elif target is not pow and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional)):
+    elif (
+        target is not pow
+        and target is not torch._C._nn.linear
+        and target is not paired_index
+        and target is not bmm_nt
+        and target is not transpose_contiguous
+        and target is not reshape_contiguous
+        and not any(target is getattr(module, name, None) for module in (torch, operator, torch.nn.functional))
+    ):
         return "native external or opaque callable"
+    if name == "addmm":
+        return addmm_partition_reason(node, placeholders)
     if name == "gelu" and placeholders is not None:
         return gelu_partition_reason(node, placeholders)
     if name == "rms_norm":

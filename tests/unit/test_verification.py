@@ -258,12 +258,10 @@ def soak_result(tmp_path):
     cases = []
     for model in ("elementwise", "softmax", "rmsnorm", "gemm"):
         for dtype in ("float16", "bfloat16", "float32"):
-            if model == "gemm" and dtype == "float32":
-                continue
             cases.append({"name": f"{model}_torch.{dtype}", "calls_including_warmup": 1010, "partitions": [{
                 "compiled": True, "fallback_calls": 0, "compiled_calls": 1010, "target_backend": "pto", "execution_backend": "pto",
             }]})
-    data = {"status": "passed", "target_backend": "pto", "execution_backend": "pto", "calls": 11000,
+    data = {"status": "passed", "target_backend": "pto", "execution_backend": "pto", "calls": 12000,
             "elapsed_seconds": 1800, "cases": cases, "memory_samples": [{"allocated_bytes": 128}, {"allocated_bytes": 128}]}
     return tmp_path / "soak.json", data
 

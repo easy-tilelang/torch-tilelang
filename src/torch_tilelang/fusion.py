@@ -7,8 +7,9 @@ FuseTIR alone does not establish on-chip placement.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
+import re
 import statistics
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -19,9 +20,11 @@ from torch.utils import _pytree
 from tilelang import tvm
 from tvm import relax, tirx
 
+from .diagnostics import record
 from .compat.profiler import measure as _measure
+from .compat.profiler import measure_kernel_pair
 from .errors import MeasurementUnavailableError
-from .layout import is_transpose_view_call
+from .layout import compute_device, is_reshape_view_call, is_transpose_view_call
 
 
 class GraphValidationError(RuntimeError):
@@ -37,14 +40,35 @@ def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
     Unsupported fused groups are rejected by target scheduling and the caller
     retains its independently compiled baseline.
     """
-    return tvm.transform.Sequential(
-        [
-            relax.transform.AnnotateTIROpPattern(),
-            relax.transform.FuseOps(),
-            relax.transform.FuseTIR(),
-            relax.transform.DeadCodeElimination(),
-        ]
-    )(mod)
+    grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)
+    fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)
+    record("fused", mod, grouped, fused, "FuseOps + FuseTIR")
+    return fused
+
+
+def linear_relu_candidate(mod: tvm.IRModule) -> tvm.IRModule | None:
+    """Retry only Linear -> ReLU pairs when broader groups cannot be scheduled."""
+    from tvm.relax.dpl.pattern import is_call_tir
+
+    # Relax appends numeric suffixes to distinct shapes of the same TE op.
+    names = sorted(gv.name_hint for gv, f in mod.functions.items() if isinstance(f, tirx.PrimFunc))
+    linear = None
+    for name in names:
+        if re.fullmatch(r"linear_nt[0-9]*", name):
+            call = is_call_tir(name)
+            linear = call if linear is None else linear | call
+    if linear is None:
+        return None
+    patterns = [
+        ("tilelang.linear_relu", is_call_tir(name, [linear]))
+        for name in names if re.fullmatch(r"relu[0-9]*", name)
+    ]
+    if not patterns:
+        return None
+    grouped = relax.transform.FuseOpsByPattern(patterns)(mod)
+    fused = relax.transform.DeadCodeElimination()(relax.transform.FuseTIR()(grouped))
+    record("fused", mod, grouped, fused, "Linear + ReLU")
+    return fused if kernel_count(fused) < kernel_count(mod) else None
 
 
 def kernel_count(mod: tvm.IRModule) -> int:
@@ -95,7 +119,7 @@ def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
                 for binding in block.bindings:
                     env[binding.var] = evaluate(binding.value)
             return evaluate(expr.body)
-        if is_transpose_view_call(expr):
+        if is_transpose_view_call(expr) or is_reshape_view_call(expr):
             return evaluate(expr.args[1])
         if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op) and expr.op.name == "relax.call_tir":
             dependencies, _ = _pytree.tree_flatten(evaluate(expr.args[1]))
@@ -151,26 +175,28 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any], *, config=None, check_aliases: bool = False) -> None:
-    """Check a pure inference runner on real inputs, before accepting it.
+def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]) -> None:
+    """Check output values, layout and storage aliasing on real inputs.
 
     Runtime/device errors intentionally escape. Only numerical or output-contract
     mismatches become GraphValidationError, which permits a safe eager fallback.
     """
     with torch.no_grad():
+        # Run guarded plans first so invalid initial indices raise before
+        # launching the eager device implementation, even for intermediates.
+        guarded = getattr(runner, "has_runtime_guards", False)
+        if guarded:
+            actual = runner(*inputs)
         expected = reference(*inputs)
-        check_aliases = check_aliases or getattr(runner, "has_transpose_views", False)
-        aliases = _storage_groups(inputs, expected) if check_aliases else None
-        layouts = None
-        if check_aliases or getattr(runner, "has_transposed_inputs", False):
-            # Cloning for the numerical check can normalize a view. Capture
-            # its visible layout from eager before taking that snapshot.
-            layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
-                       for v in _pytree.tree_leaves(expected)]
+        # Even a plan with no view instructions can accidentally expose an
+        # input or reuse an output. Cloning loses those aliases and may also
+        # normalize strides and offsets, so capture both contracts first.
+        aliases = _storage_groups(inputs, expected)
+        layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
+                   for v in _pytree.tree_leaves(expected)]
         expected = _snapshot(expected)
-        actual = runner(*inputs)
-        if check_aliases and _storage_groups(inputs, actual) != aliases:
-            raise GraphValidationError("Compiled graph changed output storage aliasing")
+        if not guarded:
+            actual = runner(*inputs)
         _assert_outputs_close(
             actual,
             expected,
@@ -178,6 +204,8 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
             output_reductions=getattr(runner, "output_reductions", None),
             expected_layouts=layouts,
         )
+        if _storage_groups(inputs, actual) != aliases:
+            raise GraphValidationError("Compiled graph changed output storage aliasing")
 
 
 @dataclass(frozen=True)
@@ -210,6 +238,87 @@ class SelectedRunner:
         return getattr(self.runner, name)
 
 
+def _kernel_decision(base, candidate, config):
+    evidence = dict(baseline_device_ms=base, candidate_device_ms=candidate)
+    gains = [1 - new / old for old, new in zip(base, candidate)]
+    # Use paired improvements: common clock drift can move both absolute
+    # times without changing their relative benefit.
+    if min(gains) <= 0:
+        return FusionDecision(False, "kernel speedup is not repeatable", **evidence)
+    if statistics.median(gains) < config.min_speedup or min(gains) < config.min_speedup - config.max_regression:
+        return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
+    return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
+
+
+def _device_wall_decision(evidence, config):
+    """Apply the event/msprof policy after validating all paired samples."""
+    baseline_device = evidence["baseline_device_ms"]
+    candidate_device = evidence["candidate_device_ms"]
+    baseline_wall = evidence["baseline_wall_ms"]
+    candidate_wall = evidence["candidate_wall_ms"]
+    # A noisy median must not override inconsistent paired results.
+    if any(candidate >= base for base, candidate in zip(baseline_device, candidate_device)):
+        return FusionDecision(False, "device speedup is not repeatable", **evidence)
+    limit = getattr(config, "max_regression", 0.02)
+    # With noisy device or wall samples, require separation even across rounds.
+    conservative = any(
+        (max(samples) - min(samples)) / statistics.median(samples) > limit
+        for samples in evidence.values()
+    )
+    base_time = min(baseline_device) if conservative else statistics.median(baseline_device)
+    candidate_time = max(candidate_device) if conservative else statistics.median(candidate_device)
+    if candidate_time > base_time * (1 - getattr(config, "min_speedup", 0.05)):
+        reason = ("conservative device improvement is below the configured threshold" if conservative
+                  else "device improvement is below the configured threshold")
+        return FusionDecision(False, reason, **evidence)
+    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + limit):
+        return FusionDecision(False, "end-to-end graph regression", **evidence)
+    reason = ("correct with conservative device improvement despite timing variability" if conservative
+              else "correct with repeatable device and graph timing")
+    return FusionDecision(True, reason, **evidence)
+
+
+class KernelComparison:
+    """Resolve a validated first-stage candidate on the same trace as later trials."""
+
+    def __init__(self, selected, candidate=None, retry_reason=None):
+        self.selected = selected
+        self.candidate = candidate
+        self.retry_reason = retry_reason
+
+    def measure(self, trials, args, config, measure):
+        runners = [self.selected.runner]
+        if self.candidate is not None:
+            runners.append(self.candidate)
+        with torch.no_grad():
+            samples = measure([*runners, *trials], args, compute_device(args), config.benchmark_repeats)
+        base = samples[0]
+        if self.candidate is not None:
+            decision = _kernel_decision(base, samples[1], config)
+            if self.retry_reason:
+                decision = replace(decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})")
+            record("event", "initial fusion", runner=self.candidate, decision=decision)
+            if decision.accepted:
+                base = samples[1]
+                self.selected = SelectedRunner(self.candidate, decision)
+            else:
+                self.selected.fusion_decision = decision
+            self.candidate = None
+        return base, *samples[len(runners):]
+
+    def finish(self, args, config):
+        """No horizontal trial reached measurement. Resolve the first stage alone."""
+        if self.candidate is not None:
+            from .compat.profiler import measure_kernel_plans
+
+            try:
+                self.measure([], args, config, measure_kernel_plans)
+            except MeasurementUnavailableError as error:
+                self.selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
+                self.candidate = None
+        return self.selected
+
+
 def select_fusion(
     baseline: Callable,
     candidate: Callable,
@@ -219,32 +328,40 @@ def select_fusion(
     reference: Callable | None = None,
     benchmark: Callable | None = None,
 ) -> SelectedRunner:
-    """Require numerical validity, repeatable speedup, and graph non-regression.
+    """Require numerical validity and repeatable speedup on the configured metric.
 
     Alternate execution order to reduce drift. Empty/non-finite measurements
     never imply a win. A caller supplying a benchmark must propagate device
     failures; returning None represents unavailable measurement.
     """
     reference = baseline if reference is None else reference
-    validate_runner(baseline, reference, example_inputs, config=config)
+    validate_runner(baseline, reference, example_inputs)
     try:
-        validate_runner(candidate, reference, example_inputs, config=config, check_aliases=getattr(baseline, "has_transpose_views", False))
+        validate_runner(candidate, reference, example_inputs)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
 
-    tensor_inputs = [value for value in example_inputs if isinstance(value, torch.Tensor)]
-    if not tensor_inputs:
+    device = compute_device(example_inputs)
+    if device is None:
         return SelectedRunner(baseline, FusionDecision(False, "no tensor device for measurement"))
-    device = tensor_inputs[0].device
     if benchmark is None and device.type != "npu":
         return SelectedRunner(baseline, FusionDecision(False, "NPU measurement unavailable"))
-    benchmark = _measure if benchmark is None else benchmark
     repeats = getattr(config, "benchmark_repeats", 3)
     if repeats < 3:
         raise ValueError("Fusion selection requires at least three complete measurement rounds")
     backend = getattr(config, "benchmark_backend", "event")
-    if backend not in ("event", "msprof"):
-        raise ValueError("Fusion device timing requires event or msprof; wall time is measured separately")
+    if backend == "kernel" and benchmark is None:
+        try:
+            with torch.no_grad():
+                base, fused = measure_kernel_pair(baseline, candidate, example_inputs, device, repeats)
+        except MeasurementUnavailableError as error:
+            return SelectedRunner(baseline, FusionDecision(False, f"measurement unavailable: {error}"))
+        decision = _kernel_decision(base, fused, config)
+        return SelectedRunner(candidate if decision.accepted else baseline, decision)
+    benchmark = _measure if benchmark is None else benchmark
+    if backend not in ("kernel", "event", "msprof"):
+        raise ValueError("Fusion timing requires kernel, event or msprof")
+    metrics = (("device", backend),) if backend == "kernel" else (("device", backend), ("wall", "wall"))
     values = {"baseline_device_ms": [], "candidate_device_ms": [], "baseline_wall_ms": [], "candidate_wall_ms": []}
     with torch.no_grad():
         for round_index in range(repeats):
@@ -252,7 +369,7 @@ def select_fusion(
             if round_index % 2:
                 order = tuple(reversed(order))
             for name, runner in order:
-                for boundary, method in (("device", backend), ("wall", "wall")):
+                for boundary, method in metrics:
                     try:
                         value = benchmark(runner, example_inputs, device, method)
                     except MeasurementUnavailableError as error:
@@ -261,20 +378,8 @@ def select_fusion(
                         return SelectedRunner(baseline, FusionDecision(False, "invalid or missing timing sample"))
                     values[f"{name}_{boundary}_ms"].append(float(value))
     evidence = {key: tuple(samples) for key, samples in values.items()}
-    baseline_device = values["baseline_device_ms"]
-    candidate_device = values["candidate_device_ms"]
-    baseline_wall = values["baseline_wall_ms"]
-    candidate_wall = values["candidate_wall_ms"]
-    # A noisy median must not override inconsistent paired results.
-    if any(candidate >= base for base, candidate in zip(baseline_device, candidate_device)):
-        return SelectedRunner(baseline, FusionDecision(False, "device speedup is not repeatable", **evidence))
-    noise_limit = getattr(config, "max_regression", 0.02)
-    for samples in values.values():
-        if (max(samples) - min(samples)) / statistics.median(samples) > noise_limit:
-            return SelectedRunner(baseline, FusionDecision(False, "timing variability exceeds the acceptance boundary", **evidence))
-    improvement = 1 - statistics.median(candidate_device) / statistics.median(baseline_device)
-    if improvement < getattr(config, "min_speedup", 0.05):
-        return SelectedRunner(baseline, FusionDecision(False, "device improvement is below the configured threshold", **evidence))
-    if statistics.median(candidate_wall) > statistics.median(baseline_wall) * (1 + noise_limit):
-        return SelectedRunner(baseline, FusionDecision(False, "end-to-end graph regression", **evidence))
-    return SelectedRunner(candidate, FusionDecision(True, "correct with repeatable device and graph timing", **evidence))
+    if backend == "kernel":
+        decision = _kernel_decision(evidence["baseline_device_ms"], evidence["candidate_device_ms"], config)
+    else:
+        decision = _device_wall_decision(evidence, config)
+    return SelectedRunner(candidate if decision.accepted else baseline, decision)

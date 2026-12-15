@@ -41,6 +41,9 @@ def _cpu_kernel_compiler(func, _config):
             value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
         elif name.startswith("relu"):
             value = torch.relu(inputs[0])
+        elif name.startswith("concatenate"):
+            dim = next((i for i, size in enumerate(output.shape) if size != inputs[0].shape[i]), 0)
+            value = torch.cat(inputs, dim=dim)
         elif name.startswith(("astype", "cast")):
             value = inputs[0].to(output.dtype)
         elif name.startswith("matmul"):
@@ -66,7 +69,7 @@ def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
     backend = importlib.import_module("torch_tilelang.backend")
     _require_native_ascend(config)
     monkeypatch.setattr(backend, "validate_inputs", lambda inputs, **options: validate_inputs(inputs, require_npu=False, **options))
-    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg: build_runner(mod, cfg, kernel_compiler=compiler))
+    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
     return make_backend(config)
 
 
@@ -212,6 +215,9 @@ def test_native_kernel_compiler_forwards_the_selected_execution_mode(monkeypatch
     output = torch.empty_like(x)
     kernel(x, y, output)
     torch.testing.assert_close(output, x + y)
+    symbol = str(seen[0][0].attrs["global_symbol"])
+    assert symbol.startswith("add_") and len(symbol) == len("add_") + 8
+    assert str(func.attrs["global_symbol"]) == "add"
     assert seen[0][1].module.name == target
     assert seen[0][1].execution_backend.name == execution
 
@@ -648,7 +654,7 @@ def test_bmm_binds_all_entry_points_and_repeated_operands(monkeypatch, policy, d
     assert not run.graph_report.native_nodes
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     x, y = (torch.empty(shape, dtype=dtype) for shape in ((1, 17, 33), (1, 33, 19)))
     gm = torch.fx.symbolic_trace(lambda a, b: a.bmm(b))
@@ -658,6 +664,93 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
     assert info.dtype == str(dtype).removeprefix("torch.")
     (gemm,) = [func for symbol, func in mod.functions.items() if symbol.name_hint.startswith("matmul")]
     assert gemm.buffer_map[gemm.params[-1]].dtype == "float32"
+
+
+@pytest.mark.parametrize("policy", ["conservative", "ordered"])
+def test_integer_tensor_index_before_broadcast_stays_native(monkeypatch, policy):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x[0]) + x)
+    x = torch.ones(2, 4)
+    FakeTensorProp(gm).propagate(x)
+    with pytest.raises(UnsupportedGraphError, match="getitem"):
+        fx_to_relax(gm, (x,))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    x[1].fill_(2)  # The first input alone cannot distinguish x[0] from x.
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert "getitem" not in part.node_names and part.compiled_calls == 2
+
+
+@pytest.mark.parametrize("policy,axis", [("conservative", -1), ("ordered", 1)])
+def test_cat_axis_preserved_on_cached_inputs(monkeypatch, policy, axis):
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    def cat(x, y):
+        joined = torch.cat((x, y), axis=axis)
+        # Ordered partitions can include the view, hiding a wrong concat shape.
+        return joined.reshape(-1) if policy == "ordered" else joined
+
+    gm = torch.fx.symbolic_trace(cat)
+    x, y = torch.ones(2, 3), torch.ones(2, 3)
+    FakeTensorProp(gm).propagate(x, y)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x, y))
+    torch.testing.assert_close(run(x, y), cat(x, y))
+    x.fill_(2)
+    torch.testing.assert_close(run(x, y), cat(x, y))
+    assert run.graph_report.partitions[0].compiled_calls == 2
+
+
+def test_aten_embedding_bag_uses_weight_first_signature():
+    def model(weight, indices, offsets):
+        return torch.ops.aten._embedding_bag.default(
+            weight, indices, offsets, False, 0, False, None, False, -1
+        )[0]
+
+    weight = torch.empty((10, 4), dtype=torch.float32)
+    indices = torch.empty((6,), dtype=torch.int64)
+    offsets = torch.tensor([0, 2, 4], dtype=torch.int64)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (weight, indices, offsets))
+    assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (3, 4)
+
+
+def test_functional_embedding_bag_accepts_irregular_offsets():
+    def model(indices, weight, offsets):
+        return torch.nn.functional.embedding_bag(indices, weight, offsets, mode="sum")
+
+    weight = torch.empty((10, 4), dtype=torch.float32)
+    indices = torch.empty((6,), dtype=torch.int64)
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int64)
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (indices, weight, offsets))
+    assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (3, 4)
+
+
+def test_embedding_bag_primary_getitem_lowers_to_single_output_marker():
+    from torch_tilelang.backend import _materialize_embedding_bag_outputs
+    from torch_tilelang.fx_ops import embedding_bag_sum
+
+    graph = torch.fx.Graph()
+    weight = graph.placeholder("weight")
+    indices = graph.placeholder("indices")
+    offsets = graph.placeholder("offsets")
+    bag = graph.call_function(
+        torch.ops.aten._embedding_bag.default, (weight, indices, offsets, False, 0, False, None, False, -1)
+    )
+    primary = graph.call_function(operator.getitem, (bag, 0))
+    graph.output(primary)
+    gm = torch.fx.GraphModule({}, graph)
+    bag.meta["example_value"] = (torch.empty(3, 4), torch.empty(0, dtype=torch.int64),
+                                 torch.empty(3, dtype=torch.int64), torch.empty(6, dtype=torch.int64))
+    primary.meta["example_value"] = torch.empty(3, 4)
+
+    _materialize_embedding_bag_outputs(gm)
+
+    (marker,) = [node for node in gm.graph.nodes if node.op == "call_function"]
+    assert marker.target is embedding_bag_sum
+    assert [operand.name for operand in marker.args[:3]] == [indices.name, weight.name, offsets.name]
 
 
 def test_raw_matmul_still_converts_broadcast_batches():
@@ -691,10 +784,9 @@ def test_rank3_matmul_stays_native(monkeypatch, k, policy):
         ((1, 2, 4), (3, 4, 5), torch.float16, torch.float16),
         ((3, 2, 4), (3, 2, 5), torch.float16, torch.float16),
         ((3, 2, 4), (3, 4, 5), torch.float16, torch.bfloat16),
-        ((3, 2, 4), (3, 4, 5), torch.float32, torch.float32),
         ((0, 2, 4), (0, 4, 5), torch.float16, torch.float16),
     ],
-    ids=["rank", "broadcast_batch", "k", "mixed_dtype", "float32", "empty"],
+    ids=["rank", "broadcast_batch", "k", "mixed_dtype", "empty"],
 )
 def test_bmm_frontend_rejects_unsupported_signatures(lhs, rhs, lhs_dtype, rhs_dtype):
     x, y = torch.empty(lhs, dtype=lhs_dtype), torch.empty(rhs, dtype=rhs_dtype)
@@ -768,6 +860,27 @@ def test_frontend_honors_explicit_reduction_dtype():
     gm = torch.fx.symbolic_trace(lambda a: a.sum(-1, dtype=torch.float32))
     runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
     torch.testing.assert_close(runner(x), x.sum(-1, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("key", ["example_value", "val"])
+def test_frontend_checks_intermediate_dtype_before_final_cast(key):
+    x = torch.zeros(2, 4, dtype=torch.bfloat16)
+    gm = torch.fx.symbolic_trace(lambda x: x.sum(-1).float())
+    # Simulate a graph captured with implicit FP32 promotion, then imported without autocast.
+    reduced = next(n for n in gm.graph.nodes if n.target == "sum")
+    reduced.meta[key] = torch.empty(2, dtype=torch.float32, device="meta")
+    with pytest.raises(UnsupportedGraphError, match="sum.*bfloat16.*float32"):
+        fx_to_relax(gm, (x,))
+
+
+def test_frontend_accepts_matching_promotion_and_explicit_cast():
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+    x, y = torch.ones(2, 4, dtype=torch.bfloat16), torch.ones(4)
+    gm = torch.fx.symbolic_trace(lambda x, y: (x + y).half())
+    FakeTensorProp(gm).propagate(x, y)
+    runner = build_runner(fx_to_relax(gm, (x, y)), kernel_compiler=_cpu_kernel_compiler)
+    torch.testing.assert_close(runner(x, y), gm(x, y))
 
 
 def test_ordered_middle_axis_accepts_keyword_inputs(monkeypatch):
@@ -1399,7 +1512,22 @@ def test_compile_failure_reports_eager_fallback(monkeypatch):
     status = run.graph_report.partitions[0]
     assert not status.compiled and status.kernel_count == 0
     assert status.fallback_calls == 1
+    assert not status.kernels
     assert "unsupported schedule" in status.fallback_reason
+
+
+def test_profile_skips_generic_fusion_for_a_single_kernel(monkeypatch):
+    import torch_tilelang.fusion as fusion
+
+    monkeypatch.setattr(fusion, "make_fusion_candidate", lambda _: pytest.fail("no kernels to combine"))
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(fusion="profile"))
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    x = torch.randn(8)
+    run = backend(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    (part,) = run.graph_report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 1
+    assert not part.fusion_decision.accepted and not part.fusion_decision.baseline_device_ms
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
@@ -1411,7 +1539,7 @@ def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
 
     monkeypatch.setattr(fusion, "make_fusion_candidate", reject)
     backend = _cpu_backend(monkeypatch, config=GraphConfig(target=target, fusion="profile"))
-    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x, y = torch.randn(2, 4), torch.randn(2, 4)
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
@@ -1700,7 +1828,7 @@ def test_failed_signature_preserves_cached_runner_report(monkeypatch):
     run = backend(model, (x,))
     torch.testing.assert_close(run(x), model(x))
     status, = run.graph_report.partitions
-    with pytest.raises(UnsupportedGraphError, match="float16, bfloat16, and float32"):
+    with pytest.raises(UnsupportedGraphError, match="float16, bfloat16, float32, int32, and int64"):
         run(x.double())
 
     assert status.compiled and status.kernel_count == 1
@@ -2221,3 +2349,120 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
     assert set(part.node_names) == {n.name for n in gm.graph.nodes if n.target in ("half", torch.relu)}
     assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
     assert [n.name for n in run.graph_report.native_nodes] == [n.name for n in gm.graph.nodes if n.target in (op, "float", torch.sin)]
+
+
+def test_reshape_view_shares_storage_without_kernel():
+    from torch_tilelang.fx_views import materialize_views
+
+    x = torch.arange(48.0).view(2, 24)
+    gm = _trace_ordered(lambda t: t.view(2, 3, 8), x)
+    materialize_views(gm)
+    mod = fx_to_relax(gm, [x])
+    runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+    result = runner(x)
+    assert runner.kernel_count == 0
+    assert result.data_ptr() == x.data_ptr()
+    assert result.shape == (2, 3, 8)
+    result[0, 1, 0] = -5
+    assert x[0, 8] == -5
+
+
+def test_reshape_does_not_reinterpret_noncontiguous_input():
+    from torch_tilelang.fx_views import materialize_views
+    from torch_tilelang.fx_ops import reshape_contiguous
+
+    x = torch.randn(3, 4).t()
+    # make_fx decomposes a copying reshape into clone + a legal view.
+    gm = torch.fx.symbolic_trace(lambda t: t.reshape(-1))
+    source, reshape, _ = gm.graph.nodes
+    source.meta["val"] = x
+    reshape.meta["val"] = x.reshape(-1)
+    materialize_views(gm)
+    assert all(n.target is not reshape_contiguous for n in gm.graph.nodes)
+    torch.testing.assert_close(gm(x), x.reshape(-1))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_bmm_fold_only_single_use_rhs(shared):
+    from torch_tilelang.fx_views import rewrite_bmm_transposes
+    from torch_tilelang.fx_ops import bmm_nt
+
+    def f(x, y):
+        rhs = y.transpose(-2, -1)
+        out = torch.bmm(x, rhs)
+        return (rhs, out) if shared else out
+
+    x, y = torch.randn(2, 4, 16), torch.randn(2, 7, 16)
+    gm = _trace_ordered(f, x, y)
+    rewrite_bmm_transposes(gm, {})
+    assert sum(n.target is bmm_nt for n in gm.graph.nodes) == int(not shared)
+    torch.testing.assert_close(gm(x, y), f(x, y))
+    if shared:
+        assert gm(x, y)[0].data_ptr() == y.data_ptr()
+
+
+def test_reshape_view_before_native_write_preserves_alias(monkeypatch):
+    def step(x):
+        flat = x.view(-1)
+        flat.add_(2)
+        return x, flat, x.square()
+
+    x = torch.randn(3, 4)
+    ref = x.clone()
+    gm = _trace_ordered(step, x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, [x])
+    actual = run(x)
+    torch.testing.assert_close(actual, step(ref))
+    assert actual[1].data_ptr() == x.data_ptr()
+    assert run.graph_report.partitions[0].kernel_count == 1
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_kernel_symbols_describe_implementation_and_preserve_launch_order(monkeypatch, policy):
+    import json
+    from dataclasses import asdict
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from torch_tilelang.compat.tilelang import named_primfunc
+
+    def compiler(func, cfg):
+        kernel = _cpu_kernel_compiler(func, cfg)
+        kernel.prim_func = named_primfunc(func, cfg)
+        return kernel
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy), compiler=compiler)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.relu(x) + x))
+    ids = []
+    for size, dtype in [(4, torch.float32), (8, torch.float32), (4, torch.float16), (4, torch.float32)]:
+        x = torch.randn(2, size, dtype=dtype)
+        FakeTensorProp(gm).propagate(x)
+        run = backend(gm, (x,))
+        torch.testing.assert_close(run(x), gm(x))
+        report, = run.graph_report.partitions
+        assert report.node_names == ("relu", "add", "relu_1")
+        assert report.kernel_count == len(report.kernels) == 3
+        first, middle, last = report.kernels
+        assert first == last
+        assert middle.name == f"add_{middle.kernel_id}_kernel"
+        assert first.name == f"relu_{first.kernel_id}_kernel"
+        assert len(first.kernel_id) == 8
+        assert first.buffer_shapes == ((2, size), (2, size))
+        assert first.buffer_dtypes == (str(dtype).removeprefix("torch."),) * 2
+        ids.append(first.kernel_id)
+        json.dumps(asdict(run.graph_report))
+    assert ids[0] == ids[-1] and len(set(ids)) == 3
+
+
+def test_kernel_id_ignores_symbol_but_tracks_compilation_context():
+    from torch_tilelang.compat.tilelang import named_primfunc
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    func = fx_to_relax(gm, (torch.randn(2, 4),))["relu"]
+
+    def digest(symbol, target="ascend", execution="tvm_ffi"):
+        config = GraphConfig(target=target, execution_backend=execution)
+        named = named_primfunc(func.with_attr("global_symbol", symbol), config)
+        return str(named.attrs["global_symbol"]).removeprefix(symbol + "_")
+
+    original = digest("relu")
+    assert original == digest("other")
+    assert original != digest("relu", target="pto", execution="pto")

@@ -113,11 +113,9 @@ def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, tar
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("target,execution_backend", _BACKENDS)
 @pytest.mark.parametrize("fusion", ["off", "profile"])
-def test_cache_hit_queries_physical_format_once_per_tensor(target, execution_backend, fusion, monkeypatch):
+def test_cache_hit_queries_physical_format_once_per_tensor(target, execution_backend, fusion, kernel_count_timer):
     import torch_npu
 
-    # Select the validated one-kernel candidate deterministically on both devices.
-    monkeypatch.setattr("torch_tilelang.fusion._measure", lambda runner, *_: float(runner.kernel_count))
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)
@@ -132,8 +130,10 @@ def test_cache_hit_queries_physical_format_once_per_tensor(target, execution_bac
     (part,) = reports[0].partitions
     assert part.compiled_calls == 4 and part.fallback_calls == 0
     if fusion == "profile":
+        assert kernel_count_timer == [(2, 1)]
         assert part.fusion_decision.accepted and part.kernel_count == 1
     else:
+        assert not kernel_count_timer
         assert part.fusion_decision is None and part.kernel_count == 2
 
 

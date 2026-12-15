@@ -114,6 +114,12 @@ def make_simt_kernel(
     This intentionally uses the same opaque VF and local thread domain as
     ``T.SimtVF``. Kernel-wide CUDA thread bindings would erase that boundary.
     """
+    vf = make_simt_vf(body, thread_var, threads, allocations, 0)
+    return make_core_kernel(func, vf, core_var, grid)
+
+
+def make_simt_vf(body, thread_var, threads, allocations, index):
+    """Build a VF with its own captures, thread axes and local buffers."""
     vf_body = tirx.AttrStmt(tirx.StringImm("simtvf"), "tl.simtvf_scope", 1, body)
     for dimension, var, extent in reversed(
         [
@@ -124,8 +130,12 @@ def make_simt_kernel(
     ):
         axis = tirx.IterVar(tvm.ir.Range(0, extent), var, tirx.IterVar.ThreadIndex, f"threadIdx.{dimension}")
         vf_body = tirx.AttrStmt(axis, "thread_extent", extent, vf_body)
-    vf = tirx.SBlock([], [], [], "SIMT_VF", vf_body, alloc_buffers=list(allocations), annotations={"tl.vf_source_index": 0})
-    root = tirx.SBlock([], [], [], "tilelang_root", vf)
+    return tirx.SBlock([], [], [], "SIMT_VF", vf_body, alloc_buffers=list(allocations), annotations={"tl.vf_source_index": index})
+
+
+def make_core_kernel(func, body, core_var, grid):
+    """Launch one or more independently scoped VFs on a shared core grid."""
+    root = tirx.SBlock([], [], [], "tilelang_root", body)
     core_axis = tirx.IterVar(tvm.ir.Range(0, grid), core_var, tirx.IterVar.ThreadIndex, "blockIdx.x")
     scheduled = func.with_body(tirx.AttrStmt(core_axis, "thread_extent", grid, root))
     return scheduled.with_attr("tirx.is_scheduled", True).with_attr("tirx.is_tilelang_kernel", True)

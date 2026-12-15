@@ -1,4 +1,4 @@
-"""Check the semantic Softmax IR and the boundaries of the BF16 specialization."""
+"""Check the semantic Softmax IR and the boundaries of the single-kernel schedules."""
 
 import pytest
 import torch
@@ -19,10 +19,15 @@ from torch_tilelang.fusion import kernel_count, output_reduction_flags
         ((4, 2, 129), torch.bfloat16, -1, None, False),
         ((4, 128), torch.bfloat16, -1, None, False),
         ((131072, 128, 128), torch.bfloat16, -1, None, False),
+        ((2, 5, 256), torch.float32, 2, None, True),
+        ((2, 5, 1024), torch.float32, -1, torch.float32, True),
+        ((2, 5, 2048), torch.float32, -1, None, False),
+        ((2, 5, 512), torch.float32, 1, None, False),
     ],
-    ids=["attention", "singleton_rows", "middle_axis", "fp32_out", "fp16_in", "fp32_to_bf16", "width_129", "rank_2", "index_overflow"],
+    ids=["attention", "singleton_rows", "middle_axis", "fp32_out", "fp16_in", "fp32_to_bf16", "width_129", "rank_2", "index_overflow",
+         "fp32", "fp32_max_width", "fp32_wide", "fp32_middle"],
 )
-def test_only_rank3_width128_bf16_softmax_is_one_call(shape, dtype, axis, out_dtype, specialized):
+def test_last_axis_softmax_kernel_count(shape, dtype, axis, out_dtype, specialized):
     def model(x):
         return torch.softmax(x, dim=axis, dtype=out_dtype), x
 

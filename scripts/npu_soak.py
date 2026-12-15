@@ -49,9 +49,8 @@ def make_cases(device, config):
             (elementwise, [rand(7, 65), rand(65), rand(65)]),
             (softmax, [rand(7, 128)]),
             (rmsnorm, [rand(7, 128), rand(128) + 1]),
+            (gemm, [rand(32, 64), rand(64, 64), rand(64)]),
         ]
-        if dtype != torch.float32:
-            definitions.append((gemm, [rand(32, 64), rand(64, 64), rand(64)]))
         for model, inputs in definitions:
             reports = []
             backend = make_backend(config)

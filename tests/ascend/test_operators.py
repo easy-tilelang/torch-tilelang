@@ -8,6 +8,9 @@ import tilelang.testing
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
+from torch_tilelang.schedules.ascend.embedding_bag import try_schedule_embedding_bag
+from torch_tilelang.schedules.ascend.concat import try_schedule_concat
+from torch_tilelang.schedules.ascend.reshape import try_schedule_reshape
 from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, schedule_primfunc
 from tvm import te, tirx
 
@@ -324,20 +327,83 @@ def test_gemm_tail_preserves_logical_buffer_shapes(m, n, k):
     assert calls(scheduled, "tl.tileop.gemm")
 
 
-def test_gemm_rejects_unsupported_input_dtype():
-    assert try_schedule_gemm(gemm_program(dtype="float32")) is None
+def test_gemm_accepts_float32_input_dtype():
+    assert try_schedule_gemm(gemm_program(dtype="float32")) is not None
+
+
+@pytest.mark.parametrize("include_last", [False, True])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_embedding_bag_schedule_reads_offsets(include_last, dtype):
+    import torch
+
+    def model(indices, weight, offsets):
+        return torch.nn.functional.embedding_bag(indices, weight, offsets, mode="sum", include_last_offset=include_last)
+
+    offsets = torch.tensor([0, 1, 1, 6] if include_last else [0, 1, 1])
+    inputs = (torch.arange(6), torch.randn(10, 4, dtype=getattr(torch, dtype)), offsets)
+    func = fx_to_relax(torch.fx.symbolic_trace(model), inputs)["embedding_bag"]
+    scheduled = try_schedule_embedding_bag(func)
+    assert scheduled is not None
+    assert scheduled.attrs["tl.graph_schedule"] == "embedding_bag"
+    for program in (func, scheduled):
+        update, = (s for s in nodes(program, tirx.BufferStore) if isinstance(s.value, tirx.Add))
+        assert str(update.buffer.dtype) == "float32"
+        assert str(program.buffer_map[program.params[-1]].dtype) == dtype
+
+
+@pytest.mark.parametrize("num_offsets", [3, 4])
+def test_fixed_length_reduction_is_not_a_variable_length_bag(num_offsets):
+    indices = te.placeholder((6,), "int64")
+    offsets = te.placeholder((num_offsets,), "int64")
+    weight = te.placeholder((10, 4), "float32")
+
+    def bags(i, d):
+        bag = te.reduce_axis((0, 2), "bag")
+        return te.sum(weight[indices[offsets[i] + bag], d], axis=bag)
+
+    output = te.compute((3, 4), bags)
+    func = te.create_prim_func([indices, offsets, weight, output])
+    assert try_schedule_embedding_bag(func) is None
+
+
+def test_concat_and_reshape_skip_reduction_blocks():
+    x = te.placeholder((2, 1, 7), "float32")
+
+    def reduce_middle(b, c, d):
+        k = te.reduce_axis((0, 1), "k")
+        return te.sum(x[b, k, d], axis=k)
+
+    output = te.compute((2, 1, 7), reduce_middle)
+    func = te.create_prim_func([x, output])
+    assert try_schedule_concat(func) is None
+    assert try_schedule_reshape(func) is None
+    assert try_schedule_reduction(func) is not None
 
 
 def test_gemm_rejects_bias_shorter_than_result_row():
     assert try_schedule_gemm(gemm_program(m=17, n=19, k=33, bias=True, bias_width=18)) is None
 
 
-@pytest.mark.parametrize("n,k", [(1, 2**30), (2**30, 1)], ids=["lhs-stride", "rhs-stride"])
-def test_gemm_rejects_input_dma_stride_overflow(n, k):
-    assert try_schedule_gemm(gemm_program(m=1, n=n, k=k)) is None
+@pytest.mark.parametrize("dtype,limit", [("float16", 2**30), ("bfloat16", 2**30), ("float32", 2**29)])
+@pytest.mark.parametrize("wide_k,transpose_b", [(True, False), (False, False), (True, True), (False, True)])
+def test_gemm_input_dma_stride_limit(dtype, limit, wide_k, transpose_b):
+    # At M=1 the element counts fit even when a row first reaches 2**31 bytes.
+    for width in (limit - 1, limit):
+        k, n = (width, 1) if wide_k else (1, width)
+        program = gemm_program(m=1, n=n, k=k, dtype=dtype, transpose_b=transpose_b)
+        # For NT, increasing N only adds rows to B. Its physical width stays K.
+        fits = width < limit or (transpose_b and not wide_k)
+        assert (try_schedule_gemm(program) is not None) == fits
 
 
-def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
+@pytest.mark.parametrize("n,k,nt", [(2, 2**29, False), (2, 2**29, True), (2**29, 2, False)])
+def test_gemm_input_dma_overflow_declines_full_dispatch(n, k, nt):
+    program = gemm_program(m=2, n=n, k=k, dtype="float32", transpose_b=nt)
+    with pytest.raises(UnsupportedScheduleError):
+        schedule_primfunc(program)
+
+
+def test_gemm_requires_bounded_dma_only_for_cube_tails(monkeypatch):
     get_global_func = tilelang.tvm.get_global_func
 
     def without_padding(name, *args, **kwargs):
@@ -346,10 +412,14 @@ def test_gemm_requires_bounded_dma_only_for_tails(monkeypatch):
         return get_global_func(name, *args, **kwargs)
 
     monkeypatch.setattr(tilelang.tvm, "get_global_func", without_padding)
-    assert try_schedule_gemm(gemm_program(m=17)) is None
+    matvec = dict(m=3, n=1, k=257, dtype="float32")
+    assert calls(schedule_primfunc(gemm_program(**matvec)), "tl.reducer_update")
+    # A fused bias keeps the same single-column shape on the Cube path.
+    for program in (gemm_program(**matvec, bias=True), gemm_program(m=17), _bmm_program(m=17)):
+        with pytest.raises(UnsupportedScheduleError, match="AscendInsertOOBPadding"):
+            schedule_primfunc(program)
     assert try_schedule_gemm(gemm_program()) is not None
-    # The batch count is three in both cases. Only matrix axes need padding.
-    assert try_schedule_gemm(_bmm_program(m=17)) is None
+    # The batch count is three. Only matrix axes need padding.
     assert try_schedule_gemm(_bmm_program()) is not None
 
 
@@ -531,3 +601,19 @@ def test_graph_gemm_pipeline_and_tile_epochs_numerics(target, execution_backend)
     again = compiled(a * 2, b, bias)
     torch.testing.assert_close(actual, previous, rtol=0, atol=0)
     torch.testing.assert_close(again, torch.relu((a.float() * 2 @ b.float()).to(torch.bfloat16) + bias), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("extent,columns,local", [(2, 32, True), (8, 131, True), (9, 128, False), (4, 31, False)])
+def test_column_reduction_dispatch(extent, columns, local):
+    scheduled = try_schedule_reduction(reduction_program(shape=(3, extent, columns), dim=1, dtype="float32"))
+    assert scheduled is not None
+    assert bool(calls(scheduled, "tl.reducer_update")) != local
+
+
+@pytest.mark.parametrize("transpose_b", [False, True])
+@pytest.mark.parametrize("k,n,vector", [(127, 1, False), (128, 1, True), (16384, 1, True), (16385, 1, False), (256, 2, False)])
+def test_single_column_gemm_dispatch(k, n, vector, transpose_b):
+    scheduled = try_schedule_gemm(gemm_program(m=3, n=n, k=k, dtype="float32", transpose_b=transpose_b))
+    assert scheduled is not None
+    assert bool(calls(scheduled, "tl.reducer_update")) == vector
+    assert bool(calls(scheduled, "tl.tileop.gemm")) != vector

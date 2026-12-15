@@ -1,6 +1,7 @@
 """Resolve existing TileLang targets and use its shared compiler/cache."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
 
 import tilelang
@@ -8,18 +9,23 @@ from tilelang import tvm
 from tvm.target import Target
 
 from ..config import DEFAULT_ASCEND_TARGET, GraphConfig
-from ..frontend import UnsupportedGraphError
+from ..errors import UnsupportedGraphError
 
 
-def gemm_dma_reason(a_shape, b_shape) -> str | None:
-    """Check GM-to-L1 copies for two dense 16-bit matrices in their physical layouts."""
-    # TileLang computes input row strides in signed 32-bit bytes.
-    if max(a_shape[-1], b_shape[-1]) * 2 > 2**31 - 1:
+def gemm_stride_reason(a_shape, b_shape, element_bytes: int) -> str | None:
+    """Check dense, same-dtype input row strides in their physical layouts."""
+    # TileLang converts the row stride to bytes in signed int32. The right
+    # operand's physical width is N for NN and K for NT, even for batched GEMM.
+    if max(a_shape[-1], b_shape[-1]) * element_bytes > 2**31 - 1:
         return "GEMM input row stride exceeds the signed 32-bit byte limit"
-    if any(size % 16 for size in (*a_shape[-2:], *b_shape[-2:])):
-        if tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is None:
-            return "GEMM tail tiles require AscendInsertOOBPadding in this TileLang build"
     return None
+
+
+def supports_cube_tiles(m: int, n: int, k: int) -> bool:
+    """Only partial Cube tiles require bounded GM-to-L1 copies and zero padding."""
+    if all(size % 16 == 0 for size in (m, n, k)):
+        return True
+    return tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is not None
 
 
 def resolve_graph_context(config: GraphConfig):
@@ -63,8 +69,44 @@ def resolved_config(config: GraphConfig, context) -> GraphConfig:
     return replace(config, target=str(context.target), execution_backend=context.execution_backend.name)
 
 
+@dataclass(frozen=True)
+class KernelReport:
+    """One scheduled launch. Buffer metadata follows the physical kernel ABI."""
+
+    name: str
+    kernel_id: str
+    buffer_shapes: tuple[tuple[int, ...], ...]
+    buffer_dtypes: tuple[str, ...]
+
+
+def named_primfunc(func, config: GraphConfig):
+    """Use scheduled IR and the compilation target, independent of FX call sites."""
+    semantic = str(func.attrs.get("global_symbol", "main")) if func.attrs is not None else "main"
+    # Keep the symbol itself out of the digest. TileLang retains its full cache key.
+    ir = func.without_attr("global_symbol").script(show_meta=True)
+    payload = json.dumps([config.target, config.execution_backend, ir], separators=(",", ":"))
+    kernel_id = sha256(payload.encode()).hexdigest()[:8]
+    return func.with_attr("global_symbol", f"{semantic}_{kernel_id}")
+
+
+def describe_kernel(kernel) -> KernelReport | None:
+    # Injected compilers may return plain Python functions without a device symbol.
+    func = getattr(kernel, "prim_func", None)
+    if func is None or func.attrs is None or "global_symbol" not in func.attrs:
+        return None
+    symbol = str(func.attrs["global_symbol"])
+    buffers = [func.buffer_map[param] for param in func.params if param in func.buffer_map]
+    return KernelReport(
+        name=f"{symbol}_kernel",
+        kernel_id=symbol.rsplit("_", 1)[-1],
+        buffer_shapes=tuple(tuple(int(dim) for dim in buf.shape) for buf in buffers),
+        buffer_dtypes=tuple(str(buf.dtype) for buf in buffers),
+    )
+
+
 def compile_kernel(func, config: GraphConfig):
     """Compile a scheduled PrimFunc with caller-owned output buffers."""
+    func = named_primfunc(func, config)
     return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])
 
 

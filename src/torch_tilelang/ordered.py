@@ -8,11 +8,11 @@ import torch
 from torch import fx
 from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, insert_subgm
 
-from .compat.tilelang import gemm_dma_reason
 from .frontend import UnsupportedGraphError
+from .fx_embedding_bag import BAG_SUM_TARGETS
 from .fx_ops import (
-    GEMM_NAMES, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args, native_function_reason,
-    softmax_args, transpose_view_input,
+    GEMM_NAMES, reshape_contiguous, example_value, function_name, gelu_partition_reason, gemm_shape_reason, matmul_args,
+    native_function_reason, softmax_args, transpose_view_input,
 )
 from .layout import LINEAR_NPU_STORAGE_ERROR, has_compact_strides, has_linear_npu_storage, is_dense_transpose
 
@@ -80,10 +80,11 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
                 or (node.op == "call_module" and getattr(submodules[target], "inplace", False))):
             return "native in-place activation"
     if not support.is_node_supported(submodules, node):
-        return support.view_input_reason(submodules, node) or "native operator outside the TileLang capability set"
+        return support.input_reason(submodules, node) or "native operator outside the TileLang capability set"
     view = transpose_view_input(node)
     if (
-        (not node.args and view is None and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm"})
+        (not node.args and view is None and target not in BAG_SUM_TARGETS
+         and name not in _REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm", "addmm"})
         or (name in _BINARY_ARITHMETIC and len(node.args) < 2)
     ):
         return "TileLang requires tensor operands passed positionally"
@@ -117,16 +118,15 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
         return "output dtype differs from Torch tensor promotion"
     if name in GEMM_NAMES:
         lhs, rhs = inputs
-        batched = name == "bmm"
-        reason = gemm_shape_reason(lhs.shape, rhs.shape, batched=batched)
+        batched = name in ("bmm", "bmm_nt")
+        rhs_shape = rhs.shape
+        if name == "bmm_nt" and rhs.ndim == 3:
+            rhs_shape = (rhs.shape[0], rhs.shape[2], rhs.shape[1])
+        reason = gemm_shape_reason(lhs.shape, rhs_shape, batched=batched)
         if reason is not None:
             return reason
-        if lhs.dtype not in (torch.float16, torch.bfloat16) or lhs.dtype != rhs.dtype:
-            return "GEMM requires matching fp16/bf16 matrices"
-        if lhs.shape[-1] != 1 or (not batched and lhs.dtype != torch.float16):
-            reason = gemm_dma_reason(lhs.shape, rhs.shape)
-            if reason is not None:
-                return reason
+        if lhs.dtype not in (torch.float16, torch.bfloat16, torch.float32) or lhs.dtype != rhs.dtype:
+            return "GEMM requires matching fp16/bf16/fp32 matrices"
     if name in _REDUCTIONS:
         x = inputs[0]
         if name == "softmax":
@@ -172,9 +172,13 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
         if region:
             # An opaque operator's fake dtype may differ from its runtime
             # dtype. A cast-only region could then be an alias with no kernel.
-            if all(transpose_view_input(n) is not None or (n.op == "call_method" and n.target in _CAST_METHODS) for n in region):
+            if all(
+                transpose_view_input(n) is not None or n.target is reshape_contiguous
+                or (n.op == "call_method" and n.target in _CAST_METHODS) for n in region
+            ):
                 for n in region:
                     boundary = ("standalone matrix views stay native" if transpose_view_input(n) is not None
+                                else "standalone reshape views stay native" if n.target is reshape_contiguous
                                 else "standalone dtype conversions stay native")
                     report.native_nodes.append(NativeNodeReport(n.name, target_name(n), boundary))
             else:
@@ -190,7 +194,13 @@ def partition_in_order(gm, placeholders, support, validate_inputs, report):
             index += 1
         name = f"tilelang_partition_{index}"
         index += 1
-        planned[name] = (tuple(n.name for n in nodes), tuple(target_name(n) for n in nodes))
+        # Report the original FX boundary even though the swap has no kernel.
+        members = []
+        for n in nodes:
+            if "folded_transpose" in n.meta:
+                members.append((n.meta["folded_transpose"], "transpose (folded into bmm_nt)"))
+            members.append((n.name, target_name(n)))
+        planned[name] = tuple(zip(*members))
         # This is a consecutive slice of the original graph, so inserting at
         # its last output needs no topological reorder. Native calls stay
         # exactly where they were, including writes with no users.

@@ -1,16 +1,16 @@
 # torch-tilelang 功能完善计划
 
-本文按 `main` 的 `8a8a84b` 核对 Ascend 推理能力。下表列出当前能力；归档提交、硬件采样与后续开发项在各节注明。[当前功能清单](architecture-v2.zh.html#features)
+下表列出 Ascend 推理的当前能力和待补项。历史测量在各节注明对应版本。[当前功能清单](architecture-v2.zh.html#features)
 
 ## 当前缺口
 
 | 领域 | 已有能力 | 待补能力 |
 | --- | --- | --- |
-| 算子入口与融合 | 函数和已登记 ATen 重载的非原位 SiLU、BF16 精确模式 GELU，以及连续零偏移 BF16 `[B,M,128]` 的同 dtype 末轴 Softmax 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | 常用二元算子的关键字传参仍有覆盖缺口。GELU 的其他类型及 `tanh` 模式待开发。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
-| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16 输入、FP32 累加和 M/N/K 尾块 | 一维 `mean(-1)` 的标量输出、其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul` 和 FP32 输入 GEMM。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
-| 输入与动态形状 | 同一 NPU 上各维为正静态整数、物理存储按逻辑轴线性排列的 FP16/BF16/FP32 输入。部分逐元素算子可直接读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置 | 其他跨步布局、归约与矩阵乘直接读取带偏移或转置的输入、含零长度维度的张量、整数与量化输入，以及单内核接受符号维度。[输入校验](../src/torch_tilelang/layout.py) · [算子准入](../src/torch_tilelang/fx_ops.py) |
+| 算子入口与融合 | 函数和已登记 ATen 重载的非原位 SiLU、BF16 精确模式 GELU，以及[满足形状和类型条件的 BF16、FP32 末轴 Softmax](ascend-walkthrough.zh.md#453-调度) 可用单内核。其他已支持的 Softmax 和单末轴标准 RMSNorm 可分解执行。融合候选可与基线实测择优 | 常用二元算子的关键字传参仍有覆盖缺口。GELU 的其他类型及 `tanh` 模式待开发。其他 Softmax 形状和类型可按热点测量决定是否特化。[FX 算子识别](../src/torch_tilelang/fx_ops.py) · [前端转换](../src/torch_tilelang/frontend.py) |
+| 归约与矩阵乘 | `sum/mean/amax` 支持末轴及三维输入的中间轴，归约长度可超过 16384。二维 GEMM 和同批次三维 `bmm` 支持同类型 FP16/BF16/FP32 输入、FP32 累加和 M/N/K 尾块 | 一维 `mean(-1)` 的标量输出、其他非末轴、多轴归约、带索引的 `max(dim)`、带批次广播的 `matmul`。见 [Ascend 调度](../src/torch_tilelang/schedules/ascend/operators.py) |
+| 输入与动态形状 | 支持静态浮点张量和指定算子的整数索引、偏移向量，详见[输入契约](ascend-walkthrough.zh.md#input-contract)。部分逐元素算子可直接读取非零偏移的连续切片，非原位 ReLU 和加法还可读取零偏移的标准二维转置 | 其他跨步布局、归约与矩阵乘直接读取带偏移或转置的输入、含零长度维度的张量、通用整数运算与量化输入，以及单内核接受符号维度。[输入校验](../src/torch_tilelang/layout.py) · [算子准入](../src/torch_tilelang/fx_ops.py) |
 | 执行计划 | 静态 `relax.call_tir`、元组和多输出；算子表达式可含数值常量 | 运行时标量内核参数、`MatchCast`、`relax.If` 分支。见 [运行器](../src/torch_tilelang/runtime.py) |
-| 原位写入与别名 | 分区可创建并返回与源矩阵共享存储的二维转置。原位写入可由有序分区保留给 Torch | 其他视图操作，以及由 TileLang 内核原生写回输入。[有序分区](../src/torch_tilelang/ordered.py) · [共享存储用例](../tests/ascend/test_backend.py) |
+| 原位写入与别名 | 分区可返回与输入共享存储的二维转置及符合条件的静态 `view/reshape`。原位写入可由有序分区保留给 Torch | 其他视图操作，以及由 TileLang 内核原生写回输入。[有序分区](../src/torch_tilelang/ordered.py) · [共享存储用例](../tests/ascend/test_backend.py) |
 | 训练与设备 | 已有 AscendC + TVM-FFI、PTO + PTO 两条原生推理路径。CPU 可做 IR 转换和注入测试内核 | 反向图及梯度内核；CPU、CUDA 的原生图执行路径。见 [梯度检查](../src/torch_tilelang/frontend.py)、[目标解析](../src/torch_tilelang/compat/tilelang.py) |
 
 <a id="known-limits"></a>
@@ -47,12 +47,28 @@
 | 最高，已完成 | 1. 分区返回共享存储的二维转置。视图与 ReLU 可在同一分区执行；首次校验及融合验证检查输入、输出间的存储关系。[调用示例](ascend-walkthrough.zh.md#readonly-matrix-transpose) |
 | 最高，已完成 | 2. 在 `331ddd7` 后端上完成转置加法、融合加法与 ReLU、完整前馈层的一轮性能归因。在同一设备对照 eager，同时记录宿主探针、实际设备任务和同步端到端耗时。[性能报告](benchmarks/transformer/attribution.zh.md) · [逐轮数据](benchmarks/transformer/graph-attribution.json) |
 | 高，待开发 | 3. 跨步、偏移输入的加法、归约与矩阵乘。4. 空张量与空归约。5. 动态 batch 和标量 ABI。6. 扩展 GELU，评估另一种末轴 Softmax 宽度。 |
-| 中，待开发 | 7. 更多归约轴与多轴归约。8. 整数索引输出和 `max(dim)`。9. 批次广播矩阵乘。10. FP32 输入 GEMM。11. 单次原位写入。12. `MatchCast` 和受限 `relax.If`。 |
+| 中，待开发 | 7. 更多归约轴与多轴归约。8. 整数索引输出和 `max(dim)`。9. 批次广播矩阵乘。 |
+| 中，已完成 | 10. 二维 GEMM 与同批次三维矩阵乘支持 FP32 输入。[调度测试](../tests/ascend/test_operators.py) |
+| 中，待开发 | 11. 单次原位写入。12. `MatchCast` 和受限 `relax.If`。 |
 | 长期，单独立项 | 13. AOTAutograd 训练。14. INT8 量化推理。15. CPU 原生执行。16. CUDA 原生执行。 |
 
 该次测量使用 `331ddd7` 和物理 5 号卡。转置加偏置与 ReLU 融合成单内核后，两个后端的设备任务仍需约 61–67 µs，eager 约为 16 µs。完整前馈层的八次内核提交也是可测量的开销，PTO 的预分配提交探针约为 60 µs。[配对测量与波动说明](benchmarks/transformer/attribution.zh.md)
 
 布局优化计划先在转置加偏置上验证分块读取的设备耗时，再扩展覆盖。对当前实现做新一轮性能归因，需要先修正上述探针。验收用例包括 `x[:, ::2] + bias`、连续偏移切片的末轴求和，以及 `A @ B.T`，分别核对寻址、复制情况、数值及输出步幅。
+
+<a id="fusion-proposals"></a>
+
+## 待验证的通用算子融合方案
+
+以下三种组合尚未实现。若中间结果仅由后续算子使用，可尝试将结果直接写入最终输出，减少中间张量的读写。
+
+| 算子组合 | 融合方式 | 重点验证 |
+| --- | --- | --- |
+| 分组 EmbeddingBag + Cat | 将各表的求和结果直接写入拼接输出的对应区间 | 不同表宽、空分段和拼接顺序 |
+| Indexed Dot + Cat | 将选定的点积直接写入拼接输出的对应区间 | 重复索引、负索引和写入偏移 |
+| Linear + Sigmoid | 将 Sigmoid 融入矩阵乘内核，在加上可选偏置后计算 | 偏置广播、输出类型和舍入顺序 |
+
+验证时固定设备、输入规格和编译配置，以未融合子图为基线。先对照 PyTorch 检查输出值和布局，再交替测量基线与候选方案，分别记录实际内核启动次数、设备内核累计耗时和端到端耗时。使用多个独立进程复测，检查方案选择是否稳定。
 
 ## 运行时与长期里程碑
 

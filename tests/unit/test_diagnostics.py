@@ -1,0 +1,201 @@
+"""Compilation diagnostics must not change execution or guess launch ownership."""
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+from torch_tilelang import GraphConfig
+from torch_tilelang.compat.tilelang import named_primfunc
+from torch_tilelang.frontend import UnsupportedGraphError
+from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
+
+
+def _compiler(func, config):
+    assert config.diagnostics is False and not config.diagnostics_label
+    kernel = _cpu_kernel_compiler(func, config)
+    kernel.prim_func = named_primfunc(func, config)
+    return kernel
+
+
+def _load(run):
+    path = Path(run.graph_report.diagnostics_path)
+    return path.parent, json.loads(path.with_name("report.json").read_text())
+
+
+@pytest.mark.parametrize("policy", ["ordered", "conservative"])
+def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy):
+    config = GraphConfig(diagnostics=str(tmp_path), partition_policy=policy)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))))
+    x = torch.randn(4)
+    FakeTensorProp(gm).propagate(x)
+    next(iter(gm.graph.nodes)).meta["stack_trace"] = "<script>bad()</script>"
+    run = _cpu_backend(monkeypatch, config=config, compiler=_compiler)(gm, (x,))
+    for size in (4, 4, 8):
+        x = torch.randn(size)
+        torch.testing.assert_close(run(x), gm(x))
+    root, data = _load(run)
+    assert len(data["partitions"]) == 2
+    assert data["native_nodes"][0]["name"] == "sin" and data["native_nodes"][0]["reason"]
+    calls = []
+    for part in data["partitions"].values():
+        assert len(part["versions"]) == 2
+        for version in part["versions"]:
+            assert not version["warnings"] and not version["unmapped"]
+            for launch in version["launches"]:
+                assert launch["kernel"]["kernel_id"] in (root / launch["tir"]).read_text()
+        calls.extend(part["versions"][0]["launches"])
+    assert sorted(c["fx"] for c in calls) == [["relu"], ["relu_1"], ["relu_2"]]
+    assert len({c["kernel"]["name"] for c in calls}) == 1
+    html = (root / "index.html").read_text()
+    assert "&lt;script&gt;bad()" in html and "<script>bad()" not in html
+
+
+def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    x = torch.randn(4)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    assert not list(tmp_path.iterdir()) and run.graph_report.diagnostics_path is None
+    file = tmp_path / "file"
+    file.touch()
+    config = GraphConfig(diagnostics=str(file))
+    run = _cpu_backend(monkeypatch, config=config)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+
+
+def test_diagnostic_fallback_and_new_graph(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def reject(*args):
+        raise UnsupportedGraphError("unsupported layout")
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(diagnostics=True), compiler=reject)
+    x = torch.randn(5)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    run = backend(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    root, report = _load(run)
+    assert root.parent == tmp_path / "torch_tilelang_debug"
+    version = next(iter(report["partitions"].values()))["versions"][0]
+    assert "unsupported layout" in version["events"][-1]["fallback"]
+    assert not version["launches"]
+    other = backend(torch.fx.symbolic_trace(lambda x: torch.sin(x)), (x,))
+    root2, report2 = _load(other)
+    assert root2 != root and report2["fallback_reason"]
+
+
+def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
+    from torch_tilelang import fusion
+
+    def compiler(func, config):
+        if not str(func.attrs["global_symbol"]).startswith("fused"):
+            return _compiler(func, config)
+
+        def kernel(x, y, out):
+            out.copy_(torch.relu(x + y) * y)
+
+        kernel.prim_func = named_primfunc(func, config)
+        return kernel
+
+    original = fusion.select_fusion
+
+    def select(*args, **kwargs):
+        return original(*args, **kwargs, benchmark=lambda runner, *_: runner.kernel_count)
+
+    monkeypatch.setattr(fusion, "select_fusion", select)
+    config = GraphConfig(diagnostics=str(tmp_path), fusion="profile", benchmark_backend="event")
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y) * y)
+    args = (torch.randn(8), torch.randn(8))
+    run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    _, data = _load(run)
+    version = next(iter(data["partitions"].values()))["versions"][0]
+    assert version["strategy"] == "FuseOps + FuseTIR"
+    assert not version["warnings"]
+    assert version["launches"][0]["fx"] == ["add", "relu", "mul"]
+
+
+def test_failure_preserves_attempted_primitive_and_exception(tmp_path, monkeypatch):
+    def reject(func, cfg):
+        raise UnsupportedGraphError("forced schedule failure")
+
+    config = GraphConfig(diagnostics=str(tmp_path), strict=True)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    x = torch.randn(4)
+    run = _cpu_backend(monkeypatch, config=config, compiler=reject)(gm, (x,))
+    with pytest.raises(UnsupportedGraphError, match="forced schedule failure"):
+        run(x)
+    root, report = _load(run)
+    version = next(iter(report["partitions"].values()))["versions"][0]
+    assert "forced schedule failure" in version["error"]
+    plan, = version["plans"]
+    assert plan["failed_primitive"] == "relu"
+    assert plan["operations"] == [dict(primitive="relu", fx=["relu"])]
+    assert (root / plan["ir"]).is_file()
+
+
+def test_cache_key_is_independent_of_diagnostics():
+    from tilelang import tvm
+    from torch_tilelang.autotune import LoweredPlan, Schedule, _key
+
+    def key(setting):
+        cfg = GraphConfig(diagnostics=setting, diagnostics_label="custom" if setting else "")
+        plan = LoweredPlan(tvm.IRModule(), cfg, Schedule(4, 32, 128, 4))
+        return _key(plan, (torch.ones(3),))
+
+    assert key(True) == key(False) == key("custom")
+
+
+def test_graph_identity_uses_structure_and_inputs():
+    from torch_tilelang.diagnostic_identity import graph_digest
+
+    x = torch.rand(4)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + 1))
+    other = torch.fx.symbolic_trace(lambda y: torch.relu(y + 1))
+    digest = graph_digest(gm, (x,))
+    assert digest == graph_digest(other, (torch.rand(4),))
+    assert digest != graph_digest(other, (torch.rand(8),))
+    assert digest != graph_digest(other, (x.double(),))
+    assert digest != graph_digest(torch.fx.symbolic_trace(lambda x: torch.relu(x + 2)), (x,))
+    assert digest != graph_digest(torch.fx.symbolic_trace(lambda x: torch.relu(x) + 1), (x,))
+
+
+def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
+    from torch_tilelang.lookup import main
+
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(diagnostics=str(tmp_path)), compiler=_compiler)
+    x = torch.randn(4)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    next(iter(gm.graph.nodes)).meta["nn_module_stack"] = {"root": ("L['self']", "tests.Example")}
+    broken = tmp_path / "graph-broken"
+    broken.mkdir()
+    (broken / "summary.json").write_text("{")
+    run = backend(gm, (x,))
+    run(x)
+    path, data = _load(run)
+    graph_hash = data["graph_hash"]
+    assert graph_hash == data["graph_digest"][:8] and graph_hash in path.name
+    assert path.name.startswith("graph-Example-")
+    assert "../graphs.html" in (path / "index.html").read_text()
+    again = backend(gm, (x,), options={"diagnostics_label": "model / A"})
+    again(x)
+    second, report = _load(again)
+    assert second.name.startswith("graph-model_A-")
+    assert second != path and report["graph_hash"] == graph_hash
+    version = next(iter(data["partitions"].values()))["versions"][0]
+    launch = version["launches"][0]
+    html = (tmp_path / "graphs.html").read_text()
+    assert f'{path.name}/index.html#{version["directory"]}-1' in html
+    assert f'{second.name}/{launch["tir"]}' in html
+    assert "graph-broken" not in html
+    capsys.readouterr()
+    for key in (launch["kernel"]["kernel_id"].upper(), launch["kernel"]["name"], graph_hash):
+        assert main([key, "--root", str(tmp_path)]) == 0
+        output = capsys.readouterr().out
+        assert str(path / "original.fx.py") in output and str(second / launch["tir"]) in output
+        assert "FX: relu" in output
+    assert main(["no-such-kernel", "--root", str(tmp_path)]) == 1
