@@ -155,6 +155,51 @@ def test_local_dtype_query_in_compute_partition_tracks_runtime_dtype(monkeypatch
     assert not run.graph_report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_local_softmax_dtype_query_stays_with_compute(monkeypatch, shared):
+    def normalize(x, y):
+        dtype = y.dtype
+        result = x.softmax(-1, dtype=dtype).relu()
+        return (result, x.to(dtype)) if shared else result
+
+    x, y = torch.randn(3, 7, dtype=torch.float16), torch.ones(1)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(normalize), (x, y))
+    torch.testing.assert_close(run(x, y), normalize(x, y))
+    part, = run.graph_report.partitions
+    assert not run.graph_report.native_nodes and part.compiled_calls == 1 and not part.fallback_calls
+
+
+def test_shared_dtype_crossing_native_call_keeps_both_relu_partitions(monkeypatch):
+    def normalize(x, y):
+        dtype = y.dtype
+        value = x.to(dtype).relu().sin()
+        return torch.softmax(value, -1, dtype=dtype).relu()
+
+    x, y = torch.randn(3, 7, dtype=torch.float16), torch.ones(1)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(normalize), (x, y))
+    torch.testing.assert_close(run(x, y), normalize(x, y))
+    report = run.graph_report
+    assert [node.target.rsplit(".", 1)[-1] for node in report.native_nodes] == ["getattr", "to", "sin", "softmax"]
+    assert len(report.partitions) == 2
+    assert all(part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls for part in report.partitions)
+
+
+@pytest.mark.parametrize("fn,shapes,native_op", [
+    (lambda x: x.relu().sum(0), [(3, 4)], "sum"),
+    (lambda x, y: (x.half() + y).relu().sum(0), [(4,), (3, 1)], "sum"),
+    (lambda x, w, b: torch.nn.functional.linear(input=x.relu(), weight=w, bias=b), [(2, 3, 4), (5, 4), (5,)], "linear"),
+    (lambda x, y: torch.cat(tensors=(x.relu().half(), y), axis=-1), [(2, 3), (2, 4)], "cat"),
+], ids=["rank", "broadcast-rank", "biased-projection", "promoting-concat"])
+def test_plain_fx_inferred_intermediate_preserves_producer(monkeypatch, fn, shapes, native_op):
+    args = tuple(torch.randn(shape) for shape in shapes)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), args)
+    torch.testing.assert_close(run(*args), fn(*args))
+    native, = run.graph_report.native_nodes
+    assert native.target.rsplit(".", 1)[-1] == native_op
+    part, = run.graph_report.partitions
+    assert part.compiled_calls == 1 and not part.fallback_calls
+
+
 @pytest.mark.parametrize("fn", [
     lambda x: x.relu().to(torch.int64),
     lambda x: x.relu().sum(-1, dtype=torch.int32),
@@ -198,7 +243,8 @@ def test_partition_rechecks_changed_signature_and_recovers(monkeypatch, fn, vali
     (lambda x: x.softmax(-1), [(4, 5)]),
     (lambda x, y: torch.cat((x, y), -1), [(2, 3), (2, 4)]),
     (lambda x: x + 1, [(7,)]),
-], ids=["biased-matrix", "bias-free-batch", "vector-reductions", "softmax", "concat", "scalar-add"])
+    (lambda x, w, b: torch.cat(tensors=(torch.nn.functional.linear(input=x, weight=w, bias=b), x), dim=-1), [(3, 4), (5, 4), (5,)]),
+], ids=["biased-matrix", "bias-free-batch", "vector-reductions", "softmax", "concat", "scalar-add", "keyword-projection-concat"])
 def test_admitted_neighbors_have_real_ascend_schedules(monkeypatch, fn, shapes):
     args = tuple(torch.empty(shape, device="meta") for shape in shapes)
     gm = torch.fx.symbolic_trace(fn)
@@ -209,3 +255,74 @@ def test_admitted_neighbors_have_real_ascend_schedules(monkeypatch, fn, shapes):
     assert functions
     for func in functions:
         assert schedule_primfunc(func) is not None
+
+
+@pytest.mark.parametrize("unary", [torch.sin, lambda x: x.cos()])
+def test_native_unary_preserves_facts_for_keyword_linear(monkeypatch, unary):
+    gm = torch.fx.symbolic_trace(lambda x, w, b: torch.nn.functional.linear(input=unary(x), weight=w, bias=b).relu())
+    args = torch.randn(2, 3, 4), torch.randn(5, 4), torch.randn(5)
+    run = _cpu_backend(monkeypatch)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
+
+
+def test_dtype_query_for_integer_conversion_keeps_float_producer(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x, y: x.relu().to(y.dtype))
+    args = torch.randn(2, 3), torch.arange(3)
+    run = _cpu_backend(monkeypatch)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
+
+
+def test_inference_does_not_call_opaque_function_or_mutate_input(monkeypatch):
+    calls = []
+
+    def sin(x):
+        calls.append(x)
+        return x.add_(1)
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    value = graph.call_function(sin, (x,))
+    graph.output(graph.call_method("relu", (value,)))
+    gm = torch.fx.GraphModule({}, graph)
+    data = torch.tensor([-2.0, 0.0])
+    run = _cpu_backend(monkeypatch)(gm, (data,))
+    assert not calls
+    torch.testing.assert_close(data, torch.tensor([-2.0, 0.0]))
+    torch.testing.assert_close(run(data), torch.tensor([0.0, 1.0]))
+    assert len(calls) == 1 and calls[0] is data
+
+
+def test_planning_meta_operations_are_invisible_to_dispatch_modes(monkeypatch):
+    from torch.overrides import TorchFunctionMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    seen = []
+
+    class RecordFunctions(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if args and isinstance(args[0], torch.Tensor) and args[0].is_meta:
+                seen.append("meta")
+            if func is torch.Tensor.relu:
+                seen.append("function")
+            return func(*args, **(kwargs or {}))
+
+    class RecordDispatch(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.relu.default:
+                seen.append("dispatch")
+            return func(*args, **(kwargs or {}))
+
+    backend = _cpu_backend(monkeypatch)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu().sum(0))
+    x = torch.randn(2, 3)
+    with RecordFunctions(), RecordDispatch():
+        run = backend(gm, (x,))
+        assert not seen
+        x.relu()
+        assert seen == ["function", "dispatch"]
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",)

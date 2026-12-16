@@ -591,7 +591,7 @@
     </div>
     <article id="flow-capture" class="flow-panel">
       <h3>从 FX 图划出可编译的分区</h3>
-      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。已知不支持的调用留在原位置执行。缺少元数据时，先用已知操作数检查，待收到真实张量后再复核。</p>
+      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。中间张量缺少元数据时，分区器会尝试用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导形状和类型</a>。已知不支持的调用留在原位置执行。导入分区时再按实际操作数复核。</p>
       <details class="flow-example">
         <summary>示例 · 一行 Python 被分进哪个区？</summary>
         <pre><code>a = x + bias
@@ -1478,13 +1478,14 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "def partition_in_order(gm, placeholders, validate_inputs, report):",
       "    submodules = dict(gm.named_modules())",
       "    boundaries = {}",
+      "    inferred = {}",
       "    for node in gm.graph.nodes:",
       "        if node.op == \"get_attr\":",
       "            parent, _, attr = str(node.target).rpartition(\".\")",
       "            if attr == \"weight\" and type(submodules.get(parent)) is torch.nn.RMSNorm:",
       "                placeholders[node] = submodules[parent].weight",
       "        if node.op in (\"call_function\", \"call_method\", \"call_module\"):",
-      "            result = check_node(node, submodules, placeholders, validate_inputs)",
+      "            result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)",
       "            boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None",
       "        else:",
       "            # A get_attr may be a fresh read of live state. Never combine across it.",
@@ -1522,11 +1523,14 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "registry": {
     "file": "../src/torch_tilelang/capabilities/registry.py",
     "symbol": "check_node",
-    "start": 109,
+    "start": 115,
     "lines": [
       "        output = example_value(node, placeholders)",
       "        result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None",
-      "        _check(Call(node, name, module, specs, result))",
+      "        call = Call(node, name, module, specs, result)",
+      "        if inferred is not None:",
+      "            record_result(call, tensors, inferred)",
+      "        _check(call)",
       "        if result is None and name != \"dtype\" and (\"example_value\" in node.meta or \"val\" in node.meta):",
       "            raise UnsupportedGraphError(\"non-tensor result\")",
       "        if result is None:",
@@ -1551,7 +1555,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "require": {
     "file": "../src/torch_tilelang/capabilities/registry.py",
     "symbol": "require_supported",
-    "start": 133,
+    "start": 142,
     "lines": [
       "def require_supported(node, submodules, env):",
       "    \"\"\"Rebind using actual partition arguments and just-imported intermediates.\"\"\"",
@@ -1560,7 +1564,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    try:",
       "        name, module = _resolve(node, submodules)",
       "        inputs = {}",
-      "        for arg in _operands(node):",
+      "        for arg in _operands(node, name):",
       "            info = getattr(env.get(arg), \"struct_info\", None)",
       "            if not isinstance(info, relax.TensorStructInfo) or not isinstance(info.shape, relax.ShapeExpr) or not all(",
       "                isinstance(d, tirx.IntImm) for d in info.shape.values",

@@ -303,13 +303,14 @@
           <dt>一元逐元素</dt>
           <dd><code>relu</code>（含非原位 <code>nn.ReLU</code>）、<code>sigmoid</code>、<code>exp</code>、<code>sqrt</code>、<code>rsqrt</code>、<code>square</code>。非原位 <code>F.silu(x)</code> 和 <code>aten.silu.default</code> 生成一个逐元素内核，使用 FP32 计算并返回输入 dtype。<code>pow(x, 2)</code> 或 <code>x ** 2</code> 展开为 <code>x * x</code>，只接受常量指数 2。</dd>
           <dd>FP32 的 <code>sqrt</code> 在 Ascend 950PR 上可能将正次正规输入算成零。以常规输入预热后，令 FP32 张量 <code>x=1e-40</code>、<code>y=1</code>，AscendC 和 PTO 的 <code>y / torch.sqrt(x)</code> 均可能返回无穷，同设备 eager 约为 <code>1e20</code>。输入可进入这个范围时，让平方根在 eager 中执行。</dd>
-          <dd><code>F.gelu(x)</code>、<code>nn.GELU()</code> 和 <code>aten.gelu.default</code> 仅支持 <code>approximate="none"</code>。分区时须确认输入为 BF16，至少一维且最多包含 2<sup>31</sup>−1 个元素。内核用 FP32 计算，再写回 BF16。普通 FX 图中若无法确定中间值的类型，GELU 留在 Torch，相邻算子仍可编译。</dd>
+          <dd><code>F.gelu(x)</code>、<code>nn.GELU()</code> 和 <code>aten.gelu.default</code> 仅支持 <code>approximate="none"</code>。输入至少一维且最多包含 2<sup>31</sup>−1 个元素。分区时须从已知或推导的规格确认输入为 BF16，否则 GELU 留在 Torch，相邻算子仍可编译。内核用 FP32 计算，再写回 BF16。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">一元函数测试</a><a href="../tests/ascend/test_gelu_backend.py">GELU 与前馈层测试</a></dd>
         </div>
         <div>
           <dt>浮点类型转换</dt>
-          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code>、<code>x.to(dtype)</code>、<code>x.type_as(y)</code>。仅支持三种浮点类型之间的转换，设备和布局须保持一致。显式转为整数、已知的同类型转换和独立的纯转换片段留给 Torch。<code>dtype</code> 查询和使用查询结果的 <code>to</code> 必须在同一分区，否则两者都留给 Torch。<code>x.to(x.dtype)</code> 保留输入别名。</dd>
-          <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/ordered.py">有序分区限制</a></dd>
+          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code>、<code>x.to(dtype)</code>、<code>x.type_as(y)</code>。仅支持三种浮点类型之间的转换，设备和布局须保持一致。显式转为整数、已知的同类型转换和独立的纯转换片段留给 Torch。<code>x.to(x.dtype)</code> 保留输入别名。</dd>
+          <dd><code>y.dtype</code> 可供同一分区内的 <code>x.to(y.dtype)</code> 和 <code>x.softmax(-1, dtype=y.dtype)</code> 使用。若图直接返回查询结果，或任一使用它的调用在分区外，查询和使用它的所有调用都留在 Torch。</dd>
+          <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/capabilities/views.py">类型查询与分区边界</a></dd>
         </div>
         <div>
           <dt>静态视图与转置</dt>
@@ -346,19 +347,21 @@
     <section id="add-operator" class="content-section" aria-labelledby="add-operator-title">
       <h2 id="add-operator-title">新增一个算子要改哪些代码？</h2>
       <h3 id="operator-registry">算子列表怎么维护？</h3>
-      <p><a href="../src/torch_tilelang/capabilities/registry.py">内部注册表 <code>RULES</code></a> 按算子族组织约束。分区时 <code>check_node</code> 使用已知的 FX 规格，分区导入时 <code>require_supported</code> 依据实际操作数复核。两阶段共用 <a href="../src/torch_tilelang/capabilities/core.py"><code>TensorSpec</code> 和 <code>Call</code></a> 表示操作数及调用。分区阶段返回的 <code>CapabilityResult</code> 用 <code>SupportStatus</code> 区分三种结果。</p>
+      <p><a href="../src/torch_tilelang/capabilities/registry.py">内部注册表 <code>RULES</code></a> 按算子族组织约束。分区时 <code>check_node</code> 逐一检查已知操作数，导入时 <code>require_supported</code> 按实际分区输入和已导入的中间结果复核。两阶段共用 <a href="../src/torch_tilelang/capabilities/core.py"><code>TensorSpec</code> 和 <code>Call</code></a> 表示操作数及调用。即使部分输入未知，也会检查能确定的类型、秩、矩阵行宽、元素数和已知布局。</p>
+      <p>FX 图缺少中间规格时，分区器会用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导静态形状和类型</a>，范围限于已识别且无副作用的调用。例如 <code>sin</code> 留在 Torch，后续算子仍可使用其输出规格。推导过程不调用用户模块的 <code>forward</code>，不推断设备、步幅或存储偏移。结果只存于本次分区的临时表，不写回 FX 元数据，也不作为运行时输入限制。</p>
+      <p>分区阶段返回的 <code>CapabilityResult</code> 用 <code>SupportStatus</code> 区分三种结果。</p>
       <table class="registry-table" aria-labelledby="operator-registry">
         <thead><tr><th scope="col">检查结果</th><th scope="col">处理方式</th></tr></thead>
         <tbody>
           <tr><th scope="row"><code>SUPPORTED</code></th><td>符合当前约束，可继续分区或转换。调度器仍需匹配最终的 TIR。</td></tr>
           <tr><th scope="row"><code>UNSUPPORTED</code></th><td>分区时将节点留在 Torch，记录原生原因。若导入基线时才确认不支持，按原始 FX 执行该分区并记录回退原因。</td></tr>
-          <tr><th scope="row"><code>UNKNOWN</code></th><td>缺少部分规格时仍检查已知输入的类型、形状和布局。通过已有检查的节点可暂时进入分区。导入时仍无法确定操作数的静态规格则拒绝该分区。</td></tr>
+          <tr><th scope="row"><code>UNKNOWN</code></th><td>已通过现有检查，仍有约束需在导入时确认。节点可暂时进入分区。若导入基线时仍无法确定操作数的静态规格，整个分区回退到 Torch，运行时不再拆分。</td></tr>
         </tbody>
       </table>
       <p>独立调用 <code>fx_to_relax</code> 可生成超出当前 Ascend 调度范围的离线 IR。基线和 FX 改写候选走 <code>import_partition</code>，复核不通过会抛出 <code>UnsupportedGraphError</code>。已通过准入的基线若调度、编译或数值校验失败，错误会直接传播。</p>
       <h3>实现与验证步骤</h3>
       <ol class="extension-steps">
-        <li><strong>绑定调用并登记约束。</strong> 先核对 <code>gm.graph</code> 中的调用身份。函数与 ATen 重载见 <a href="../src/torch_tilelang/fx_ops.py"><code>FUNCTION_NAMES</code> 和 <code>_ATEN_OVERLOADS</code></a>，方法与模块见 <code>_METHODS</code> 和 <code>MODULES</code>。复用 FX 参数绑定，在算子族内检查类型、形状和参数，再将规则登记到 <code>RULES</code>。例如<a href="../src/torch_tilelang/capabilities/reduction.py">归约</a>按输入秩及 <code>keepdim</code> 判断输出是否为标量。</li>
+        <li><strong>绑定调用并登记约束。</strong> 先核对 <code>gm.graph</code> 中的调用身份。函数与 ATen 重载见 <a href="../src/torch_tilelang/fx_ops.py"><code>FUNCTION_NAMES</code> 和 <code>_ATEN_OVERLOADS</code></a>，方法与模块见 <code>_METHODS</code> 和 <code>MODULES</code>。复用 FX 参数绑定，在算子族内按操作数的角色检查类型、形状和参数，只延后依赖未知信息的判断。将规则登记到 <code>RULES</code>。例如<a href="../src/torch_tilelang/capabilities/reduction.py">归约</a>按输入秩及 <code>keepdim</code> 判断输出是否为标量。</li>
         <li><strong>表达 PyTorch 数值语义。</strong> <code>frontend.py</code> 的 <code>_AscendFXImporter.create_convert_map</code> 继承 TVM 的 FX 转换。已有映射且 dtype、舍入和参数语义匹配时可直接复用。需要特殊处理时，在此添加转换或分解。例如 <code>_square_power</code> 将 <code>pow(x, 2)</code> 转成已有的 <code>relax.multiply</code>。<a href="../src/torch_tilelang/frontend.py">转换映射与平方分解</a></li>
         <li><strong>只扩展现有规则无法生成的内核。</strong> 新逐元素数学指令先核对 <code>elementwise.py</code> 的 <code>_SCALAR_INTRINSICS</code>、<code>_validate_scalar</code> 和低精度计算规则，可对照 <code>exp / sqrt / rsqrt</code>。如果目标代码生成器尚不能发出该指令，可分解成已有运算，或在 TileLang 中补对应目标的实现。新归约方式或 GEMM 后处理看 <code>operators.py</code> 的 <code>try_schedule_reduction</code>、<code>try_schedule_gemm</code>。引入全新调度族时才在 <code>schedule_primfunc</code> 登记。沿用现有 <code>call_tir</code> 张量接口即可复用运行时。<a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素</a> · <a href="../src/torch_tilelang/schedules/ascend/operators.py">归约与 GEMM</a> · <a href="../src/torch_tilelang/schedules/ascend/schedule.py">调度分派</a></li>
         <li><strong>证明新算子确实进入了编译分区。</strong> 覆盖有无 FX 元数据、输入规格变化和独立导入，分别验证编译、原生边界与分区回退。同步更新<a href="#operators">算子支持表</a>。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查编译目标、内核数和回退次数。混合图还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_capabilities.py">准入与复核</a> · <a href="../tests/ascend/test_capability_execution.py">真机分区边界</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>

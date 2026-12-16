@@ -128,6 +128,18 @@ def test_addmm_preserves_low_precision_output(monkeypatch, dtype, beta):
         fx_to_relax(torch.fx.symbolic_trace(model), inputs)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bias_without_metadata_keeps_valid_neighbors(monkeypatch, dtype):
+    inputs = _inputs(dtype=dtype)
+    gm = torch.fx.symbolic_trace(lambda b, x, w: torch.addmm(b.clone(), x, w).relu())
+    run = _cpu_backend(monkeypatch)(gm, inputs)
+    torch.testing.assert_close(run(*inputs), gm(*inputs))
+    part, = run.graph_report.partitions
+    assert part.compiled_calls == 1 and part.fallback_calls == 0
+    assert ("addmm" in part.node_names) == (dtype == torch.float32)
+    assert "relu" in part.node_names
+
+
 @pytest.mark.parametrize("op", [torch.addmm, torch.ops.aten.addmm.out])
 def test_addmm_out_preserves_destination(monkeypatch, op):
     def model(b, x, w, buf):

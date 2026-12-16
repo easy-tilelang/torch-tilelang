@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from ..fx_ops import reshape_contiguous, transpose_view_input
+from ..fx_ops import reshape_contiguous, softmax_args, transpose_view_input
 from ..fx_views import resolve_view_shape
 from ..ops.matching import FLOAT_DTYPES
 from .core import Call
@@ -17,12 +17,21 @@ def is_dtype_query(node):
     return node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "dtype"
 
 
+def dtype_operand(node, name):
+    """Only these argument positions can consume a local dtype instead of a tensor."""
+    if name == "to":
+        return node.args[1] if len(node.args) > 1 else node.kwargs.get("dtype")
+    if name == "softmax":
+        return softmax_args(node).dtype
+    return None
+
+
 def keep_metadata_local(boundaries):
     """A dtype is not a tensor. Both ends of a cross-region use must stay native."""
     uses = [(query, user) for query in boundaries if is_dtype_query(query)
-            for user in query.users if user.op == "call_method" and user.target == "to"]
+            for user in query.users if user.op.startswith("call_")]
     while uses:
-        # A new native call can itself separate another query from its cast.
+        # A new native call can itself separate another query from a consumer.
         regions = {}
         start = None
         for node, reason in boundaries.items():
@@ -59,7 +68,7 @@ def cast(call: Call):
     if call.name == "to" and (len(node.args) > 2 or node.kwargs.get("device") is not None or node.kwargs.get("copy", False)):
         return "to requires a single dtype without device or copy changes"
     if call.name == "to":
-        dtype = node.args[1] if len(node.args) == 2 else node.kwargs.get("dtype")
+        dtype = dtype_operand(node, call.name)
         if isinstance(dtype, torch.dtype) and str(dtype).removeprefix("torch.") not in FLOAT_DTYPES:
             return "to requires a supported floating point output dtype"
     x = call.first()
@@ -85,6 +94,6 @@ def view(call: Call):
 
 
 def dtype_query(call: Call):
-    if not all(user.op == "call_method" and user.target == "to" for user in call.node.users):
-        return "dtype query outside a conversion stays native"
-    return None
+    if any(user.op == "output" for user in call.node.users):
+        return "a dtype returned by the graph stays native"
+    return call.check_floating()

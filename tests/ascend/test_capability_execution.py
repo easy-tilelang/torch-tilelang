@@ -62,3 +62,16 @@ def test_plain_fx_native_reductions_and_identity_cast(target):
     result = run(x, v)
     torch.testing.assert_close(result, gm(x, v))
     assert result[-1] is x and not run.graph_report.partitions
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_plain_fx_softmax_uses_tensor_dtype_in_compiled_partition(target):
+    gm = torch.fx.symbolic_trace(lambda x, y: x.softmax(-1, dtype=y.dtype).relu())
+    x = torch.linspace(-2, 2, 28, device="npu").reshape(4, 7)
+    y = torch.ones(1, device="npu", dtype=torch.float16)
+    run = make_backend(GraphConfig(target=target))(gm, (x, y))
+    for value, other in ((x, y), (-x, y.float()), (x, y)):
+        torch.testing.assert_close(run(value, other), gm(value, other), rtol=1e-3, atol=1e-5)
+    part, = run.graph_report.partitions
+    assert not run.graph_report.native_nodes and part.compiled_calls == 3 and not part.fallback_calls

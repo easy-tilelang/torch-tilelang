@@ -206,7 +206,9 @@ y
 
 后端检查前向 hook，并将符合条件的标准 RMSNorm 模块展开为带权重输入的函数调用。[有序分区器](../src/torch_tilelang/ordered.py) 按 FX 顺序调用 [`check_node`](../src/torch_tilelang/capabilities/registry.py)，根据调用身份、参数、已知输入及输出信息检查[算子支持范围](architecture-v2.zh.html#operators)。
 
-检查通过的相邻节点可以组成分区。已知不支持的调用在原位置交给 Torch，写入和只含视图或类型转换的区域也留在 Torch。普通 `symbolic_trace` 图即使没有输出元数据，仍会检查已知输入的布局和归约轴。例如，矩阵的 `x.sum(0)` 以及不支持的跨步切片读取都留在 Torch。允许延后判断的约束在导入分区时按实际操作数复核。
+普通 `symbolic_trace` 图常缺少中间张量的元数据。分区器会[推导形状和类型](../src/torch_tilelang/capabilities/inference.py)，并检查已知输入的布局。例如，二维输入的 `x.relu().sum(0)` 中，分区器能推知 ReLU 的输出仍是二维，因此可以编译 ReLU，只把 `sum(0)` 留给 Torch。
+
+检查通过的相邻节点可以组成分区。原生调用、写入和只含视图或类型转换的区域留在原位置执行。若到导入时才发现实际操作数超出支持范围，运行器会用 Torch 执行整个分区，保留原有分区边界。详见[准入与复核](architecture-v2.zh.html#operator-registry)。
 
 <a id="partition-report"></a>
 

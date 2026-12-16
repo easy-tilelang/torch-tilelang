@@ -243,26 +243,32 @@ def matmul_args(node: torch.fx.Node):
 
 
 def matmul_uses_multiply(name, lhs_shape, rhs_shape, dtype) -> bool:
-    """Only the signed-zero preserving, single-product lowering bypasses Cube."""
-    matrices = len(lhs_shape) == len(rhs_shape) == 2
+    """Either matrix can establish K for the signed-zero preserving lowering."""
+    matrices = all(shape is None or len(shape) == 2 for shape in (lhs_shape, rhs_shape))
     fp16_mm = name in ("mm", "matmul") and matrices and str(dtype).removeprefix("torch.") == "float16"
-    return (name == "bmm" or fp16_mm) and lhs_shape[-1] == 1
+    if name != "bmm" and not fp16_mm:
+        return False
+    return lhs_shape[-1] == 1 if lhs_shape is not None else rhs_shape is not None and rhs_shape[-2] == 1
 
 
 def linear_args(node: torch.fx.Node):
     return tuple(node.args[i] if i < len(node.args) else node.kwargs.get(key) for i, key in enumerate(("input", "weight", "bias")))
 
 
-def linear_uses_nt(x, weight, bias) -> bool:
-    """Identify matrix projections that consume the live [N, K] weight."""
-    if x.ndim != 2 or weight.ndim != 2 or x.dtype != weight.dtype or int(x.shape[1]) != int(weight.shape[1]):
+def linear_uses_nt(x, weight, bias, *, bias_unknown=False) -> bool | None:
+    """Only a missing FP32 bias signature can leave the weight layout undecided."""
+    if weight.ndim != 2:
         return False
-    dtype = str(x.dtype).removeprefix("torch.")
+    if x is not None and (x.ndim != 2 or x.dtype != weight.dtype or int(x.shape[1]) != int(weight.shape[1])):
+        return False
+    dtype = str(weight.dtype).removeprefix("torch.")
     if dtype in ("float16", "bfloat16"):
         # Preserve the existing single-product lowering and bias rounding.
-        return bias is None and int(x.shape[1]) > 1
+        return not bias_unknown and bias is None and int(weight.shape[1]) > 1
+    if bias_unknown:
+        return None
     return dtype == "float32" and (
-        bias is None or (bias.ndim == 1 and bias.dtype == x.dtype and int(bias.shape[0]) == int(weight.shape[0]))
+        bias is None or (bias.ndim == 1 and bias.dtype == weight.dtype and int(bias.shape[0]) == int(weight.shape[0]))
     )
 
 
@@ -271,13 +277,13 @@ def batched_linear_reason(x, weight) -> str | None:
     if isinstance(x, torch.Tensor) and not is_plain_reshape_source(x):
         return "Batched linear requires standard tensor view dispatch"
     dtype = str(x.dtype).removeprefix("torch.")
-    if weight.ndim != 2 or x.dtype != weight.dtype or dtype not in ("float16", "bfloat16", "float32"):
+    if dtype not in ("float16", "bfloat16", "float32") or (weight is not None and (weight.ndim != 2 or x.dtype != weight.dtype)):
         return "Batched linear requires a matching floating point weight matrix"
     *leading, k = map(int, x.shape)
     if k == 1:
         return "Single-product batched linear requires native signed-zero handling"
-    n, width = map(int, weight.shape)
-    return gemm_shape_reason((math.prod(leading), k), (width, n), batched=False)
+    rhs = tuple(map(int, weight.shape))[::-1] if weight is not None else None
+    return gemm_shape_reason((math.prod(leading), k), rhs, batched=False)
 
 
 def has_default_matmul_output(node: torch.fx.Node) -> bool:
@@ -285,15 +291,18 @@ def has_default_matmul_output(node: torch.fx.Node) -> bool:
 
 
 def gemm_shape_reason(lhs, rhs, *, batched: bool) -> str | None:
+    """Check each known matrix independently before checking the product."""
     rank = 3 if batched else 2
-    if len(lhs) != rank or len(rhs) != rank:
+    shapes = [shape for shape in (lhs, rhs) if shape is not None]
+    if any(len(shape) != rank for shape in shapes):
         return "bmm requires two rank-3 tensors" if batched else "GEMM requires two matrices"
-    if batched and lhs[0] != rhs[0]:
-        return "bmm requires matching batch sizes"
-    if lhs[-1] != rhs[-2]:
-        return "GEMM requires matching contraction dimensions"
-    output = (*lhs[:-1], rhs[-1])
-    if any(math.prod(shape) > 2**31 - 1 for shape in (lhs, rhs, output)):
+    if lhs is not None and rhs is not None:
+        if batched and lhs[0] != rhs[0]:
+            return "bmm requires matching batch sizes"
+        if lhs[-1] != rhs[-2]:
+            return "GEMM requires matching contraction dimensions"
+        shapes.append((*lhs[:-1], rhs[-1]))
+    if any(math.prod(shape) > 2**31 - 1 for shape in shapes):
         return "GEMM matrix exceeds the signed 32-bit element limit"
     return None
 
@@ -415,7 +424,7 @@ def gemm_precision_reason(node: torch.fx.Node, placeholders, *, amp_dtype=None) 
     if name == "linear":
         lhs, rhs, bias = linear_args(node)
         x, weight = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
-        if bias is None and x is not None and x.ndim >= 3 and weight is not None:
+        if bias is None and x is not None and x.ndim >= 3:
             return batched_linear_reason(x, weight)
     return None
 
@@ -463,18 +472,21 @@ class AddmmSpec(NamedTuple):
         return cls(*args, beta == 1)
 
     def validate_tensors(self, bias, mat1, mat2):
-        """Check Torch examples or Relax struct info, even when beta discards the bias."""
+        """Check known operands, including a bias discarded by beta=0."""
         operands = (bias, mat1, mat2)
-        if any(str(t.dtype).removeprefix("torch.") != "float32" for t in operands):
+        known = [t for t in operands if t is not None]
+        if any(str(t.dtype).removeprefix("torch.") != "float32" for t in known):
             raise UnsupportedGraphError("addmm requires float32 operands")
-        if any(isinstance(d, torch.SymInt) for t in operands for d in t.shape):
+        if any(isinstance(d, torch.SymInt) for t in known for d in t.shape):
             raise UnsupportedGraphError("addmm requires static shapes")
-        shape, lhs, rhs = (tuple(map(int, t.shape)) for t in operands)
+        shape, lhs, rhs = (tuple(map(int, t.shape)) if t is not None else None for t in operands)
         reason = gemm_shape_reason(lhs, rhs, batched=False)
         if reason is not None:
             raise UnsupportedGraphError(f"addmm: {reason}")
-        output = (lhs[0], rhs[1])
-        if len(shape) > 2 or any(d not in (1, size) for d, size in zip(reversed(shape), reversed(output))):
+        if shape is None:
+            return
+        output = (lhs[0] if lhs else None, rhs[1] if rhs else None)
+        if len(shape) > 2 or any(size is not None and d not in (1, size) for d, size in zip(reversed(shape), reversed(output))):
             raise UnsupportedGraphError("addmm bias must broadcast to the matrix product")
 
 
@@ -487,7 +499,7 @@ def addmm_partition_reason(node, placeholders):
                 not is_plain_tensor(values[0]) or "addmm" in vars(values[0])
             ):
                 return "addmm requires the standard Tensor.addmm method"
-            if all(isinstance(v, torch.Tensor) for v in values):
+            if all(v is None or isinstance(v, torch.Tensor) for v in values):
                 spec.validate_tensors(*values)
     except UnsupportedGraphError as error:
         return str(error)
@@ -599,7 +611,7 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
             spec = EmbeddingBagSpec.bind(node)
             if placeholders is not None:
                 values = [example_value(arg, placeholders) for arg in (spec.indices, spec.weight, spec.offsets)]
-                if all(isinstance(v, torch.Tensor) for v in values):
+                if all(v is None or isinstance(v, torch.Tensor) for v in values):
                     spec.validate_tensors(*values)
         except UnsupportedGraphError as error:
             return str(error)

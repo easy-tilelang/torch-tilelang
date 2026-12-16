@@ -16,7 +16,5 @@ def paired_index(call: Call):
 
 def embedding_bag(call: Call):
     spec = EmbeddingBagSpec.bind(call.node)
-    operands = [call.inputs[arg] for arg in (spec.indices, spec.weight, spec.offsets)]
-    if all(operands):
-        spec.validate_tensors(*operands)
+    spec.validate_tensors(*(call.inputs[arg] for arg in (spec.indices, spec.weight, spec.offsets)))
     return None

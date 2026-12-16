@@ -32,13 +32,14 @@ def target_name(node: fx.Node) -> str:
 def partition_in_order(gm, placeholders, validate_inputs, report):
     submodules = dict(gm.named_modules())
     boundaries = {}
+    inferred = {}
     for node in gm.graph.nodes:
         if node.op == "get_attr":
             parent, _, attr = str(node.target).rpartition(".")
             if attr == "weight" and type(submodules.get(parent)) is torch.nn.RMSNorm:
                 placeholders[node] = submodules[parent].weight
         if node.op in ("call_function", "call_method", "call_module"):
-            result = check_node(node, submodules, placeholders, validate_inputs)
+            result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)
             boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None
         else:
             # A get_attr may be a fresh read of live state. Never combine across it.

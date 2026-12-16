@@ -16,10 +16,11 @@ from .concat import concat
 from .core import Call, CapabilityResult, SupportStatus, TensorSpec
 from .elementwise import BINARY, activation, arithmetic
 from .indexing import embedding_bag, paired_index
+from .inference import NATIVE_UNARY, record_result
 from .matrix import addmm, linear, matmul
 from .normalization import rms_norm
 from .reduction import reduction
-from .views import CAST_METHODS, cast, dtype_query, is_dtype_query, view
+from .views import CAST_METHODS, cast, dtype_operand, dtype_query, is_dtype_query, view
 
 
 REDUCTIONS = {"sum", "mean", "amax", "softmax"}
@@ -64,7 +65,7 @@ def _resolve(node, submodules):
             name = "dtype"
         else:
             name = node.target if method else function_name(node.target)
-            if name not in (_METHODS if method else FUNCTION_NAMES):
+            if name not in (_METHODS if method else FUNCTION_NAMES) and name not in NATIVE_UNARY:
                 raise UnsupportedGraphError("native operator outside the TileLang capability set")
     else:
         raise UnsupportedGraphError("not an operator call")
@@ -74,18 +75,23 @@ def _resolve(node, submodules):
     return name, module
 
 
-def _operands(node):
-    # Metadata consumed by to() has no tensor ABI. Keep its producer in the FX graph.
-    return [arg for arg in node.all_input_nodes if not is_dtype_query(arg)]
+def _operands(node, name):
+    for arg in node.all_input_nodes:
+        if not is_dtype_query(arg):
+            yield arg
+        elif dtype_operand(node, name) is not arg:
+            raise UnsupportedGraphError("operator does not consume a local dtype query")
 
 
 def _check(call):
+    if call.name not in RULES:
+        raise UnsupportedGraphError("native operator outside the TileLang capability set")
     reason = call.check_shapes() or RULES[call.name](call)
     if reason:
         raise UnsupportedGraphError(reason)
 
 
-def check_node(node, submodules, placeholders, validate_inputs):
+def check_node(node, submodules, placeholders, validate_inputs, *, inferred=None):
     """Use known constraints even when symbolic_trace supplied no output metadata."""
     try:
         name, module = _resolve(node, submodules)
@@ -95,7 +101,7 @@ def check_node(node, submodules, placeholders, validate_inputs):
         if reason:
             raise UnsupportedGraphError(reason)
         specs, tensors = {}, []
-        for arg in _operands(node):
+        for arg in _operands(node, name):
             value = example_value(arg, placeholders)
             if isinstance(value, torch.Tensor):
                 specs[arg] = TensorSpec.from_tensor(value)
@@ -103,12 +109,15 @@ def check_node(node, submodules, placeholders, validate_inputs):
             elif arg in placeholders or "val" in arg.meta or "example_value" in arg.meta:
                 raise UnsupportedGraphError("non-tensor operand")
             else:
-                specs[arg] = None
+                specs[arg] = inferred.get(arg) if inferred is not None else None
         if not specs:
             raise UnsupportedGraphError("missing tensor operands")
         output = example_value(node, placeholders)
         result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None
-        _check(Call(node, name, module, specs, result))
+        call = Call(node, name, module, specs, result)
+        if inferred is not None:
+            record_result(call, tensors, inferred)
+        _check(call)
         if result is None and name != "dtype" and ("example_value" in node.meta or "val" in node.meta):
             raise UnsupportedGraphError("non-tensor result")
         if result is None:
@@ -137,7 +146,7 @@ def require_supported(node, submodules, env):
     try:
         name, module = _resolve(node, submodules)
         inputs = {}
-        for arg in _operands(node):
+        for arg in _operands(node, name):
             info = getattr(env.get(arg), "struct_info", None)
             if not isinstance(info, relax.TensorStructInfo) or not isinstance(info.shape, relax.ShapeExpr) or not all(
                 isinstance(d, tirx.IntImm) for d in info.shape.values

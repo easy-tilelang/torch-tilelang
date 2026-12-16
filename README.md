@@ -48,7 +48,7 @@ with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果并实测可用的融合方案。相同输入规格可复用选中的执行计划。可编译的调用形式、类型和形状见[算子支持表](docs/architecture-v2.zh.html#operators)。
+首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果并实测可用的融合方案。FX 图缺少中间张量信息时，后端会尝试推导形状和类型，让已知不支持的调用留在 Torch，相邻算子仍可编译。相同输入规格可复用选中的执行计划。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
 
 后端仅接受两个可选参数，均通过 `options` 传入。
 
@@ -62,7 +62,7 @@ with torch.inference_mode():
 ```mermaid
 flowchart TD
     A["PyTorch 程序"] --> B["TorchDynamo 捕获 FX 计算图"]
-    B --> C["检查算子、输入规格与读写依赖，划分子图"]
+    B --> C["补充中间张量规格，检查算子与读写依赖，按序分区"]
     C --> D["可编译分区"]
     C --> E["保留原生调用"]
     D --> F["按实际操作数复核准入，转换为 TVM Relax 和 TIR"]
