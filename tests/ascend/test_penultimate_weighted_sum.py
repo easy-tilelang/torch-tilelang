@@ -4,13 +4,14 @@ import pytest
 import torch
 
 import tilelang.testing
-from tests.ascend.test_operators import _BACKENDS
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
 from torch_tilelang.runtime import build_runner
 from torch_tilelang.schedules.ascend.reduction_prologue import try_schedule_reduction_prologue
 from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
 from tvm import te, tirx
+
+from tests.ascend._targets import runtime_targets
 
 
 def _cast_output(x, w):
@@ -54,9 +55,9 @@ def test_penultimate_weighted_sum_rejects_permuted_batch_axes():
 
 @tilelang.testing.requires_ascend
 @_CASES
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_penultimate_weighted_sum_executes(model, shape, dtype, launches, target, execution_backend):
-    config = GraphConfig(target=target, execution_backend=execution_backend)
+@runtime_targets
+def test_penultimate_weighted_sum_executes(model, shape, dtype, launches, target):
+    config = GraphConfig(target=target)
     runner = build_runner(_candidate(model, shape, dtype), config)
     assert runner.kernel_count == launches
     generator = torch.Generator().manual_seed(17)

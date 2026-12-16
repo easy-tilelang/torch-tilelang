@@ -136,14 +136,14 @@ def environment(output, physical_device):
         source = ROOT / "scripts" / name
         shutil.copyfile(source, harness / name)
         result["harness_sha256"][name] = hashlib.sha256(source.read_bytes()).hexdigest()
-    for target, execution in (("ascendc", "tvm_ffi"), ("pto", "pto")):
+    for target in ("ascendc", "pto"):
         try:
-            context = resolve_graph_context(GraphConfig(target=target, execution_backend=execution))
-            result["backend_contexts"][execution] = {
+            context = resolve_graph_context(GraphConfig(target=target))
+            result["backend_contexts"][target] = {
                 "target": str(context.target), "backend": context.module.name, "execution": context.execution_backend.name,
             }
         except Exception as error:
-            result["backend_contexts"][execution] = {"error": f"{type(error).__name__}: {error}"}
+            result["backend_contexts"][target] = {"error": f"{type(error).__name__}: {error}"}
     paths = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
              if any(name in line for name in ("libtilelang", "libtvm")) and line.split()[-1].startswith("/")}
     for name in sorted(paths):
@@ -292,10 +292,18 @@ def command_passed(record):
     return record["exit_code"] == 0 and record.get("acceptance_passed") is not False
 
 
-def validate_soak(path, backend, execution, seconds, min_calls):
+def validate_partitions(partitions, backend):
+    assert partitions and all(
+        p["compiled"] and p["kernel_count"] > 0 and p["compiled_calls"] > 0
+        and not p["fallback_calls"] and p["target_backend"] == backend
+        for p in partitions
+    ), f"Expected compiled {backend} kernels without fallback"
+
+
+def validate_soak(path, backend, seconds, min_calls):
     result = json.loads(path.read_text())
     assert result["status"] == "passed", "Soak did not pass"
-    assert (result["target_backend"], result["execution_backend"]) == (backend, execution), "Wrong soak backend"
+    assert result["target_backend"] == backend, "Wrong soak target"
     assert math.isfinite(result["elapsed_seconds"]) and result["elapsed_seconds"] >= seconds, "Short soak duration"
     assert result["calls"] >= min_calls, "Insufficient measured calls"
     cases = result["cases"]
@@ -304,9 +312,7 @@ def validate_soak(path, backend, execution, seconds, min_calls):
     assert len(cases) == len(expected_names) and {case["name"] for case in cases} == expected_names, "Incomplete soak cases"
     for case in cases:
         partitions = case["partitions"]
-        assert partitions and all(p["compiled"] and not p["fallback_calls"] and
-                                  (p["target_backend"], p["execution_backend"]) == (backend, execution)
-                                  for p in partitions), "Fallback or backend mismatch"
+        validate_partitions(partitions, backend)
         assert sum(p["compiled_calls"] for p in partitions) == case["calls_including_warmup"], "Call count mismatch"
     assert sum(case["calls_including_warmup"] for case in cases) == result["calls"] + 10 * len(cases), "Warmup accounting mismatch"
     samples = result["memory_samples"]
@@ -320,38 +326,35 @@ def validate_soak(path, backend, execution, seconds, min_calls):
     }}
 
 
-def validate_benchmark(path, backend, execution):
+def validate_benchmark(path, backend):
     result = json.loads(path.read_text())
     assert result["torch_compile_correct"], "Dynamo validation failed"
-    expected_adapter = "PTOKernelAdapter" if backend == "pto" else "TVMFFIKernelAdapter"
+    validate_partitions(result["dynamo_partitions"], backend)
     for name in ("A_default_unfused", "B_candidate_tile_unfused", "C_candidate_tile_fused", "Torch_NPU_eager"):
         variant = result["variants"][name]
         assert variant["correct"], "Numerical validation failed"
         if name != "Torch_NPU_eager":
             kernels = variant["kernels"]
-            assert kernels and all((k["target_backend"], k["execution_backend"], k["adapter"]) ==
-                                   (backend, execution, expected_adapter) for k in kernels.values()), "Wrong benchmark adapter"
-    partitions = result["dynamo_partitions"]
-    assert partitions and all(p["compiled"] and p["compiled_calls"] > 0 and not p["fallback_calls"] and
-                              (p["target_backend"], p["execution_backend"]) == (backend, execution)
-                              for p in partitions), "Dynamo fallback or backend mismatch"
+            assert variant["kernel_calls"] > 0 and kernels and all(
+                k["target_backend"] == backend for k in kernels.values()
+            ), f"Expected {backend} kernels in {name}"
     return {"acceptance_passed": True}
 
 
 def run_soak(output, name, python, args, pto=False):
-    options = ["--target", "pto", "--execution-backend", "pto"] if pto else []
-    backend, execution = ("pto", "pto") if pto else ("ascend", "tvm_ffi")
+    options = ["--target", "pto"] if pto else []
+    backend = "pto" if pto else "ascend"
     path = output / "soak.json"
     return run_command(output, name, [python, "scripts/npu_soak.py", "--seconds", str(args.soak_seconds),
                        "--min-calls", str(args.min_calls), "--output", str(path), *options],
                        timeout=max(1800, args.soak_seconds + 900),
-                       validator=lambda: validate_soak(path, backend, execution, args.soak_seconds, args.min_calls))
+                       validator=lambda: validate_soak(path, backend, args.soak_seconds, args.min_calls))
 
 
 def run_benchmarks(output, python, pto=False):
     records = []
-    options = ["--target", "pto", "--execution-backend", "pto"] if pto else []
-    backend, execution = ("pto", "pto") if pto else ("ascend", "tvm_ffi")
+    options = ["--target", "pto"] if pto else []
+    backend = "pto" if pto else "ascend"
     for workload, dtype, dimensions in (
         ("elementwise", "float16", ["--rows", "1024", "--cols", "1024"]),
         ("gemm_epilogue", "bfloat16", ["--rows", "128", "--cols", "192", "--k", "256"]),
@@ -363,7 +366,7 @@ def run_benchmarks(output, python, pto=False):
             record = run_command(output, name, [python, "scripts/benchmark_graph.py", "--workload", workload,
                                  "--dtype", dtype, *dimensions, "--device", "npu:0", "--seed", "0", *options,
                                  "--bench", "--repeats", "5", "--output", str(path)], device_snapshots=True,
-                                 validator=lambda path=path: validate_benchmark(path, backend, execution))
+                                 validator=lambda path=path: validate_benchmark(path, backend))
             records.append(record)
             if not command_passed(record):
                 summary = {w: {"status": "incomplete", "reason": f"{name} failed; remaining sampling stopped"}

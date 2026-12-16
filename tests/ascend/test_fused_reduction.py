@@ -11,7 +11,7 @@ from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, s
 from tvm import te, tirx
 
 from tests._ir import nodes
-from tests.ascend.test_operators import _BACKENDS, _TARGETS, _compile
+from tests.ascend._targets import TARGETS, assert_kernel_backends, compile_kernel, runtime_targets
 
 
 def row_scale(squares):
@@ -74,7 +74,7 @@ def _candidate(model, spec):
 
 
 @_CASES
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_fused_reduction_codegen(model, spec, rule, target):
     _, func = _candidate(model, spec)
     config = GraphConfig(target=target)
@@ -177,13 +177,13 @@ def test_row_scale_rejects_negative_zero_initializer():
 
 @tilelang.testing.requires_ascend
 @_CASES
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_fused_reduction_executes_on_ascend(model, spec, rule, target, execution_backend):
+@runtime_targets
+def test_fused_reduction_executes_on_ascend(model, spec, rule, target):
     mod, _ = _candidate(model, spec)
-    runner = build_runner(mod, GraphConfig(target=target, execution_backend=execution_backend))
+    runner = build_runner(mod, GraphConfig(target=target))
     (kernel,) = runner.kernels.values()
     assert kernel.prim_func.attrs["tl.graph_schedule"] == rule
-    assert kernel.execution_backend == execution_backend
+    assert_kernel_backends((kernel,), target)
 
     generator = torch.Generator().manual_seed(41)
     inputs = [torch.randn(shape, generator=generator).to(dtype) for shape, dtype in spec]
@@ -216,13 +216,13 @@ def test_fused_reduction_executes_on_ascend(model, spec, rule, target, execution
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_broadcast_weighted_sum_rounds_products_before_cancellation(target, execution_backend):
+@runtime_targets
+def test_broadcast_weighted_sum_rounds_products_before_cancellation(target):
     def weighted(x, w):
         return (x * w).sum(1)
 
     mod, _ = _candidate(weighted, [_MIDDLE, ((2, 2, 1), _FP)])
-    runner = build_runner(mod, GraphConfig(target=target, execution_backend=execution_backend))
+    runner = build_runner(mod, GraphConfig(target=target))
     x = torch.zeros(2, 2, 64, device="npu")
     w = torch.full((2, 2, 1), 127.984375, device="npu")
     torch.testing.assert_close(runner(x, w), weighted(x, w))
@@ -233,8 +233,8 @@ def test_broadcast_weighted_sum_rounds_products_before_cancellation(target, exec
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_weighted_sum_preserves_reordered_input_abi(target, execution_backend):
+@runtime_targets
+def test_weighted_sum_preserves_reordered_input_abi(target):
     spec = [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE]
     mod, func = _candidate(weighted_sum, spec)
     main = mod["main"]
@@ -250,7 +250,7 @@ def test_weighted_sum_preserves_reordered_input_abi(target, execution_backend):
     )
     scheduled = schedule_primfunc(reordered, GraphConfig(target=target))
     assert scheduled.attrs["tl.graph_schedule"] == "fused_middle_axis_weighted_sum"
-    kernel = _compile(scheduled, target, execution_backend)
+    kernel = compile_kernel(scheduled, target)
     generator = torch.Generator().manual_seed(108)
     inputs = [torch.randn(shape, generator=generator).to("npu") for shape, _ in spec]
     inputs[1].abs_().add_(0.25)

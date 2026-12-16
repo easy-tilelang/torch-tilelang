@@ -3,15 +3,15 @@
 import pytest
 import torch
 
-import tilelang
 import tilelang.testing
 from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.normalization import build_normalization
+from tests.ascend._targets import TARGETS, compile_kernel
 from tests.ascend.test_backend import _capture_backend, _config
 
 
-@pytest.mark.parametrize("target", ["ascend", pytest.param("pto", marks=pytest.mark.pto)])
+@pytest.mark.parametrize("target", TARGETS)
 def test_normalization_single_vector_function(target):
     config = GraphConfig(target=target)
     kernel = build_normalization((2, 5, 4, 4), -2, 39, 1e-6, config)
@@ -27,7 +27,7 @@ def _reference(x, first_axis, steps, epsilon):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target", ["ascend", pytest.param("pto", marks=pytest.mark.pto)])
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("shape,axis,steps,epsilon", [
     ((2, 5, 4, 4), -2, 39, 1e-6),
     ((3, 2), -1, 2, 0.25),
@@ -37,7 +37,7 @@ def _reference(x, first_axis, steps, epsilon):
 def test_normalization_execution(target, shape, axis, steps, epsilon):
     config = GraphConfig(target=target, threads=8, num_cores=3)
     kernel = build_normalization(shape, axis, steps, epsilon, config)
-    compiled = tilelang.compile(kernel, target=target, out_idx=-1)
+    compiled = compile_kernel(kernel, target)
     x = torch.rand(shape, generator=torch.Generator().manual_seed(13)).npu()
     torch.testing.assert_close(compiled(x), _reference(x, axis, steps, epsilon), atol=1e-6, rtol=1e-5)
 
@@ -52,7 +52,7 @@ def test_normalization_execution(target, shape, axis, steps, epsilon):
 def test_cancellation_preserves_short_axis_order(axis):
     shape = (2, 4, 4)
     kernel = build_normalization(shape, axis, 2, 0.5)
-    compiled = tilelang.compile(kernel, target="ascend", out_idx=-1)
+    compiled = compile_kernel(kernel, "ascend")
     x = torch.ones(shape, dtype=torch.float32)
     # The first denominator is 2.5. Sequential addition would round away
     # both small terms and change all the second-stage column/row sums.
@@ -70,7 +70,7 @@ def test_repeated_normalization_after_softmax(kernel_count_timer):
         return _reference(x.softmax(-1) + 1e-6, -2, 39, 1e-6)
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered", fusion="profile"))
+    backend, reports = _capture_backend(_config("ascend", partition_policy="ordered", fusion="profile"))
     compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
     for seed in (4, 13):
         x = torch.randn((1, 5, 4, 4), generator=torch.Generator().manual_seed(seed)).npu()

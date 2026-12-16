@@ -72,7 +72,7 @@
     .node-title > svg { flex: none; width: 1.55rem; height: 1.55rem; color: var(--teal); }
     .map-node h3 { font-size: 1.14rem; line-height: 1.3; }
     .map-node p { color: var(--muted); margin-top: .65rem; line-height: 1.55; }
-    .map-node.external p, .target-pairs { font-size: .94rem; }
+    .map-node.external p, .compile-targets { font-size: .94rem; }
     .map-node .map-tag { display: inline-block; margin-top: .65rem; padding: .15rem .5rem; border-radius: 4px; background: #f2f5f1; font: .84rem/1.5 var(--mono); }
     .wire { width: 100%; position: relative; border-top: 1.5px solid #689987; }
     .wire::after { content: ""; position: absolute; right: 1px; top: -4px; width: 6px; height: 6px; border: solid #548b76; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
@@ -85,9 +85,8 @@
     .map-parts strong, .map-parts code { display: block; }
     .map-parts strong { font-size: .94rem; }
     .map-parts code { font-size: .8rem; color: var(--muted); }
-    .target-pairs { margin-block: .6rem; }
-    .target-pairs div { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: .4rem; }
-    .target-pairs code { font-size: .83rem; color: var(--muted); }
+    .compile-targets { margin-block: .6rem; }
+    .compile-targets code { display: block; font-size: .83rem; color: var(--muted); }
     .chip-target { display: flex; align-items: center; gap: .45rem; border-top: 1px solid #dcded1; padding-top: .55rem; color: #806024; font-weight: 600; font-size: .93rem; }
     .scope { gap: .6rem 1.3rem; flex-wrap: wrap; padding: .75rem 1.35rem; font-size: .89rem; border-top: 1px solid var(--line); background: #fafbf8; color: var(--muted); }
     .scope strong { color: var(--teal); }
@@ -570,7 +569,7 @@
           <span class="wire" aria-hidden="true"></span>
           <div class="map-node external">
             <div class="node-title"><svg aria-hidden="true"><use href="#i-box"/></svg><h3>TileLang</h3></div>
-            <div class="target-pairs"><div>AscendC <code>/ tvm_ffi</code></div><div>PTO <code>/ pto</code></div></div>
+            <div class="compile-targets"><code>target="ascendc"</code><code>target="pto"</code></div>
             <div class="chip-target"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>Ascend NPU</div>
           </div>
         </div>
@@ -638,7 +637,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>线程 70 写入最后一个位置 <code>a[6, 64]</code>。线程 71 下一次算出的索引是 455，边界检查让它跳过写入。ReLU 和乘法也各自生成一个逐元素内核。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>未调度的 PrimFunc 和目标配置</dd></div><div><dt>输出</dt><dd>持有已编译内核及执行计划的基线 runner</dd></div></dl>
-      <p class="flow-edge">AscendC 使用 <code>tvm_ffi</code> 执行适配器，PTO 使用 <code>pto</code> 适配器。分区内核缺少适用调度时，默认回退到 PyTorch。严格模式会抛出错误。</p>
+      <p class="flow-edge">TileLang 根据 <code>target</code> 自动选择执行适配器。框架预检编译目标及<a href="ascend-walkthrough.zh.md#compile-targets">所需的代码生成能力</a>，并在<a href="ascend-walkthrough.zh.md#partition-report">分区报告</a>中记录实际适配器。分区内核缺少适用调度时，默认回退到 PyTorch。严格模式会抛出错误。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py · schedule_primfunc</a><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py · compile_kernel</a></div>
     </article>
     <article id="flow-validate" class="flow-panel">
@@ -986,7 +985,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="verification-row">
           <h3>NPU 端到端</h3>
-          <p>对照 Torch 验证逐元素、Softmax、RMSNorm 和 GEMM，覆盖多种 dtype、当前流、旧输出及真实后端适配器。PTO 另有跨进程磁盘缓存重载测试。</p>
+          <p>在 AscendC 和 PTO 目标下对照 Torch 验证逐元素、Softmax、RMSNorm 和 GEMM，覆盖多种 dtype、当前流和旧输出，并核对内核与分区报告的目标和执行适配器。PTO 另有跨进程磁盘缓存重载测试。</p>
           <a data-preview="test" href="../tests/ascend/test_backend.py">test_backend.py</a>
         </article>
         <article class="verification-row">
@@ -1138,7 +1137,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 373,
+    "start": 377,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1159,7 +1158,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 552,
+    "start": 556,
     "lines": [
       "                    if value.device == device:",
       "                        value.record_stream(stream)",
@@ -1175,7 +1174,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 563,
+    "start": 567,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1257,10 +1256,9 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "config": {
     "file": "../src/torch_tilelang/config.py",
     "symbol": "GraphConfig",
-    "start": 22,
+    "start": 23,
     "lines": [
       "    target: str = field(default_factory=lambda: os.environ.get(\"TILELANG_DEFAULT_TARGET\", DEFAULT_ASCEND_TARGET))",
-      "    execution_backend: str = \"auto\"",
       "    tile_size: int = 1024",
       "    num_cores: int = 32",
       "    threads: int = 128",
@@ -1280,7 +1278,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "schedule": {
     "file": "../src/torch_tilelang/schedules/ascend/schedule.py",
     "symbol": "schedule_primfunc",
-    "start": 64,
+    "start": 68,
     "lines": [
       "    for schedule in (",
       "        try_schedule_concat,",
@@ -1302,18 +1300,18 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "compile": {
     "file": "../src/torch_tilelang/compat/tilelang.py",
     "symbol": "compile_kernel",
-    "start": 107,
+    "start": 96,
     "lines": [
       "def compile_kernel(func, config: GraphConfig):",
       "    \"\"\"Compile a scheduled PrimFunc with caller-owned output buffers.\"\"\"",
       "    func = named_primfunc(func, config)",
-      "    return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])"
+      "    return tilelang.compile(func, target=config.target, out_idx=[])"
     ]
   },
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 478,
+    "start": 522,
     "lines": [
       "    tile_size = int(getattr(config, \"tile_size\", 1024))",
       "    threads = int(getattr(config, \"threads\", 128))",
@@ -1386,7 +1384,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "test": {
     "file": "../tests/ascend/test_backend.py",
     "symbol": "test_torch_compile_uses_ascend_kernels",
-    "start": 87,
+    "start": 70,
     "lines": [
       "    actual = compiled(x, bias)",
       "    torch.testing.assert_close(actual, _model(x, bias))",
@@ -1394,8 +1392,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    assert all(partition.compiled and partition.compiled_calls == 1 for partition in reports[-1].partitions)",
       "    assert sum(partition.kernel_count for partition in reports[-1].partitions) == 3",
       "    assert all(partition.fallback_calls == 0 for partition in reports[-1].partitions)",
-      "    assert all(partition.execution_backend == execution_backend for partition in reports[-1].partitions)",
-      "    _assert_kernel_backends(kernels, execution_backend)"
+      "    assert_kernel_backends(kernels, target)",
+      "    for partition in reports[-1].partitions:",
+      "        assert partition.target_backend == kernels[0].backend.name",
+      "        assert partition.execution_backend == kernels[0].execution_backend"
     ]
   },
   "index": {
@@ -1417,7 +1417,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "install": {
     "file": "install.zh.md",
     "symbol": "安装并验证后端注册 · 验证命令",
-    "start": 143,
+    "start": 148,
     "lines": [
       "python - \u003c\u003c'PY'",
       "from importlib.metadata import distribution",
@@ -1447,7 +1447,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 156,
+    "start": 163,
     "lines": [
       "def partition_in_order(gm, placeholders, support, validate_inputs, report):",
       "    submodules = dict(gm.named_modules())",

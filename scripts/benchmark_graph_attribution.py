@@ -210,9 +210,9 @@ def run(name, target, device, rounds):
     variants, report, args = prepare(name, target, device)
     launches, runner, inputs, formats = capture_partition(variants["compiled"])
     part, = report.partitions
-    execution = "tvm_ffi" if target == "ascendc" else "pto"
-    if (len(launches) != part.kernel_count or part.execution_backend != execution
-            or any(k.execution_backend != execution for k, _ in launches)):
+    backend = runner.backend_context.module.name
+    if (not launches or len(launches) != part.kernel_count or part.target_backend != backend
+            or any(k.backend_context.module.name != backend for k, _ in launches)):
         raise RuntimeError(f"Native launch evidence disagrees with partition: {part}")
     if name == "transpose_add_relu" and len(part.targets) != 2:
         raise RuntimeError("The fused experiment requires both add and ReLU inside the partition")

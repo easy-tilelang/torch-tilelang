@@ -252,7 +252,7 @@ body:has(dialog[open]){overflow:hidden}
 <p class="caption"><b>模块与算子</b>　6 个 Linear、5 个 ReLU、4 个 EmbeddingBag 和 1 个 Sigmoid 共 16 个叶子模块。加上 3 个容器和根模块共 20 个模块对象。forward 另有 6 次操作，合计 9 种算子、22 次调用。编译前后模块树、参数量和逻辑计算保持不变。</p>
 </section>
 <section id="compile">
-<div class="tag">03　编译与分区 <small>TORCH.COMPILE　/　ORDERED　/　TVM_FFI</small></div>
+<div class="tag">03　编译与分区 <small>TORCH.COMPILE　/　ORDERED　/　ASCENDC</small></div>
 <h2>一张 FX 图进入一个分区，分区内执行 11 个内核</h2>
 <pre><code>compiled = torch.compile(model.eval(), backend=<em>"tilelang"</em>, fullgraph=True, dynamic=False,
                          options={<em>"partition_policy"</em>: <em>"ordered"</em>, <em>"fusion"</em>: <em>"profile"</em>})

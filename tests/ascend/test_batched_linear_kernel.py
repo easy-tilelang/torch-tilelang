@@ -5,20 +5,21 @@ import torch
 
 import tilelang.testing
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _BACKENDS, _capture_backend, _config, matmul_settings  # noqa: F401
+from tests.ascend._targets import runtime_targets
+from tests.ascend.test_backend import _capture_backend, _config, matmul_settings  # noqa: F401
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
 @pytest.mark.parametrize("dtype, shape, n", [
     (torch.bfloat16, (1, 5, 64), 32),
     (torch.float16, (2, 3, 5, 17), 19),
     (torch.float32, (2, 7, 33), 1),
 ])
-def test_batched_linear_reuses_weights(target, execution_backend, mode, dtype, shape, n):
+def test_batched_linear_reuses_weights(target, mode, dtype, shape, n):
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
     layer = torch.nn.Linear(shape[-1], n, bias=False, dtype=dtype, device="npu").eval()
     model = torch.compile(layer, backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(shape, dtype=dtype, device="npu")

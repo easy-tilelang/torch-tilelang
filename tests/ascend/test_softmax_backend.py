@@ -5,11 +5,12 @@ import torch
 
 import tilelang.testing
 from scripts.transformer_workloads import make_workload
-from tests.ascend.test_backend import _BACKENDS, _assert_graph_kernels, _capture_backend, _capture_kernels, _config
+from tests.ascend._targets import runtime_targets
+from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels, _config
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize(
     "model,policy",
     [
@@ -21,10 +22,10 @@ from tests.ascend.test_backend import _BACKENDS, _assert_graph_kernels, _capture
     ],
     ids=["function", "method", "functional", "module", "aten"],
 )
-def test_softmax_executes_one_kernel(model, policy, target, execution_backend, monkeypatch):
+def test_softmax_executes_one_kernel(model, policy, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    backend, reports = _capture_backend(_config(target, partition_policy=policy))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     # Use a row count that leaves a partial group of cores. Special values near
@@ -49,23 +50,23 @@ def test_softmax_executes_one_kernel(model, policy, target, execution_backend, m
         zeros = expected == 0
         assert torch.equal(actual[zeros].view(torch.int16), expected[zeros].view(torch.int16))
 
-    _assert_graph_kernels(reports, kernels, execution_backend, {"last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"last_axis_softmax"})
     (partition,) = reports[0].partitions
     assert partition.kernel_count == 1
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, execution_backend, monkeypatch):
+@runtime_targets
+def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, monkeypatch):
     torch._dynamo.reset()
     case = make_workload("attention", device="npu", dtype=torch.bfloat16, seed=0)
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered", fusion="off"))
+    backend, reports = _capture_backend(_config(target, partition_policy="ordered", fusion="off"))
     compiled = torch.compile(case.model, backend=backend, fullgraph=True, dynamic=False)
     for inputs in (case.inputs, case.second_inputs):
         torch.testing.assert_close(compiled(*inputs), case.model(*inputs), rtol=0.02, atol=0.02)
 
-    _assert_graph_kernels(reports, kernels, execution_backend, {"batched_gemm", "last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"batched_gemm", "last_axis_softmax"})
     (partition,) = reports[0].partitions
     assert partition.kernel_count == 8
     targets = [name.rsplit(".", 1)[-1] for name in partition.targets]
@@ -75,12 +76,12 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, execution_bac
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("width", [128, 256, 512, 1024])
-def test_fp32_softmax_multi_lane_rows(width, target, execution_backend, monkeypatch):
+def test_fp32_softmax_multi_lane_rows(width, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
     compiled = torch.compile(lambda x: x.softmax(-1), backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(2, 17, width, generator=torch.Generator().manual_seed(17), device="cpu")
     for special in (False, True):
@@ -91,5 +92,5 @@ def test_fp32_softmax_multi_lane_rows(width, target, execution_backend, monkeypa
             x[1, 2, 1:] = float("-inf")
         value = x.to("npu")
         torch.testing.assert_close(compiled(value).cpu(), x.softmax(-1), equal_nan=True, atol=1e-7, rtol=1e-5)
-    _assert_graph_kernels(reports, kernels, execution_backend, {"last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"last_axis_softmax"})
     assert reports[0].partitions[0].kernel_count == 1

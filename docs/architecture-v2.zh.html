@@ -187,9 +187,9 @@
         <header class="group-heading"><h3 id="done-title">已实现</h3><p>已有可调用的实现和对应验证入口</p></header>
         <dl class="entries">
           <div>
-            <dt>Dynamo 入口与双后端</dt>
-            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>，也可通过 <code>make_backend(GraphConfig(...))</code> 配置。默认组合为 AscendC + TVM-FFI，指定 <code>target="pto"</code> 可选择 PTO 代码生成与执行。</dd>
-            <dd class="refs"><a href="../pyproject.toml">入口注册</a><a href="../src/torch_tilelang/compat/tilelang.py">后端配对</a><a href="../tests/ascend/test_backend.py">适配器测试</a></dd>
+            <dt>Dynamo 入口与编译目标</dt>
+            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>，也可通过 <code>make_backend(GraphConfig(...))</code> 配置。默认目标为 AscendC，指定 <code>target="pto"</code> 可切换到 PTO。TileLang 根据目标自动选择执行适配器。</dd>
+            <dd class="refs"><a href="../pyproject.toml">入口注册</a><a href="../src/torch_tilelang/compat/tilelang.py">目标与代码生成能力检查</a><a href="../tests/ascend/test_backend.py">执行报告测试</a></dd>
           </div>
           <div>
             <dt>FX 转 Relax 与 TIR</dt>
@@ -198,7 +198,7 @@
           </div>
           <div>
             <dt>分区与回退</dt>
-            <dd>默认 <code>conservative</code> 策略提取支持的子图，遇到无法安全重排的副作用可整图交给 Torch。目标与执行器须先通过环境检查。分区构建或首轮数值校验失败时，默认可回退。开启 <code>strict=True</code> 后会报告这些错误。设备执行错误直接向上传播。</dd>
+            <dd>默认 <code>conservative</code> 策略提取支持的子图，遇到无法安全重排的副作用可整图交给 Torch。框架在分区前检查编译目标和所需的代码生成能力。分区构建或首轮数值校验失败时，默认可回退。开启 <code>strict=True</code> 后会报告这些错误。设备执行错误直接向上传播。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/backend.py">分区实现</a><a href="../tests/unit/test_runtime.py">边界测试</a></dd>
           </div>
           <div>
@@ -277,7 +277,7 @@
           </div>
           <div>
             <dt>CPU 和 CUDA 原生图后端</dt>
-            <dd>当前目标解析只接受 Ascend 的代码生成与执行组合。CPU 可以运行图转换和注入的测试内核。通过这个 Dynamo 入口选择 CUDA 会报错。</dd>
+            <dd>当前仅支持 AscendC 和 PTO 编译目标。CPU 可以运行图转换和注入的测试内核。通过这个 Dynamo 入口选择 CUDA 会报错。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/compat/tilelang.py">目标检查</a><a href="../tests/unit/test_packaging.py">CUDA 拒绝用例</a></dd>
           </div>
         </dl>
@@ -349,7 +349,7 @@
         <li><strong>限定可编译的调用。</strong> 在 <code>_SupportedOperators.is_node_supported</code> 检查支持的参数。若算子有专属的重载、轴、别名或模块规则，再同步 <code>ordered.py</code> 的 <code>_native_reason</code>，让超出范围的调用保留在 Torch。<a href="../src/torch_tilelang/backend.py">分区器</a> · <a href="../src/torch_tilelang/ordered.py">有序分区</a></li>
         <li><strong>表达 PyTorch 数值语义。</strong> <code>frontend.py</code> 的 <code>_AscendFXImporter.create_convert_map</code> 继承 TVM 的 FX 转换。已有映射且 dtype、舍入和参数语义匹配时可直接复用。需要特殊处理时，在此添加转换或分解。例如 <code>_square_power</code> 将 <code>pow(x, 2)</code> 转成已有的 <code>relax.multiply</code>。<a href="../src/torch_tilelang/frontend.py">转换映射与平方分解</a></li>
         <li><strong>只扩展现有规则无法生成的内核。</strong> 新逐元素数学指令先核对 <code>elementwise.py</code> 的 <code>_SCALAR_INTRINSICS</code>、<code>_validate_scalar</code> 和低精度计算规则，可对照 <code>exp / sqrt / rsqrt</code>。如果目标代码生成器尚不能发出该指令，可分解成已有运算，或在 TileLang 中补对应目标的实现。新归约方式或 GEMM 后处理看 <code>operators.py</code> 的 <code>try_schedule_reduction</code>、<code>try_schedule_gemm</code>。引入全新调度族时才在 <code>schedule_primfunc</code> 登记。沿用现有 <code>call_tir</code> 张量接口即可复用运行时。<a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素</a> · <a href="../src/torch_tilelang/schedules/ascend/operators.py">归约与 GEMM</a> · <a href="../src/torch_tilelang/schedules/ascend/schedule.py">调度分派</a></li>
-        <li><strong>证明新算子确实进入了编译分区。</strong> 补 FX 转换、支持参数和拒绝边界用例。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查目标适配器、内核数和回退次数。混合图使用有序分区时，还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_runtime.py">前端与分区测试</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>
+        <li><strong>证明新算子确实进入了编译分区。</strong> 补 FX 转换、支持参数和拒绝边界用例。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查编译目标、内核数和回退次数。混合图使用有序分区时，还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_runtime.py">前端与分区测试</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>
       </ol>
       <p class="note"><strong>三维中间轴归约示例。</strong> FX 前端把 <code>dim</code> 传给 Relax。有序分区按输入秩检查归约轴，<code>try_schedule_reduction</code> 再从输入下标识别归约变量的位置。即使 M 和 N 相等，也能区分 <code>x[b,m,n]</code> 沿 M 和沿 N 的两种归约。<a href="../tests/ascend/test_operators.py">归约边界测试</a></p>
     </section>
@@ -372,7 +372,7 @@
         </article>
         <article class="check">
           <h3>真机是否执行了内核？</h3>
-          <p>该用例以 <code>relu(x + bias) * bias</code> 检查输出、实际适配器、3 次内核调用以及分区的回退计数。</p>
+          <p>该用例以 <code>relu(x + bias) * bias</code> 检查输出、3 次内核调用和分区的回退计数，并核对报告中的编译目标、执行适配器与实际内核是否一致。</p>
           <code>python -m pytest -q tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels</code>
           <p class="result">覆盖 AscendC、PTO 各自的 FP16、BF16 和 FP32。</p>
         </article>

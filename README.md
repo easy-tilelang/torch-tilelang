@@ -55,6 +55,8 @@ with torch.inference_mode():
 
 示例显式开启有序分区和融合选优。默认分区策略为 `conservative`，可选融合默认关闭。首次调用包含编译、校验和选优开销，后续相同输入规格的调用可以复用执行计划。
 
+默认编译目标为 AscendC。在 `options` 中加入 `"target": "pto"` 可切换到 PTO。TileLang 根据目标自动选择执行适配器。详见[后端选择](docs/install.zh.md#5-后端选择)。
+
 ## torch-tilelang 架构设计
 
 ```mermaid

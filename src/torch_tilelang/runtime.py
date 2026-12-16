@@ -168,14 +168,10 @@ class TorchGraphRunner:
     def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None,
                  *, kernel_pool: KernelPool | None = None):
         self.mod = mod
-        # An injected compiler also supports pure CPU executor tests on builds
-        # without Ascend. Native compilation always resolves and validates the
-        # existing target/execution pair before dispatching any kernel.
+        # An injected compiler can run on builds without Ascend support.
         self._requires_npu = kernel_compiler is None
         self.backend_context = _resolve_graph_context(config) if self._requires_npu else None
         self.config = _resolved_config(config, self.backend_context) if self.backend_context is not None else config
-        self.target_backend = self.backend_context.module.name if self.backend_context is not None else None
-        self.execution_backend = self.backend_context.execution_backend.name if self.backend_context is not None else None
         self.main = mod["main"]
         if not isinstance(self.main, relax.Function):
             raise UnsupportedGraphError("A graph requires a Relax main function")
@@ -294,17 +290,25 @@ class TorchGraphRunner:
                 raise
             actual_context = getattr(kernel, "backend_context", None)
             if actual_context is not None:
-                actual_pair = (actual_context.module.name, actual_context.execution_backend.name)
-                if self.backend_context is not None and actual_pair != (self.target_backend, self.execution_backend):
-                    raise UnsupportedGraphError("Graph kernels resolved inconsistent target and execution backends")
+                if self.backend_context is not None and actual_context.module.name != self.target_backend:
+                    raise UnsupportedGraphError(
+                        f"Expected graph target {self.target_backend!r}, got {actual_context.module.name!r} for kernel {name!r}"
+                    )
                 self.backend_context = actual_context
-                self.target_backend, self.execution_backend = actual_pair
             compiled_kernels[name, transpose_indices] = kernel
             label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
             self.kernels[label] = kernel
         # One compiled variant can be launched repeatedly. Keep plan order.
         self._launches = tuple(compiled_kernels[key] for key in launches)
         record("candidate", self)
+
+    @property
+    def target_backend(self) -> str | None:
+        return self.backend_context.module.name if self.backend_context is not None else None
+
+    @property
+    def execution_backend(self) -> str | None:
+        return self.backend_context.execution_backend.name if self.backend_context is not None else None
 
     @property
     def kernel_reports(self):

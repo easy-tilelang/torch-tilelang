@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-import tilelang
 import tilelang.testing
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
@@ -15,24 +14,7 @@ from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, s
 from tvm import te, tirx
 
 from tests._ir import calls, nodes
-
-
-_BACKENDS = [pytest.param("ascend", "tvm_ffi", id="ascendc"), pytest.param("pto", "pto", id="pto", marks=pytest.mark.pto)]
-_TARGETS = ["ascend", pytest.param("pto", marks=pytest.mark.pto)]
-
-
-def _compile(program, target, execution_backend, out_idx=-1):
-    kernel = tilelang.compile(program, target=target, execution_backend=execution_backend, out_idx=out_idx)
-    assert kernel.execution_backend == execution_backend
-    if execution_backend == "pto":
-        from tilelang.jit.adapter.pto import PTOKernelAdapter
-
-        assert isinstance(kernel.adapter, PTOKernelAdapter)
-    else:
-        from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
-
-        assert isinstance(kernel.adapter, TVMFFIKernelAdapter)
-    return kernel
+from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
 
 
 def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False, dim=-1):
@@ -109,7 +91,7 @@ def test_last_axis_reduction_has_float32_epoch(op, keepdims):
 
 
 @pytest.mark.parametrize("op", ["sum", "max", "mean"])
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_last_axis_reduction_codegen(op, target):
     scheduled = try_schedule_reduction(reduction_program(op))
     source = lower_for_source(scheduled, GraphConfig(target=target)).kernel_source
@@ -185,7 +167,7 @@ def test_large_reduction_schedules_bounded_parallel_loops(op):
     assert extents and max(extents) <= 16384
 
 
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     "shape,op,dim",
     [
@@ -207,7 +189,7 @@ def test_large_reduction_codegen_at_int32_limit(shape, op, dim, target):
     assert lower_for_source(scheduled, config).kernel_source
 
 
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("affine", [False, True])
 def test_rmsnorm_codegen_at_int32_limit(affine, target):
     import torch
@@ -288,7 +270,7 @@ def test_gemm_transposes_only_logical_nn_rhs(transpose_b):
 
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["logical-nn", "logical-nt"])
 @pytest.mark.parametrize("m,n,k,expect_fill", [(32, 64, 16, False), (17, 19, 33, True)], ids=["aligned", "three-tails"])
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_gemm_codegen(transpose_b, m, n, k, expect_fill, target):
     scheduled = try_schedule_gemm(gemm_program(m=m, n=n, k=k, transpose_b=transpose_b))
     artifact = lower_for_source(scheduled, GraphConfig(target=target))
@@ -317,7 +299,7 @@ def test_gemm_epilogue_keeps_accumulator_in_ub(m, n, k):
     assert any(str(buffer.scope()) == "shared.dyn" for block in nodes(scheduled, tirx.SBlock) for buffer in block.alloc_buffers)
 
 
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_gemm_epilogue_codegen(target):
     scheduled = try_schedule_gemm(gemm_program(dtype="bfloat16", out_dtype="bfloat16", bias=True, relu=True))
     source = lower_for_source(scheduled, GraphConfig(target=target)).kernel_source
@@ -498,13 +480,13 @@ def test_dispatch_preserves_configuration_error_from_matching_rule(kind):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("op,dtype", [("sum", "float16"), ("mean", "bfloat16"), ("max", "float32")])
-def test_graph_reduction_numerics(op, dtype, target, execution_backend):
+def test_graph_reduction_numerics(op, dtype, target):
     import torch
 
     scheduled = try_schedule_reduction(reduction_program(op, dtype=dtype))
-    compiled = _compile(scheduled, target, execution_backend)
+    compiled = compile_kernel(scheduled, target)
     values = torch.randn((7, 128), dtype=getattr(torch, dtype), device="npu")
     if op == "max":
         values[0].fill_(-float("inf"))
@@ -516,14 +498,14 @@ def test_graph_reduction_numerics(op, dtype, target, execution_backend):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("transpose_b,bias", [(False, False), (True, False), (False, True)])
-def test_graph_gemm_numerics(transpose_b, bias, target, execution_backend):
+def test_graph_gemm_numerics(transpose_b, bias, target):
     import torch
 
     program = gemm_program(m=32, n=64, k=16, dtype="bfloat16", out_dtype="bfloat16", transpose_b=transpose_b, bias=bias, relu=bias)
     scheduled = try_schedule_gemm(program)
-    compiled = _compile(scheduled, target, execution_backend)
+    compiled = compile_kernel(scheduled, target)
     a = torch.randn((32, 16), dtype=torch.bfloat16, device="npu") * 0.125
     b = torch.randn((64, 16) if transpose_b else (16, 64), dtype=torch.bfloat16, device="npu") * 0.125
     expected = (a.float() @ (b.float().T if transpose_b else b.float())).to(torch.bfloat16)
@@ -537,9 +519,9 @@ def test_graph_gemm_numerics(transpose_b, bias, target, execution_backend):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("transpose_b,fused", [(False, False), (True, True)], ids=["nn-fp32", "nt-bf16-bias-relu"])
-def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, target, execution_backend):
+def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, target):
     import torch
 
     m, n, k = 17, 19, 33
@@ -555,7 +537,7 @@ def test_graph_gemm_tails_preserve_neighboring_storage(transpose_b, fused, targe
         relu=fused,
     )
     scheduled = try_schedule_gemm(program, SimpleNamespace(num_cores=2))
-    compiled = _compile(scheduled, target, execution_backend, out_idx=[])
+    compiled = compile_kernel(scheduled, target, out_idx=[])
 
     # Use exactly representable inputs so a lost or duplicated K tail is visible.
     a = ((torch.arange(m * k).reshape(m, k) % 17 - 8) / 8).to(dtype)
@@ -588,9 +570,9 @@ def _assert_guarded_gemm(compiled, inputs, expected):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("fused", [False, True], ids=["fp32", "fused-bf16-cast"])
-def test_bmm_tails_preserve_neighboring_storage(fused, target, execution_backend):
+def test_bmm_tails_preserve_neighboring_storage(fused, target):
     import torch
 
     batch, m, k, n = 3, 17, 33, 19
@@ -598,7 +580,7 @@ def test_bmm_tails_preserve_neighboring_storage(fused, target, execution_backend
     scheduled = try_schedule_gemm(program, SimpleNamespace(num_cores=2))
     assert scheduled.attrs["tl.graph_schedule"] == "batched_gemm"
     assert len(calls(scheduled, "tl.tileop.gemm")) == 1
-    compiled = _compile(scheduled, target, execution_backend, out_idx=[])
+    compiled = compile_kernel(scheduled, target, out_idx=[])
     a = ((torch.arange(batch * m * k).reshape(batch, m, k) % 17 - 8) / 8).to(torch.bfloat16)
     b = ((torch.arange(batch * k * n).reshape(batch, k, n) % 23 - 11) / 8).to(torch.bfloat16)
     expected = torch.bmm(a.float(), b.float())
@@ -606,13 +588,13 @@ def test_bmm_tails_preserve_neighboring_storage(fused, target, execution_backend
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_graph_gemm_pipeline_and_tile_epochs_numerics(target, execution_backend):
+@runtime_targets
+def test_graph_gemm_pipeline_and_tile_epochs_numerics(target):
     import torch
 
     program = gemm_program(m=128, n=192, k=256, dtype="bfloat16", out_dtype="bfloat16", bias=True, relu=True)
     scheduled = try_schedule_gemm(program, SimpleNamespace(num_cores=2))
-    compiled = _compile(scheduled, target, execution_backend)
+    compiled = compile_kernel(scheduled, target)
     a = torch.randn((128, 256), dtype=torch.bfloat16, device="npu") * 0.125
     b = torch.randn((256, 192), dtype=torch.bfloat16, device="npu") * 0.125
     bias = torch.randn((192,), dtype=torch.bfloat16, device="npu")

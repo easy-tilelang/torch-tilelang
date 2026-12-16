@@ -390,7 +390,7 @@ class _CompiledPartition(torch.nn.Module):
                 self.report.fallback_reason = fallback_reason
                 self.report.fusion_decision = getattr(runner, "fusion_decision", None)
                 self.report.target_backend = getattr(runner, "target_backend", None) or self.report.target_backend
-                self.report.execution_backend = getattr(runner, "execution_backend", None) or self.report.execution_backend
+                self.report.execution_backend = getattr(runner, "execution_backend", None)
                 self._runner = runner
                 self._signature = signature
                 self._matmul_mode = mode
@@ -576,8 +576,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 raise UnsupportedGraphError("Graph has no supported Ascend partitions")
             return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():
-            status = PartitionReport(name, target_backend=context.module.name, execution_backend=context.execution_backend.name,
-                                     node_names=node_names, targets=targets)
+            status = PartitionReport(name, target_backend=context.module.name, node_names=node_names, targets=targets)
             report.partitions.append(status)
             region = partitioned.get_submodule(name)
             try:

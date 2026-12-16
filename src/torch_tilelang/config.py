@@ -17,10 +17,10 @@ class GraphConfig:
     Pass these fields through ``torch.compile(backend="tilelang", options=...)``
     or construct a backend with :func:`torch_tilelang.make_backend`. An omitted
     target uses TILELANG_DEFAULT_TARGET, defaulting to AscendC on dav-3510.
+    TileLang selects the execution adapter for that target.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
-    execution_backend: str = "auto"
     tile_size: int = 1024
     num_cores: int = 32
     threads: int = 128
@@ -39,8 +39,6 @@ class GraphConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.target, str) or not self.target.strip():
             raise ValueError("target must be a nonempty target name or JSON string")
-        if self.execution_backend not in ("auto", "tvm_ffi", "pto"):
-            raise ValueError("execution_backend must be 'auto', 'tvm_ffi', or 'pto'")
         for name in ("tile_size", "num_cores", "threads", "benchmark_repeats"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:

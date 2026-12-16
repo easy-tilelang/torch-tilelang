@@ -49,7 +49,7 @@ Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信�
 
 - 对 Dynamo 图中选中的 FX 分区做 TVM Relax/TIR 转换。
 - 对静态的纯推理分区应用 Ascend 逐元素、专用 Softmax、归约或矩阵乘调度，按算子检查输入布局。
-- 复用 TileLang 现有 AscendC（TVM-FFI）或 PTO（PTO adapter）编译、缓存与启动能力；
+- 复用 TileLang 为 AscendC 和 PTO 目标提供的编译、缓存与启动能力。
 - 内核的中间张量和新输出由 Torch 分配和持有，转置视图与源张量共享存储。
 
 ### 2.2 分层
@@ -82,7 +82,7 @@ Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信�
 | 调度 | `schedules/ascend/` | 调度族选择、SIMT/VF、归约、GEMM+epilogue |
 | 运行时 | `runtime.py` | IR 校验、kernel 编译、执行计划、Torch 张量生命周期 |
 | 融合 | `fusion.py` | FuseTIR 候选、数值校验、实测融合选择 |
-| 兼容层 | `compat/tilelang.py` | target/execution 组合解析、编译与缓存 |
+| 兼容层 | `compat/tilelang.py` | 检查目标及代码生成能力，调用 TileLang 编译与缓存接口 |
 | 计时 | `compat/profiler.py` | `do_bench` 封装、区分测量不可用与设备错误 |
 | 配置 | `config.py` | 不可变 `GraphConfig` 与校验 |
 
@@ -118,7 +118,7 @@ def model(x, bias):
 | 阶段 | 触发点与产物 | 源码入口 |
 | --- | --- | --- |
 | 1 | pytest 创建输入并构造 `torch.compile` 包装函数 | [示例与 fixtures](../examples/ascend/conftest.py) |
-| 2 | 首次调用包装函数时，Dynamo 捕获 FX 图，把图、示例输入及选项交给后端。后端解析目标与执行适配器 | [make_backend](../src/torch_tilelang/backend.py) |
+| 2 | 首次调用包装函数时，Dynamo 捕获 FX 图，把图、示例输入及选项交给后端。TileLang 根据目标自动选择执行适配器 | [make_backend](../src/torch_tilelang/backend.py) |
 | 3 | 后端在 FX 图中划出分区，返回带 `graph_report` 的可调用对象 | [分区与报告](../src/torch_tilelang/backend.py) |
 | 4 | 分区首次收到实际输入时，转换 FX、调度并编译内核，再对照 eager 校验 | [_CompiledPartition](../src/torch_tilelang/backend.py) |
 | 5 | 运行器在当前 NPU 流上执行内核并返回 Torch 张量 | [TorchGraphRunner](../src/torch_tilelang/runtime.py) |
@@ -158,8 +158,7 @@ def backend(gm, example_inputs, **kwargs):
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `target` | `TILELANG_DEFAULT_TARGET` 或 `{"kind":"ascend","mcpu":"dav-3510"}` | 编译 target |
-| `execution_backend` | `auto` | `auto/tvm_ffi/pto` |
+| `target` | `TILELANG_DEFAULT_TARGET` 或 `{"kind":"ascend","mcpu":"dav-3510"}` | 编译目标，可用 `"ascendc"` 或 `"pto"` 选择后端 |
 | `tile_size` | 1024 | 逐元素调度每个 tile 的元素数 |
 | `num_cores` | 32 | 最大逻辑核数 |
 | `threads` | 128 | 每核 SIMT 线程数（1..1024） |
@@ -176,19 +175,14 @@ def backend(gm, example_inputs, **kwargs):
 
 #### 4.3.3 backend context 解析
 
-`resolve_graph_context` 检查目标与适配器的组合。[目标解析](../src/torch_tilelang/compat/tilelang.py)
+选择后端只需设置 `target`。[`resolve_graph_context`](../src/torch_tilelang/compat/tilelang.py) 在分区前完成以下检查。
 
-1. 识别 target kind（JSON 或字符串），仅允许 `ascend/asc/ascendc/pto/auto`；
-2. `"ascendc"` 字面量映射到默认 JSON target，且要求 execution 不是 `pto`；
-3. 检查构建支持 Ascend（`Target.list_kinds()`、`tl.TargetIsAscend`）；
-4. `create_backend_context(target, execution_backend=...)` 得到 `(module.name, execution_backend.name)`；
-5. PTO 场景修正 `auto` 为 `pto`；
-6. 校验 target kind 为 `ascend` 且对应 codegen 存在：
-   - `("ascend","tvm_ffi") → target.build.tilelang_ascend`
-   - `("pto","pto") → target.build.tilelang_pto_without_compile`
-7. `resolved_config` 把 `target` 与 `execution_backend` 冻结进配置。
+1. 从 JSON 或字符串读取目标类型，接受 `ascend`、`asc`、`ascendc`、`pto` 和 `auto`。将字面量 `"ascendc"` 映射到默认 JSON 目标。
+2. 通过 `Target.list_kinds()` 和 `tl.TargetIsAscend` 检查当前 TileLang 构建是否支持 Ascend。
+3. 调用 `create_backend_context(target)`，由 TileLang 自动选择执行适配器。
+4. 确认解析后的目标类型为 `ascend`，代码生成模块为 `ascend` 或 `pto`，再检查[当前路径所需的代码生成函数](#compile-targets)。任一检查失败都会在编译前报错。
 
-清除 `TILELANG_DEFAULT_TARGET` 后，本例的 default 参数组选择 `ascend + tvm_ffi`，显式 pto 参数组选择 `pto + pto`。
+`resolved_config` 将解析后的目标写入不可变配置，供后续分区和内核编译使用。
 
 ### 4.4 阶段 3：图捕获、安全判定与分区
 
@@ -230,6 +224,8 @@ y
 
 `partition_policy="ordered"` 把受支持的连续节点合成分区，在原位置保留写入、第三方算子及其他原生边界。单独的视图或只含视图与类型转换的区域保留给 Torch。两种策略都会在建图时检查前向 hook，复用同一套静态视图与 BMM 转置检查。只有视图操作的区域由 Torch 执行。[有序分区实现](../src/torch_tilelang/ordered.py)
 
+<a id="partition-report"></a>
+
 下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。有序策略用 `native_nodes` 记录原生节点及原因。两种策略都提供分区的 `node_names`、`targets`、内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
 
 ```python
@@ -255,9 +251,10 @@ torch.testing.assert_close(compiled(x, bias, scale), model(x, bias, scale))
 report, = reports
 print([node.target for node in report.native_nodes])
 print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.partitions])
+print([(p.target_backend, p.execution_backend) for p in report.partitions if p.compiled_calls])
 ```
 
-本例应看到一个 `sin` 原生节点，以及按执行顺序计数的两个分区 `[(2, 1, 0), (1, 1, 0)]`。
+本例应看到一个 `sin` 原生节点，以及按执行顺序计数的两个分区 `[(2, 1, 0), (1, 1, 0)]`。最后一行显示各编译分区的代码生成模块和 TileLang 实际选择的执行适配器。切换到 `target="pto"` 后可用同一段代码核对执行情况。
 
 直接向 `make_backend` 提供已有 FX 图时，运行器在执行前核对图引用的属性、子模块、已折入图中的选项和前向 hook。原位更新 buffer 的值时仍可复用计划。替换根模块的 buffer、修改 ReLU 的 `inplace` 或新加局部 hook 时，默认执行当前原图，严格模式抛出 `UnsupportedGraphError`。还原这些状态后可以继续复用。要按新状态编译或更改 FX 图结构，需重新构造运行器。[状态回归测试](../tests/unit/test_fx_state.py)
 
@@ -293,7 +290,7 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 
 例如，在通常按四个元素对齐的 Torch 分配上，`base[1:129] + base[8:136]` 的两个输入都是 128 个连续元素。第一个输入的有效地址偏移一个元素，内核使用标量访存。换成 `base[4:132] + base[8:136]`，两侧有效地址均为 `4 * element_size()` 字节的整数倍，形状也满足四路访存条件，可以使用四路向量。判断依据是切片首元素的 `data_ptr()`，存储偏移的单位是元素。两次加法各自产生独立输出。在 `ordered` 分区策略下，切片等未开放编译的视图及原位写入由 Torch 按原顺序执行。[真机用例](../tests/ascend/test_backend.py)
 
-两条适配器都接收原始切片。真机测试分别检查内核输入指针、重叠切片的数值和输出的独立存储。[切片传参测试](../tests/ascend/test_backend.py)
+运行器将原始切片传给内核。真机测试在两个编译目标下分别检查内核输入指针、重叠切片的数值和输出的独立存储。[切片传参测试](../tests/ascend/test_backend.py)
 
 <a id="readonly-matrix-transpose"></a>
 
@@ -311,7 +308,7 @@ assert y[2, 1].item() == 6  # base[1, 2] + bias[1]
 assert y.stride() == (4, 1)
 ```
 
-运行器向两个原生适配器传入与 `x` 共享指针的紧凑视图，其形状为 `(4, 3)`。TIR 将逻辑读取 `x[i, j]` 改写为该视图的 `[j, i]`。输入无需复制，计算结果使用独立存储。在当前 NPU 上，ReLU 和加法的二维结果为行主序。CPU 注入测试及 Meta 推断按对应 eager 规则确定步幅，例如交换两个布局不同的加数可能改变 CPU 结果的步幅。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)
+运行器向内核传入与 `x` 共享指针的紧凑视图，其形状为 `(4, 3)`。TIR 将逻辑读取 `x[i, j]` 改写为该视图的 `[j, i]`。输入无需复制，计算结果使用独立存储。在当前 NPU 上，ReLU 和加法的二维结果为行主序。CPU 注入测试及 Meta 推断按对应 eager 规则确定步幅，例如交换两个布局不同的加数可能改变 CPU 结果的步幅。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)
 
 **在分区中返回共享视图。** 对两维均大于 1、零偏移的普通矩阵，`t()` 和交换两轴的 `transpose` 可以和后续计算一起进入分区。FX 导入器在 Relax 中标记 Torch 的视图语义，执行计划在原张量上创建视图。纯转置使用 `fx_to_relax` 和 `build_runner` 可执行零内核视图计划；在 `torch.compile` 中，只有视图的区域由 Torch 执行。若整图只有该区域，严格模式会报告没有受支持的分区。下例的分区有一个 ReLU 计算内核，两个返回值分别与输入共享存储、拥有独立存储。[执行计划](../src/torch_tilelang/runtime.py) · [两种分区策略的真机测试](../tests/ascend/test_backend.py)
 
@@ -394,18 +391,18 @@ assert activated[2, 1].item() == 5
 
 ```python
 func = named_primfunc(func, config)
-tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])
+tilelang.compile(func, target=config.target, out_idx=[])
 ```
 
-`out_idx=[]` 表示**输出缓冲由调用方提供**（Torch 负责分配）。
+编译时，TileLang 也根据 `target` 自动选择执行适配器。`out_idx=[]` 表示**输出缓冲由调用方提供**（Torch 负责分配）。
 
-编译前，`named_primfunc` 为调度后的 PrimFunc 设置 `global_symbol`。例如，msprof 中的 `relu_1234abcd_kernel` 包含算子语义、8 位十六进制 ID 和设备端后缀。ID 取 SHA-256 的前 32 位，输入包括去掉原符号的调度后 IR、解析后的 target 和 execution backend。FX 节点名、分区序号和调用次序不参与计算。短 ID 有碰撞可能，仅用于定位，编译缓存和内核复用仍使用各自的完整判据。
+编译前，`named_primfunc` 为调度后的 PrimFunc 设置 `global_symbol`。例如，msprof 中的 `relu_1234abcd_kernel` 包含算子语义、8 位十六进制 ID 和设备端后缀。ID 取 SHA-256 的前 32 位，输入为解析后的目标和去掉原符号的调度后 IR。FX 节点名、分区序号和调用次序不参与计算。短 ID 有碰撞可能，仅用于定位，编译缓存和内核复用仍使用各自的完整判据。
 
 首次执行后，读取 `run.graph_report.partitions`。每个分区的 `node_names` 和 `targets` 标识 FX 边界，`kernels` 按最终方案的启动顺序列出 `name`、`kernel_id`、`buffer_shapes` 和 `buffer_dtypes`。缓冲区按物理参数顺序排列，包含输出。融合、视图和重复调用都会影响对应关系，请按分区和启动顺序核对，避免把节点与内核逐项配对。回退到 Torch 的分区没有 TileLang 启动记录。
 
 #### 4.5.5 执行计划
 
-`TorchGraphRunner` 在构造时解析后端，检查 `main` 的输入与返回规格。执行器支持张量、嵌套元组、`relax.call_tir` 以及 Torch 的转置视图、形状视图和内核输出形状恢复指令。[执行计划](../src/torch_tilelang/runtime.py)
+`TorchGraphRunner` 在构造时解析编译目标，检查 `main` 的输入与返回规格。编译内核时，运行器核对内核的代码生成模块与分区目标是否一致，并从内核上下文读取实际执行适配器。执行器支持张量、嵌套元组、`relax.call_tir` 以及 Torch 的转置视图、形状视图和内核输出形状恢复指令。[执行计划](../src/torch_tilelang/runtime.py)
 
 1. 遍历 `main` 中可达的调用点，检查内核 ABI 为输入缓冲区后接输出缓冲区，收集输出规格和常量。
 2. `_build_execution_plan` 把调用编成槽位操作，确定各调用需要的布局和对齐条件，并计算槽位最后一次使用的位置。
@@ -472,11 +469,11 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 ### 4.6 阶段 5：执行
 
-更新 `PartitionReport`（kernel_count、compiled、backend、融合决策）后执行所选运行器。缓存命中时直接进入 `_run_with_storage_formats`，复用本次调用的物理格式查询。[执行入口](../src/torch_tilelang/runtime.py)
+更新 `PartitionReport` 中的内核数、编译状态、代码生成模块、执行适配器和融合决策后，执行所选运行器。缓存命中时直接进入 `_run_with_storage_formats`，复用本次调用的物理格式查询。[执行入口](../src/torch_tilelang/runtime.py)
 
 1. 校验参数数量、类型、设备、形状、dtype、步幅、梯度和本执行计划允许的偏移与地址对齐条件。
 2. `torch.npu.device(device)` 上下文；
-3. 对输入 `record_stream`：自定义 FFI 启动绕过 Torch dispatcher，显式记录消费，防止外部输入被提前复用；
+3. 使用 `record_stream` 在当前流上登记输入，防止内核读取结束前复用这些张量的存储。
 4. 按执行计划依次：分配新输出 → 启动 kernel → 释放 last-use 槽位；
 5. 返回结果槽位。
 
@@ -492,18 +489,28 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 ---
 
-## 5. 双后端（AscendC / PTO）
+<a id="compile-targets"></a>
+
+## 5. 编译目标（AscendC / PTO）
 
 | 维度 | AscendC（default） | PTO |
 | --- | --- | --- |
-| target | `{"kind":"ascend","mcpu":"dav-3510"}` | `pto` |
-| execution | `tvm_ffi` | `pto` |
-| codegen | `target.build.tilelang_ascend` | `target.build.tilelang_pto_without_compile` |
-| adapter | `TVMFFIKernelAdapter` | `PTOKernelAdapter` |
+| `target` | `"ascendc"` 或默认 JSON 目标 | `"pto"` |
+| 代码生成模块 | `ascend` | `pto` |
 | 缓存 | TileLang 默认 | 支持磁盘缓存跨进程 reload（`tests/ascend/test_pto_cache.py`） |
 | 调度 | 同一套 Ascend 调度 | 同一套，lowering 不同 |
 
-通过命名后端编译时，显式 `options["target"]` 优先；省略时读取 `TILELANG_DEFAULT_TARGET`，缺省为 AscendC。使用 `make_backend(GraphConfig(...))` 时，配置对象已捕获其默认值，调用时传入的同名选项仍可覆盖。
+通过命名后端编译时，显式 `options["target"]` 优先。省略时读取 `TILELANG_DEFAULT_TARGET`，缺省为 AscendC。使用 `make_backend(GraphConfig(...))` 时，配置对象已捕获其默认值，调用时传入的同名选项仍可覆盖。
+
+预检根据 TileLang 解析出的代码生成模块和编译能力确定所需的注册函数。下表中的 `<module>` 取上表的代码生成模块名。
+
+| 调用路径 | 所需函数 |
+| --- | --- |
+| 运行内核，TileLang 选定的执行适配器声明 `enable_device_compile=True` | `target.build.tilelang_<module>` |
+| 运行内核，适配器声明 `enable_device_compile=False` | `target.build.tilelang_<module>_without_compile` |
+| 仅通过 `lower_for_source` 生成源码 | `target.build.tilelang_<module>_without_compile` |
+
+TileLang 自动选择执行适配器，实际选择见[分区报告](#partition-report)。
 
 ---
 
@@ -531,7 +538,7 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 | 场景 | 默认行为 | `strict=True` |
 | --- | --- | --- |
-| 目标或执行后端无法解析 | 预检报错 | 同左 |
+| 无法解析目标、目标不受支持或缺少相应的代码生成函数 | 预检报错 | 同左 |
 | 保守策略发现不安全副作用，或任一策略找不到支持的分区 | 整图交回 Torch | 抛出异常 |
 | 计划中的原生节点，图中还有可编译分区 | 按原图执行原生节点 | 同左 |
 | 所选基线分区无法构建或数值校验不符 | 该分区执行原 FX 并记录原因 | 抛出异常 |
@@ -618,6 +625,6 @@ python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --s
 | Relax | TVM 的图级 IR |
 | PrimFunc / call_tir | 可调度 TIR 函数及其图级调用 |
 | SIMT_VF | Ascend 向量/SIMT 执行域 |
-| tvm_ffi / pto | 两种 kernel 执行适配后端 |
+| 执行适配器 | TileLang 根据编译目标自动选择的内核调用实现 |
 | epilogue | GEMM 输出后处理（bias/relu/cast） |
 | fallback | 编译失败时回到 PyTorch eager |

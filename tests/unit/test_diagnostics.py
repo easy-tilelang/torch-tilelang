@@ -37,6 +37,8 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy)
         x = torch.randn(size)
         torch.testing.assert_close(run(x), gm(x))
     root, data = _load(run)
+    assert data["config"]["target"]
+    assert "execution_backend" not in data["config"]
     assert len(data["partitions"]) == 2
     assert data["native_nodes"][0]["name"] == "sin" and data["native_nodes"][0]["reason"]
     calls = []

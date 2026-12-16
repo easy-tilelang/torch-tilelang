@@ -220,7 +220,7 @@ def test_complete_pto_workflow_uses_pto_for_soak_and_six_benchmarks(driver):
     for _, argv, directory in calls[3:]:
         assert directory.name == "pto"
         assert argv[argv.index("--target") + 1] == "pto"
-        assert argv[argv.index("--execution-backend") + 1] == "pto"
+        assert argv.count("pto") == 1
     soak = calls[3][1]
     assert soak[soak.index("--seconds") + 1] == "1800"
     assert soak[soak.index("--min-calls") + 1] == "10000"
@@ -259,18 +259,24 @@ def soak_result(tmp_path):
     for model in ("elementwise", "softmax", "rmsnorm", "gemm"):
         for dtype in ("float16", "bfloat16", "float32"):
             cases.append({"name": f"{model}_torch.{dtype}", "calls_including_warmup": 1010, "partitions": [{
-                "compiled": True, "fallback_calls": 0, "compiled_calls": 1010, "target_backend": "pto", "execution_backend": "pto",
+                "compiled": True, "kernel_count": 1, "fallback_calls": 0, "compiled_calls": 1010, "target_backend": "pto",
             }]})
-    data = {"status": "passed", "target_backend": "pto", "execution_backend": "pto", "calls": 12000,
+    data = {"status": "passed", "target_backend": "pto", "calls": 12000,
             "elapsed_seconds": 1800, "cases": cases, "memory_samples": [{"allocated_bytes": 128}, {"allocated_bytes": 128}]}
     return tmp_path / "soak.json", data
 
 
-@pytest.mark.parametrize("fault", [None, "backend", "fallback", "count", "memory", "duration", "cases", "warmup", "status"])
+@pytest.mark.parametrize("fault", [
+    None, "backend", "partition", "no_kernel", "fallback", "count", "memory", "duration", "cases", "warmup", "status",
+])
 def test_soak_artifact_requires_real_backend_full_coverage_and_bounded_memory(soak_result, fault):
     path, data = soak_result
     if fault == "backend":
-        data["cases"][0]["partitions"][0]["execution_backend"] = "tvm_ffi"
+        data["target_backend"] = "ascend"
+    elif fault == "partition":
+        data["cases"][0]["partitions"][0]["target_backend"] = "ascend"
+    elif fault == "no_kernel":
+        data["cases"][0]["partitions"][0]["kernel_count"] = 0
     elif fault == "fallback":
         data["cases"][0]["partitions"][0]["fallback_calls"] = 1
     elif fault == "count":
@@ -288,23 +294,23 @@ def test_soak_artifact_requires_real_backend_full_coverage_and_bounded_memory(so
     path.write_text(json.dumps(data))
     if fault:
         with pytest.raises(AssertionError):
-            verify_npu.validate_soak(path, "pto", "pto", 1800, 10000)
+            verify_npu.validate_soak(path, "pto", 1800, 10000)
     else:
-        assert verify_npu.validate_soak(path, "pto", "pto", 1800, 10000)["soak"]["long_soak_accepted"]
+        assert verify_npu.validate_soak(path, "pto", 1800, 10000)["soak"]["long_soak_accepted"]
 
 
 def test_short_soak_is_not_accepted_as_thirty_minutes(soak_result):
     path, data = soak_result
     data["elapsed_seconds"] = 5
     path.write_text(json.dumps(data))
-    result = verify_npu.validate_soak(path, "pto", "pto", 5, 100)
+    result = verify_npu.validate_soak(path, "pto", 5, 100)
     assert result["acceptance_passed"] and not result["soak"]["long_soak_accepted"]
 
 
 def test_missing_soak_artifact_fails_even_when_command_exits_zero(tmp_path, monkeypatch):
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
     result = run_command(tmp_path, "soak", [sys.executable, "-c", "pass"],
-                         validator=lambda: verify_npu.validate_soak(tmp_path / "missing.json", "pto", "pto", 1800, 10000))
+                         validator=lambda: verify_npu.validate_soak(tmp_path / "missing.json", "pto", 1800, 10000))
     assert result["exit_code"] == 0 and not result["acceptance_passed"]
 
 
@@ -327,20 +333,23 @@ def test_benchmark_device_interference_invalidates_command(tmp_path, monkeypatch
     assert sentinel.exists() == (when == "after")
 
 
-
-@pytest.mark.parametrize("fault", [None, "adapter", "fallback", "empty", "numeric"])
+@pytest.mark.parametrize("fault", [None, "target", "partition", "no_launch", "fallback", "empty", "numeric"])
 def test_benchmark_artifact_requires_pto_kernels_and_actual_execution(tmp_path, fault):
     import copy
 
-    kernel = {"target_backend": "pto", "execution_backend": "pto", "adapter": "PTOKernelAdapter"}
-    variant = {"correct": True, "kernels": {"main": kernel}}
+    kernel = {"target_backend": "pto"}
+    variant = {"correct": True, "kernel_calls": 1, "kernels": {"main": kernel}}
     data = {"torch_compile_correct": True, "variants": {name: copy.deepcopy(variant) for name in (
         "A_default_unfused", "B_candidate_tile_unfused", "C_candidate_tile_fused",
-    )}, "dynamo_partitions": [{"compiled": True, "compiled_calls": 1, "fallback_calls": 0,
-                              "target_backend": "pto", "execution_backend": "pto"}]}
+    )}, "dynamo_partitions": [{"compiled": True, "kernel_count": 1, "compiled_calls": 1, "fallback_calls": 0,
+                              "target_backend": "pto"}]}
     data["variants"]["Torch_NPU_eager"] = {"correct": True}
-    if fault == "adapter":
-        data["variants"]["C_candidate_tile_fused"]["kernels"]["main"]["adapter"] = "TVMFFIKernelAdapter"
+    if fault == "target":
+        data["variants"]["C_candidate_tile_fused"]["kernels"]["main"]["target_backend"] = "ascend"
+    elif fault == "partition":
+        data["dynamo_partitions"][0]["target_backend"] = "ascend"
+    elif fault == "no_launch":
+        data["variants"]["C_candidate_tile_fused"]["kernel_calls"] = 0
     elif fault == "fallback":
         data["dynamo_partitions"][0]["fallback_calls"] = 1
     elif fault == "empty":
@@ -351,9 +360,9 @@ def test_benchmark_artifact_requires_pto_kernels_and_actual_execution(tmp_path, 
     path.write_text(json.dumps(data))
     if fault:
         with pytest.raises(AssertionError):
-            verify_npu.validate_benchmark(path, "pto", "pto")
+            verify_npu.validate_benchmark(path, "pto")
     else:
-        assert verify_npu.validate_benchmark(path, "pto", "pto")["acceptance_passed"]
+        assert verify_npu.validate_benchmark(path, "pto")["acceptance_passed"]
 
 
 def test_benchmark_failure_stops_sampling_and_rejects_stale_summary(driver):
@@ -378,14 +387,14 @@ def test_soak_case_checks_resolved_backend_and_memory():
     from scripts import npu_soak
     from torch_tilelang.backend import GraphReport, PartitionReport
 
-    partition = PartitionReport("main", compiled=True, compiled_calls=11, target_backend="pto", execution_backend="pto")
+    partition = PartitionReport("main", compiled=True, kernel_count=1, compiled_calls=11, target_backend="pto")
     case = {"name": "elementwise", "calls": 11, "reports": [GraphReport(partitions=[partition])]}
-    assert npu_soak.validate_case(case, "pto", "pto")["calls_including_warmup"] == 11
+    assert npu_soak.validate_case(case, "pto")["calls_including_warmup"] == 11
     with pytest.raises(AssertionError, match="consistently"):
-        npu_soak.validate_case(case, "ascend", "tvm_ffi")
+        npu_soak.validate_case(case, "ascend")
     partition.fallback_calls = 1
     with pytest.raises(AssertionError, match="consistently"):
-        npu_soak.validate_case(case, "pto", "pto")
+        npu_soak.validate_case(case, "pto")
     npu_soak.validate_memory_samples([{"allocated_bytes": 0}, {"allocated_bytes": 1024 * 1024}])
     with pytest.raises(AssertionError, match="grew"):
         npu_soak.validate_memory_samples([{"allocated_bytes": 0}, {"allocated_bytes": 1024 * 1024 + 1}])

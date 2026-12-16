@@ -5,18 +5,19 @@ import torch
 
 import tilelang.testing
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _BACKENDS, _capture_backend, _config
+from tests.ascend._targets import runtime_targets
+from tests.ascend.test_backend import _capture_backend, _config
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_last_bag_follows_live_ascend_offsets(target, execution, policy):
+def test_last_bag_follows_live_ascend_offsets(target, policy):
     def model(i, o, w):
         return torch.nn.functional.embedding_bag(i, w, o, mode="sum", include_last_offset=True)
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, execution, partition_policy=policy))
+    backend, reports = _capture_backend(_config(target, partition_policy=policy))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     i = torch.arange(4, device="npu")
     o = torch.tensor([0, 2, 4], device="npu")
@@ -38,7 +39,7 @@ def test_aten_primary_with_keyword_last_offset_uses_one_kernel(policy, fusion):
         return torch.ops.aten.embedding_bag.default(w, i, o, include_last_offset=True)[0]
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy=policy, fusion=fusion))
+    backend, reports = _capture_backend(_config("ascend", partition_policy=policy, fusion=fusion))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     w = torch.randn(16, 16, device="npu")
     i = torch.tensor([0, 15, 3, 3], device="npu")
@@ -94,7 +95,7 @@ def test_embedding_bag_rounds_only_after_accumulation(dtype, length):
         torch.ones(1, 16, dtype=dtype, device="npu"),
         torch.tensor([0], device="npu"),
     )
-    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(model), args), _config("ascend", "tvm_ffi"))
+    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(model), args), _config("ascend"))
     assert runner.kernel_count == 1
     torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
 
@@ -114,7 +115,7 @@ def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
     tables = [torch.randint(-4, 5, (8, dim), device="npu").to(dtype) for dim in (12, 7)]
     args = (ids, offsets, *tables)
     mod = fx_to_relax(gm, args, fuse_bags=True)
-    runner = build_runner(mod, _config("ascend", "tvm_ffi", vector_width=4))
+    runner = build_runner(mod, _config("ascend", vector_width=4))
     # Only FP32 is eligible for grouping in the FX importer. Low precision
     # must still execute both original calls when vector width is requested.
     assert runner.kernel_count == (1 if dtype == torch.float32 else 2)

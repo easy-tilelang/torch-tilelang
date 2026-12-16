@@ -136,7 +136,7 @@ with torch.inference_mode():
 | [profile3](evidence/profile3.log) | 38.78459 | 16.04979 | 2.417× | 0.5076 | 1.2699 |
 | [off3](evidence/off3.log) | 39.30915 | 29.93550 | 1.313× | 0.5109 | 1.5828 |
 
-- **环境**　Ascend950DT_9574，`npu:0`，FP32，Python 3.12.15，PyTorch 2.12.0+cpu，torch_npu 2.12.0.post2，TileLang 0.1.16+gitc61f2b13，AscendC / tvm_ffi。使用 cjuv312，本地 TileLang 的 `torch_bench.py` 存在跳过不支持的 L2 flush 的修改。主测试直接用 torch_npu Profiler，分项实验用 MSPTI，均未调用该计时路径。
+- **环境**　Ascend950DT_9574，`npu:0`，FP32，Python 3.12.15，PyTorch 2.12.0+cpu，torch_npu 2.12.0.post2，TileLang 0.1.16+gitc61f2b13，编译目标为 AscendC。使用 cjuv312，本地 TileLang 的 `torch_bench.py` 存在跳过不支持的 L2 flush 的修改。主测试直接用 torch_npu Profiler，分项实验用 MSPTI，均未调用该计时路径。
 - **版本**　torch-tilelang [feat/support_extend @ 8f61b00](https://github.com/easy-tilelang/torch-tilelang/commit/8f61b00e2c49a819338290ea45f24c655ec51138)，从 Git 导出的该版本源码加载。learn-lab 提交 `dd33b512ea96c6178d607e4d2cf63159bbc06b92`，脚本为 `topics/01_ai/02_network/01_dlrm/run_inference.py`。[版本、脚本 SHA-256 和未舍入结果](evidence/summary.json)
 - **正确性**　脚本使用种子 0，每个主进程在首次编译后校验，容差 `rtol=1e-4, atol=1e-5`，六次最大绝对误差均为 `5.96046e-08`。另保留同一模型、权重和输入缓冲区，依次写入 10 批新数据，交替使用等长及含空袋的变长偏移。共调用同一分区 11 次，零回退，新批次最大绝对误差 `8.94070e-08`。这些测试衡量输出数值一致性，不代表真实推荐数据集的 AUC。
 - **时长口径**　Host 计时先预热 10 批，交替顺序执行 5 轮 × 100 批，在每轮两端同步。Device 另行采集，每次汇总 Ascend Hardware 上 `Task Type` 以 `KERNEL` 开头的完整时长事件，除以 100。排除启动间隙、主机调度和首次编译。包含编译及选优的 profile 首次调用约 3.78–3.90 秒，可能命中已有 JIT 缓存。

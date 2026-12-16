@@ -10,7 +10,8 @@ import tilelang.testing
 from torch_tilelang import GraphConfig, build_runner, fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
 
-from tests.ascend.test_backend import _BACKENDS, _capture_backend, _capture_kernels, _config
+from tests.ascend._targets import runtime_targets
+from tests.ascend.test_backend import _capture_backend, _capture_kernels, _config
 
 
 def _mm(x, weight):
@@ -35,15 +36,15 @@ def _fractal_nz_weight(weight):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
-def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target, execution_backend):
+def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target):
     import torch_npu
 
     x, weight = matrix_inputs
     packed = _fractal_nz_weight(weight)
     torch._dynamo.reset()
-    backend, reports = _capture_backend(GraphConfig(target=target, execution_backend=execution_backend, partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target=target, partition_policy=policy))
     compiled = torch.compile(_mm, backend=backend, fullgraph=True, dynamic=False)
 
     expected = torch.mm(x, weight)
@@ -61,9 +62,9 @@ def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target, ex
 
 @tilelang.testing.requires_ascend
 @pytest.mark.skipif(not hasattr(torch._C._autograd, "_get_data_attr"), reason="Requires Dynamo's Tensor.data accessor")
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("packed_weight", [False, True], ids=["nd", "fractal_nz"])
-def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weight, target, execution_backend):
+def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weight, target):
     class Projection(torch.nn.Module):
         def __init__(self, weight):
             super().__init__()
@@ -75,7 +76,7 @@ def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weigh
     x, weight = matrix_inputs
     model = Projection(_fractal_nz_weight(weight) if packed_weight else weight)
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy="ordered"))
+    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     for activation in (x, -x):
@@ -97,29 +98,29 @@ def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weigh
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, target, execution_backend):
+@runtime_targets
+def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, target):
     x, weight = matrix_inputs
     packed = _fractal_nz_weight(weight)
     gm = torch.fx.symbolic_trace(_mm)
     with pytest.raises(UnsupportedGraphError, match="linear NPU storage"):
         fx_to_relax(gm, (x, packed))
-    runner = build_runner(fx_to_relax(gm, (x, weight)), _config(target, execution_backend))
+    runner = build_runner(fx_to_relax(gm, (x, weight)), _config(target))
     with pytest.raises(ValueError, match="layout"):
         runner(x, packed)
     torch.testing.assert_close(runner(x, weight), torch.mm(x, weight))
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("fusion", ["off", "profile"])
-def test_cache_hit_queries_physical_format_once_per_tensor(target, execution_backend, fusion, kernel_count_timer):
+def test_cache_hit_queries_physical_format_once_per_tensor(target, fusion, kernel_count_timer):
     import torch_npu
 
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)
-    backend, reports = _capture_backend(_config(target, execution_backend, fusion=fusion))
+    backend, reports = _capture_backend(_config(target, fusion=fusion))
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
     for inputs in ((x, y), (x, x), (x, y)):
@@ -149,7 +150,7 @@ def test_npu_format_guard_falls_back_before_subclass_dispatch():
     weight = torch.nn.Parameter(torch.ones(8, device="npu"), requires_grad=False)
     custom = weight.detach().as_subclass(CustomTensor)
     graph = torch.fx.symbolic_trace(lambda x: torch.add(x, x))
-    config = GraphConfig(target="ascend", execution_backend="tvm_ffi")
+    config = GraphConfig(target="ascend")
     backend, reports = _capture_backend(config)
     run = backend(graph, (weight,))
     for tensor in (weight, custom, weight):
@@ -165,11 +166,11 @@ def test_npu_format_guard_falls_back_before_subclass_dispatch():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_slices_reuse_runner_within_alignment_class(target, execution_backend, monkeypatch):
+@runtime_targets
+def test_slices_reuse_runner_within_alignment_class(target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, execution_backend))
+    backend, reports = _capture_backend(_config(target))
     compiled = torch.compile(torch.add, backend=backend, fullgraph=True, dynamic=False)
     base = torch.arange(160, dtype=torch.float16, device="npu")
     bias = torch.ones(128, dtype=base.dtype, device=base.device)

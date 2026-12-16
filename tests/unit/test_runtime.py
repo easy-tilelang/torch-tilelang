@@ -84,21 +84,18 @@ def _require_native_ascend(config=None):
 
 
 @pytest.mark.parametrize(
-    ("target", "execution", "target_backend", "execution_backend"),
+    ("target", "expected_module"),
     [
-        (GraphConfig().target, "auto", "ascend", "tvm_ffi"),
-        ("ascend", "auto", "ascend", "tvm_ffi"),
-        ("ascend", "tvm_ffi", "ascend", "tvm_ffi"),
-        ("pto", "auto", "pto", "pto"),
-        ("pto", "pto", "pto", "pto"),
-        (GraphConfig().target, "pto", "pto", "pto"),
-        ('{"kind": "ascend", "keys": ["pto", "ascend"], "mcpu": "dav-3510"}', "auto", "pto", "pto"),
+        ("ascendc", "ascend"),
+        ("ascend", "ascend"),
+        ("pto", "pto"),
+        ('{"kind": "ascend", "keys": ["pto", "ascend"], "mcpu": "dav-3510"}', "pto"),
     ],
 )
-def test_backend_resolves_target_and_execution_together(monkeypatch, target, execution, target_backend, execution_backend):
+def test_backend_preserves_resolved_target(monkeypatch, target, expected_module):
     from torch_tilelang.runtime import _resolve_graph_context
 
-    config = GraphConfig(target=target, execution_backend=execution, tile_size=256)
+    config = GraphConfig(target=target, tile_size=256)
     seen = []
 
     def compile_kernel(func, normalized):
@@ -114,28 +111,27 @@ def test_backend_resolves_target_and_execution_together(monkeypatch, target, exe
     torch.testing.assert_close(run(x, y), gm(x, y))
     status = run.graph_report.partitions[0]
     assert status.compiled
-    assert status.target_backend == target_backend
-    assert status.execution_backend == execution_backend
-    assert all(item.execution_backend == execution_backend and item.tile_size == 256 for item in seen)
+    assert status.target_backend == expected_module
+    assert seen
     for item in seen:
+        assert item.tile_size == 256
         context = _resolve_graph_context(item)
         assert context.target.kind.name == "ascend"
-        assert context.module.name == target_backend
-        assert ("pto" in context.target.keys) == (target_backend == "pto")
+        assert context.module.name == expected_module
+        assert status.execution_backend == context.execution_backend.name
+        assert ("pto" in context.target.keys) == (expected_module == "pto")
     # Normalization is local to the graph; user configuration is immutable.
     assert config.target == target
-    assert config.execution_backend == execution
 
 
-def test_graph_execution_defaults_preserve_plain_ascend():
+def test_graph_execution_defaults_preserve_plain_ascend(monkeypatch):
     from torch_tilelang.runtime import _resolve_graph_context
 
+    monkeypatch.delenv("TILELANG_DEFAULT_TARGET", raising=False)
     config = GraphConfig()
     _require_native_ascend(config)
     context = _resolve_graph_context(config)
-    assert config.execution_backend == "auto"
     assert context.module.name == "ascend"
-    assert context.execution_backend.name == "tvm_ffi"
     assert context.target.attrs["mcpu"] == "dav-3510"
 
 
@@ -156,33 +152,19 @@ def test_pto_alias_is_normalized_before_constructing_a_target(monkeypatch):
     assert context.module.name == "pto"
 
 
-def test_pto_target_rejects_tvm_ffi_pairing_before_graph_compilation():
-    _require_native_ascend(GraphConfig(target="pto"))
-    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
-    config = GraphConfig(target="pto", execution_backend="tvm_ffi")
-    with pytest.raises(ValueError, match="Invalid execution backend.*tvm_ffi"):
-        make_backend(config)(gm, (torch.randn(2, 4), torch.randn(2, 4)))
-
-
-@pytest.mark.parametrize(
-    ("target", "execution", "missing_codegen", "other_target"),
-    [
-        ("ascend", "tvm_ffi", "target.build.tilelang_ascend", "pto"),
-        ("pto", "pto", "target.build.tilelang_pto_without_compile", "ascend"),
-    ],
-)
-def test_codegen_availability_checks_only_the_selected_variant(monkeypatch, target, execution, missing_codegen, other_target):
+@pytest.mark.parametrize(("target", "other_target"), [("ascend", "pto"), ("pto", "ascend")])
+def test_codegen_availability_checks_only_the_selected_variant(monkeypatch, target, other_target):
     from tilelang import tvm
     from torch_tilelang.runtime import _resolve_graph_context
 
-    config = GraphConfig(target=target, execution_backend=execution)
+    config = GraphConfig(target=target)
     other_config = GraphConfig(target=other_target)
     _require_native_ascend(config)
     _require_native_ascend(other_config)
     original = tvm.get_global_func
 
     def get_global_func(name, *args, **kwargs):
-        return None if name == missing_codegen else original(name, *args, **kwargs)
+        return None if name.startswith(f"target.build.tilelang_{target}") else original(name, *args, **kwargs)
 
     monkeypatch.setattr(tvm, "get_global_func", get_global_func)
     with pytest.raises(UnsupportedGraphError, match="requires native codegen"):
@@ -190,25 +172,23 @@ def test_codegen_availability_checks_only_the_selected_variant(monkeypatch, targ
     assert _resolve_graph_context(other_config).module.name == other_target
 
 
-@pytest.mark.parametrize(("target", "execution"), [("ascend", "tvm_ffi"), ("pto", "pto")])
-def test_native_kernel_compiler_forwards_the_selected_execution_mode(monkeypatch, target, execution):
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_native_kernel_compiler_passes_only_target_and_output_policy(monkeypatch, target):
     import tilelang
     import torch_tilelang.schedules.ascend.schedule as schedule
-    from tilelang.cache import _resolve_cache_dispatch
     from torch_tilelang.runtime import _compile_kernel
 
-    config = GraphConfig(target=target, execution_backend=execution)
-    _require_native_ascend(config)
+    config = GraphConfig(target=target)
     gm = torch.fx.symbolic_trace(lambda x, y: x + y)
     mod = fx_to_relax(gm, (torch.randn(2, 4), torch.randn(2, 4)))
     func = mod["add"].with_attr("global_symbol", "add")
     monkeypatch.setattr(schedule, "schedule_primfunc", lambda function, _config: function)
     seen = []
 
-    def compile_kernel(function, *, target, execution_backend, out_idx):
+    def compile_kernel(function, *, target, out_idx):
         assert out_idx == []
-        cache, context, _ = _resolve_cache_dispatch(target, None, execution_backend, False)
-        seen.append((function, context, cache))
+        assert target == config.target
+        seen.append(function)
         return _cpu_kernel_compiler(function, config)
 
     monkeypatch.setattr(tilelang, "compile", compile_kernel)
@@ -217,11 +197,10 @@ def test_native_kernel_compiler_forwards_the_selected_execution_mode(monkeypatch
     output = torch.empty_like(x)
     kernel(x, y, output)
     torch.testing.assert_close(output, x + y)
-    symbol = str(seen[0][0].attrs["global_symbol"])
+    (compiled,) = seen
+    symbol = str(compiled.attrs["global_symbol"])
     assert symbol.startswith("add_") and len(symbol) == len("add_") + 8
     assert str(func.attrs["global_symbol"]) == "add"
-    assert seen[0][1].module.name == target
-    assert seen[0][1].execution_backend.name == execution
 
 
 def test_graph_runner_preserves_nested_output_and_old_tensors():
@@ -521,10 +500,31 @@ def test_reduction_schedule_rejects_direct_view_read(transpose):
         build_runner(mod, kernel_compiler=schedule_primfunc)
 
 
+@pytest.mark.parametrize("actual_target", ["pto", "ascend"])
+def test_runner_checks_kernel_target_and_reports_actual_adapter(monkeypatch, actual_target):
+    runtime = importlib.import_module("torch_tilelang.runtime")
+
+    def context(target, adapter):
+        return SimpleNamespace(target=target, module=SimpleNamespace(name=target), execution_backend=SimpleNamespace(name=adapter))
+
+    monkeypatch.setattr(runtime, "_resolve_graph_context", lambda config: context("pto", "default"))
+    monkeypatch.setattr(runtime, "_compile_kernel", lambda *args: SimpleNamespace(backend_context=context(actual_target, "selected")))
+    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    mod = fx_to_relax(gm, (torch.randn(4), torch.randn(4)))
+    config = GraphConfig(target="pto")
+    if actual_target == "pto":
+        runner = build_runner(mod, config)
+        assert runner.target_backend == "pto"
+        assert runner.execution_backend == "selected"
+    else:
+        with pytest.raises(UnsupportedGraphError, match="Expected graph target 'pto', got 'ascend'"):
+            build_runner(mod, config)
+
+
 def test_only_native_runner_requires_npu_inputs(monkeypatch):
     runtime = importlib.import_module("torch_tilelang.runtime")
     context = SimpleNamespace(
-        target="ascend", module=SimpleNamespace(name="ascend"), execution_backend=SimpleNamespace(name="tvm_ffi")
+        target="ascend", module=SimpleNamespace(name="ascend"), execution_backend=SimpleNamespace(name="test")
     )
     monkeypatch.setattr(runtime, "_resolve_graph_context", lambda config: context)
 
@@ -1567,6 +1567,7 @@ def test_compile_failure_reports_eager_fallback(monkeypatch):
     status = run.graph_report.partitions[0]
     assert not status.compiled and status.kernel_count == 0
     assert status.fallback_calls == 1
+    assert status.execution_backend is None
     assert not status.kernels
     assert "unsupported schedule" in status.fallback_reason
 
@@ -1604,7 +1605,6 @@ def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
     assert "candidate compilation failed" in status.fusion_decision.reason
     assert "unsupported fused layout" in status.fusion_decision.reason
     assert status.target_backend == target
-    assert status.execution_backend == ("pto" if target == "pto" else "tvm_ffi")
 
 
 def test_runtime_failure_is_not_retried_in_torch(monkeypatch):
@@ -1669,8 +1669,6 @@ def test_strict_backend_requires_an_ascend_partition(policy):
         {"benchmark_repeats": 2},
         {"min_speedup": float("nan")},
         {"benchmark_backend": "wall"},
-        {"execution_backend": "cython"},
-        {"execution_backend": "nvrtc"},
     ],
 )
 def test_invalid_graph_options_fail_early(options):
@@ -2569,11 +2567,11 @@ def test_kernel_id_ignores_symbol_but_tracks_compilation_context():
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     func = fx_to_relax(gm, (torch.randn(2, 4),))["relu"]
 
-    def digest(symbol, target="ascend", execution="tvm_ffi"):
-        config = GraphConfig(target=target, execution_backend=execution)
+    def digest(symbol, target="ascend"):
+        config = GraphConfig(target=target)
         named = named_primfunc(func.with_attr("global_symbol", symbol), config)
         return str(named.attrs["global_symbol"]).removeprefix(symbol + "_")
 
     original = digest("relu")
     assert original == digest("other")
-    assert original != digest("relu", target="pto", execution="pto")
+    assert original != digest("relu", target="pto")

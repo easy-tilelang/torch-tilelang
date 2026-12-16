@@ -28,8 +28,8 @@ def supports_cube_tiles(m: int, n: int, k: int) -> bool:
     return tvm.get_global_func("tl.transform.AscendInsertOOBPadding", allow_missing=True) is not None
 
 
-def resolve_graph_context(config: GraphConfig):
-    """Validate the existing AscendC/PTO pair without probing the NPU."""
+def resolve_graph_context(config: GraphConfig, *, source_only: bool = False):
+    """Validate the target and the device codegen entry point used by TileLang."""
     from tilelang.backend import create_backend_context
 
     target = config.target.strip()
@@ -37,26 +37,15 @@ def resolve_graph_context(config: GraphConfig):
     if kind not in ("ascend", "asc", "ascendc", "pto", "auto"):
         raise UnsupportedGraphError(f"Unsupported TileLang graph target {kind!r}; supported targets are 'ascendc' and 'pto'")
     if target == "ascendc":
-        if config.execution_backend == "pto":
-            raise ValueError("The 'ascendc' target requires 'tvm_ffi' or 'auto' execution")
         target = DEFAULT_ASCEND_TARGET
     if "ascend" not in Target.list_kinds() or tvm.get_global_func("tl.TargetIsAscend", allow_missing=True) is None:
         raise UnsupportedGraphError("Ascend graph compilation is unavailable in this TileLang build; rebuild with USE_ASCEND=ON")
-    context = create_backend_context(target, execution_backend=config.execution_backend)
-    if context.module.name == "pto":
-        if config.execution_backend == "tvm_ffi":
-            raise ValueError("Invalid execution backend 'tvm_ffi' for a PTO graph target; use 'pto' or 'auto'")
-        if config.execution_backend == "auto" and context.execution_backend.name != "pto":
-            # TileLang may prefer TVM-FFI for this codegen variant. Graph
-            # execution requires its PTO adapter; resolve that pair explicitly
-            # without changing TileLang's process-wide backend registry.
-            context = create_backend_context(target, execution_backend="pto")
-    codegen = {
-        ("ascend", "tvm_ffi"): "target.build.tilelang_ascend",
-        ("pto", "pto"): "target.build.tilelang_pto_without_compile",
-    }.get((context.module.name, context.execution_backend.name))
-    if context.target.kind.name != "ascend" or codegen is None:
-        raise UnsupportedGraphError("The graph backend supports AscendC with tvm_ffi or PTO with pto execution")
+    context = create_backend_context(target)
+    if context.target.kind.name != "ascend" or context.module.name not in ("ascend", "pto"):
+        raise UnsupportedGraphError(f"Unsupported resolved TileLang graph target {context.target} ({context.module.name})")
+    codegen = f"target.build.tilelang_{context.module.name}"
+    if source_only or not context.execution_backend.enable_device_compile:
+        codegen += "_without_compile"
     if tvm.get_global_func(codegen, allow_missing=True) is None:
         raise UnsupportedGraphError(
             f"Graph backend {context.module.name!r} requires native codegen {codegen!r}; rebuild TileLang with USE_ASCEND=ON"
@@ -65,8 +54,8 @@ def resolve_graph_context(config: GraphConfig):
 
 
 def resolved_config(config: GraphConfig, context) -> GraphConfig:
-    """Freeze a preflight choice into the graph's immutable options."""
-    return replace(config, target=str(context.target), execution_backend=context.execution_backend.name)
+    """Keep the normalized target for later partition and kernel compilation."""
+    return replace(config, target=str(context.target))
 
 
 @dataclass(frozen=True)
@@ -84,7 +73,7 @@ def named_primfunc(func, config: GraphConfig):
     semantic = str(func.attrs.get("global_symbol", "main")) if func.attrs is not None else "main"
     # Keep the symbol itself out of the digest. TileLang retains its full cache key.
     ir = func.without_attr("global_symbol").script(show_meta=True)
-    payload = json.dumps([config.target, config.execution_backend, ir], separators=(",", ":"))
+    payload = json.dumps([config.target, ir], separators=(",", ":"))
     kernel_id = sha256(payload.encode()).hexdigest()[:8]
     return func.with_attr("global_symbol", f"{semantic}_{kernel_id}")
 
@@ -107,11 +96,11 @@ def describe_kernel(kernel) -> KernelReport | None:
 def compile_kernel(func, config: GraphConfig):
     """Compile a scheduled PrimFunc with caller-owned output buffers."""
     func = named_primfunc(func, config)
-    return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])
+    return tilelang.compile(func, target=config.target, out_idx=[])
 
 
 def lower_for_source(func, config: GraphConfig):
     """Generate source using the same target variant as graph execution."""
-    context = resolve_graph_context(config)
+    context = resolve_graph_context(config, source_only=True)
     with context.target:
         return tilelang.lower(func, target=context.target)

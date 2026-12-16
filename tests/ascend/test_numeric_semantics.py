@@ -6,51 +6,52 @@ import torch
 import tilelang.testing
 from torch_tilelang import build_runner, fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
-from tests.ascend.test_backend import _BACKENDS, _assert_exact_values, _capture_backend, _config
+from tests.ascend._targets import runtime_targets
+from tests.ascend.test_backend import _assert_exact_values, _capture_backend, _config
 
 
-def _check_fused_fp32(fn, inputs, target, execution_backend):
+def _check_fused_fp32(fn, inputs, target):
     # Exercise the single-kernel candidate even if timing would select the baseline.
     gm = torch.fx.symbolic_trace(fn)
     warm = tuple(torch.ones_like(x) for x in inputs)
     mod = make_fusion_candidate(fx_to_relax(gm, warm))
-    runner = build_runner(mod, _config(target, execution_backend))
+    runner = build_runner(mod, _config(target))
     assert runner.kernel_count == 1
     validate_runner(runner, gm, warm)
     _assert_exact_values(runner(*inputs), gm(*inputs))
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("fn,size", [
     pytest.param(lambda x, y: (x + y) - y, 8, id="rounded-sum"),
     pytest.param(lambda x, y: y - (x + y), 7, id="rounded-subtrahend"),
     pytest.param(lambda x, y: x * y - x * y, 8, id="nonfinite-difference"),
 ])
-def test_fused_fp32_subtraction_after_warmup(fn, size, target, execution_backend):
+def test_fused_fp32_subtraction_after_warmup(fn, size, target):
     values = [2**25, -(2**25), float("inf"), -float("inf"), float("nan"), 1, 2, 3]
     y = torch.tensor(values[:size], dtype=torch.float32, device="npu")
-    _check_fused_fp32(fn, (torch.ones_like(y), y), target, execution_backend)
+    _check_fused_fp32(fn, (torch.ones_like(y), y), target)
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("fn,offset", [
     pytest.param(lambda x, y, z: (x * y + z).sqrt(), -1, id="multiply-add"),
     pytest.param(lambda x, y, z: z - x * y, 1, id="subtract-product"),
 ])
-def test_fused_fp32_product_rounds_before_addition(fn, offset, target, execution_backend):
+def test_fused_fp32_product_rounds_before_addition(fn, offset, target):
     # The unrounded product is 1 - 2**-46, which rounds to exactly 1 in FP32.
     delta = 2**-23
     inputs = tuple(torch.full((8,), v, dtype=torch.float32, device="npu") for v in (1 + delta, 1 - delta, offset))
-    _check_fused_fp32(fn, inputs, target, execution_backend)
+    _check_fused_fp32(fn, inputs, target)
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("policy", ["conservative", "ordered"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_zero_dimensional_tensor_keeps_eager_rounding(target, execution_backend, policy, dtype):
+def test_zero_dimensional_tensor_keeps_eager_rounding(target, policy, dtype):
     def model(x, scale):
         return (
             (x + scale).float() - x.float(),
@@ -64,7 +65,7 @@ def test_zero_dimensional_tensor_keeps_eager_rounding(target, execution_backend,
         )
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, execution_backend, partition_policy=policy))
+    backend, reports = _capture_backend(_config(target, partition_policy=policy))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     x = torch.ones(16, dtype=dtype, device="npu")
     s = torch.ones((), dtype=torch.float32, device="npu")
@@ -80,12 +81,12 @@ def test_zero_dimensional_tensor_keeps_eager_rounding(target, execution_backend,
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("sample_device", ["cpu", "meta"])
-def test_offline_mixed_scalar_rounding_runs_on_npu(target, execution_backend, sample_device):
+def test_offline_mixed_scalar_rounding_runs_on_npu(target, sample_device):
     gm = torch.fx.symbolic_trace(lambda x, s: x + s)
     examples = (torch.ones((5, 7), dtype=torch.float16, device=sample_device).t(), torch.ones((), device=sample_device))
-    runner = build_runner(fx_to_relax(gm, examples), _config(target, execution_backend))
+    runner = build_runner(fx_to_relax(gm, examples), _config(target))
     x = torch.full((5, 7), -65504, dtype=torch.float16, device="npu").t()
     scalar = torch.tensor(65536.0, device="npu")
     expected = gm(x, scalar)
@@ -94,11 +95,11 @@ def test_offline_mixed_scalar_rounding_runs_on_npu(target, execution_backend, sa
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_relu_preserves_ascend_signed_zero_after_warmup(target, execution_backend, dtype):
+def test_relu_preserves_ascend_signed_zero_after_warmup(target, dtype):
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, execution_backend))
+    backend, reports = _capture_backend(_config(target))
     compiled = torch.compile(torch.relu, backend=backend, fullgraph=True, dynamic=False)
     values = torch.tensor([-0.0, 0.0, -1.0, 1.0, float("nan"), -float("inf"), float("inf")], dtype=dtype, device="npu")
     for x in (torch.ones_like(values), values):
@@ -108,14 +109,14 @@ def test_relu_preserves_ascend_signed_zero_after_warmup(target, execution_backen
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
-def test_fused_gemm_relu_keeps_its_scalar_predicate(target, execution_backend):
+@runtime_targets
+def test_fused_gemm_relu_keeps_its_scalar_predicate(target):
     model = torch.fx.symbolic_trace(lambda x, w, b: torch.relu(x @ w + b))
     x = torch.eye(32, dtype=torch.bfloat16, device="npu")
     bias = torch.tensor([1, -1, 0, -0.0, float("nan"), float("inf"), -float("inf"), 0] * 4, dtype=x.dtype, device="npu")
     inputs = (x, -x, bias)
     mod = make_fusion_candidate(fx_to_relax(model, inputs))
-    runner = build_runner(mod, _config(target, execution_backend))
+    runner = build_runner(mod, _config(target))
     kernel, = runner.kernels.values()
     assert kernel.prim_func.attrs["tl.graph_schedule"] == "gemm_epilogue"
     _assert_exact_values(runner(*inputs), model(*inputs))

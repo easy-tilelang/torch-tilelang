@@ -149,7 +149,7 @@ def test_grouped_bag_marker_checks_every_result():
 def test_profile_preserves_relu_after_positive_warmup(producer, kernel_count_timer):
     torch._dynamo.reset()
     model, inputs = _activation_case(producer, torch.relu, "npu")
-    backend, reports = _capture_backend(_config("ascend", "tvm_ffi", partition_policy="ordered", fusion="profile"))
+    backend, reports = _capture_backend(_config("ascend", partition_policy="ordered", fusion="profile"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*inputs), model(*inputs))
