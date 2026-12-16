@@ -30,8 +30,7 @@ def test_plain_candidates_must_preserve_storage_before_timing(reference, wrong, 
     torch.testing.assert_close(wrong(*args), reference(*args))
     with pytest.raises(GraphValidationError, match=reason):
         validate_runner(wrong, reference, args)
-    result = select_fusion(reference, wrong, args, GraphConfig(),
-                           benchmark=lambda *_: pytest.fail("Invalid candidate reached measurement"))
+    result = select_fusion(reference, wrong, args)
     assert result.runner is reference and reason in result.fusion_decision.reason
 
 
@@ -48,16 +47,14 @@ def test_correct_overlapping_views_are_checked_before_snapshot():
         validate_runner(lambda x, y: y, lambda x, y: x, (base[1:5], other[1:5]))
 
 
-@pytest.mark.parametrize("strict", [False, True])
-def test_bad_baseline_never_exposes_input_or_repeats_native_write(monkeypatch, strict):
+def test_bad_baseline_never_exposes_input_or_repeats_native_write(monkeypatch):
     def model(x):
         x.add_(1)
         return torch.relu(x)
 
     x = torch.zeros(4)
-    expected_input = x.clone()
     gm = _trace_ordered(model, x)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=strict))(gm, (x,))
+    run = _cpu_backend(monkeypatch)(gm, (x,))
     calls = []
 
     def wrong(self, arg):
@@ -66,21 +63,10 @@ def test_bad_baseline_never_exposes_input_or_repeats_native_write(monkeypatch, s
 
     monkeypatch.setattr(TorchGraphRunner, "__call__", wrong)
     part, = run.graph_report.partitions
-    if strict:
-        with pytest.raises(GraphValidationError, match="aliasing"):
-            run(x)
-        assert torch.equal(x, torch.ones_like(x)) and part.fallback_calls == part.compiled_calls == 0
-        return
-    for value in (0.0, -3.0):
-        x.fill_(value)
-        expected_input.fill_(value)
-        expected = gm(expected_input)
-        actual = run(x)
-        torch.testing.assert_close(actual, expected, check_stride=True)
-        actual.add_(10)
-        torch.testing.assert_close(x, expected_input)
+    with pytest.raises(GraphValidationError, match="aliasing"):
+        run(x)
     assert len(calls) == 1
-    assert part.compiled_calls == 0 and part.fallback_calls == 2 and "aliasing" in part.fallback_reason
+    assert torch.equal(x, torch.ones_like(x)) and part.fallback_calls == part.compiled_calls == 0
 
 
 def test_cache_hit_revalidates_aliasing_before_measurement(monkeypatch):

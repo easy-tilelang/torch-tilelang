@@ -11,35 +11,6 @@ from torch_tilelang.compat import tilelang as graph_tilelang
 from torch_tilelang.errors import MeasurementUnavailableError, UnsupportedGraphError
 
 
-def test_typed_profile_unavailability_is_translated(monkeypatch):
-    errors = pytest.importorskip("tilelang.profiler.errors")
-
-    def unavailable(*args, **kwargs):
-        raise errors.ProfileUnavailableError("no kernel samples")
-
-    monkeypatch.setattr(profiler, "do_bench", unavailable)
-    with pytest.raises(MeasurementUnavailableError, match="no kernel samples"):
-        profiler.measure(lambda: None, (), torch.device("cpu"), "wall")
-
-
-def test_profiler_keeps_the_original_execution_error(monkeypatch):
-    failure = RuntimeError("device execution failed")
-
-    def broken(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(profiler, "do_bench", broken)
-    with pytest.raises(RuntimeError) as result:
-        profiler.measure(lambda: None, (), torch.device("cpu"), "wall")
-    assert result.value is failure
-
-
-def test_msprof_without_typed_errors_is_unavailable(monkeypatch):
-    monkeypatch.setattr(profiler, "ProfileUnavailableError", None)
-    with pytest.raises(MeasurementUnavailableError, match="typed profile errors are unsupported"):
-        profiler.measure(lambda: None, (), torch.device("cpu"), "msprof")
-
-
 @pytest.mark.parametrize(
     "device_compile,source_only,expected_codegen",
     [
@@ -162,13 +133,12 @@ def fake_capture(monkeypatch):
     from contextlib import nullcontext
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), synchronize=lambda: None), raising=False)
-    monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "auto")
 
     def runner():
         pass
 
     runner.kernel_count = 1
-    return (runner, runner), (), torch.device("cpu"), 3
+    return (runner, runner), (), SimpleNamespace(type="npu"), 3
 
 
 @pytest.mark.parametrize("status", [0, 1, 2])
@@ -198,14 +168,10 @@ def test_short_capture_requires_clear_win(fake_capture, monkeypatch, clear, expe
     assert calls == expected
 
 
-def test_explicit_timer_modes(fake_capture, monkeypatch):
+def test_missing_mspti_uses_npu_trace(fake_capture, monkeypatch):
     def unavailable():
         raise MeasurementUnavailableError("missing optional package")
 
     monkeypatch.setattr(profiler, "_monitor", unavailable)
     monkeypatch.setattr(profiler, "_measure_trace", lambda *a: "trace")
-    monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "mspti")
-    with pytest.raises(MeasurementUnavailableError, match="missing optional"):
-        profiler.measure_kernel_plans(*fake_capture)
-    monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "trace")
     assert profiler.measure_kernel_plans(*fake_capture) == "trace"

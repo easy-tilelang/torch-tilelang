@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.backend import _materialize_embedding_bag_outputs
 from torch_tilelang.fusion import kernel_count, validate_runner
 from torch_tilelang.fx_ops import embedding_bag_sum
@@ -142,11 +142,10 @@ def test_opaque_function_named_embedding_bag_is_not_a_known_target():
     _assert_native(torch.fx.GraphModule({}, graph), _inputs())
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_backend_preserves_aten_keyword_mean(monkeypatch, policy):
+def test_backend_preserves_aten_keyword_mean(monkeypatch):
     args = _inputs()
     gm = _trace(lambda w, i, o: aten.embedding_bag.default(w, i, o, mode=1)[0], args)
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, fusion="profile"))
+    backend = _cpu_backend(monkeypatch)
     run = backend(gm, args)
     assert not run.graph_report.partitions
     for expected in (3.0, 4.0):
@@ -154,8 +153,7 @@ def test_backend_preserves_aten_keyword_mean(monkeypatch, policy):
         args[0].add_(1)
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_backend_renormalizes_weights_once_per_call(monkeypatch, policy):
+def test_backend_renormalizes_weights_once_per_call(monkeypatch):
     def model(w, i, o):
         return torch.nn.functional.embedding_bag(i, w, o, max_norm=1.0, mode="sum")
 
@@ -163,7 +161,7 @@ def test_backend_renormalizes_weights_once_per_call(monkeypatch, policy):
     gm = _trace(model, args)
     renorm = Mock(wraps=torch.embedding_renorm_)
     monkeypatch.setattr(torch, "embedding_renorm_", renorm)
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, fusion="profile"))
+    backend = _cpu_backend(monkeypatch)
     run = backend(gm, args)
     assert not run.graph_report.partitions
     renorm.assert_not_called()

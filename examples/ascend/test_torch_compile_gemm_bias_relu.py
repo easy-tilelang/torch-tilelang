@@ -32,7 +32,6 @@ def test_torch_compile_gemm_bias_relu(device, dtype, seed):
         backend="tilelang",
         fullgraph=True,
         dynamic=False,
-        options={"strict": True, "fusion": "off"},
     )
     rtol, atol = {
         torch.float16: (1e-2, 1e-2),

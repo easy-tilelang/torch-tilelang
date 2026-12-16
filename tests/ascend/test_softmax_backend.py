@@ -6,26 +6,27 @@ import torch
 import tilelang.testing
 from scripts.transformer_workloads import make_workload
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels
 
 
 @tilelang.testing.requires_ascend
 @runtime_targets
 @pytest.mark.parametrize(
-    "model,policy",
+    "model",
     [
-        (lambda x: torch.softmax(input=x, dim=2), "ordered"),
-        (lambda x: x.softmax(-1), "conservative"),
-        (lambda x: torch.nn.functional.softmax(x, dim=-1, dtype=torch.bfloat16), "ordered"),
-        (torch.nn.Softmax(dim=2), "ordered"),
-        (lambda x: torch.ops.aten.softmax.int(x, -1), "conservative"),
+        lambda x: torch.softmax(input=x, dim=2),
+        lambda x: x.softmax(-1),
+        lambda x: torch.nn.functional.softmax(x, dim=-1, dtype=torch.bfloat16),
+        torch.nn.Softmax(dim=2),
+        lambda x: torch.ops.aten.softmax.int(x, -1),
     ],
     ids=["function", "method", "functional", "module", "aten"],
 )
-def test_softmax_executes_one_kernel(model, policy, target, monkeypatch):
+def test_softmax_executes_one_kernel(model, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     # Use a row count that leaves a partial group of cores. Special values near
@@ -61,7 +62,7 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, monkeypatch):
     torch._dynamo.reset()
     case = make_workload("attention", device="npu", dtype=torch.bfloat16, seed=0)
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered", fusion="off"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(case.model, backend=backend, fullgraph=True, dynamic=False)
     for inputs in (case.inputs, case.second_inputs):
         torch.testing.assert_close(compiled(*inputs), case.model(*inputs), rtol=0.02, atol=0.02)
@@ -81,7 +82,7 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, monkeypatch):
 def test_fp32_softmax_multi_lane_rows(width, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(lambda x: x.softmax(-1), backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(2, 17, width, generator=torch.Generator().manual_seed(17), device="cpu")
     for special in (False, True):

@@ -62,7 +62,7 @@ def workload(name, device):
 def prepare(name, target, device):
     torch._dynamo.reset()
     model, batches = workload(name, device)
-    config = GraphConfig(target=target, partition_policy="ordered", strict=True, fusion="off")
+    config = GraphConfig(target=target)
     backend = make_backend(config)
     reports = []
 

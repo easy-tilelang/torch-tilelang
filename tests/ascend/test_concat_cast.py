@@ -11,7 +11,8 @@ from torch_tilelang.schedules.ascend.concat import try_schedule_concat
 from tvm import te, tirx, topi
 
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _capture_backend
 
 
 _CASES = pytest.mark.parametrize(
@@ -57,7 +58,7 @@ def test_profile_concat_cast_executes_once(dtype, axis, shapes, target, kernel_c
         return torch.cat(xs, dim=axis).float()
 
     torch._dynamo.reset()
-    config = _config(target, partition_policy="ordered", fusion="profile")
+    config = GraphConfig(target=target)
     backend, reports = _capture_backend(config)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     inputs = [torch.randn(shape, dtype=dtype, device="npu") for shape in shapes]

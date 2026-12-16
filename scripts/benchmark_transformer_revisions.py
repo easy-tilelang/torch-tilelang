@@ -36,7 +36,7 @@ def prepare(source, target, workload_name, revision):
         raise RuntimeError("The worker did not load the requested source")
     torch.npu.set_device(0)
     torch.set_grad_enabled(False)
-    config = torch_tilelang.GraphConfig(target=target, partition_policy="ordered", strict=True, fusion="off")
+    config = torch_tilelang.GraphConfig(target=target)
     workload = make_workload(workload_name, device="npu:0", dtype=torch.bfloat16, seed=0)
     native_gelu = workload_name == "ffn" and revision == "before"
     reports = {}
@@ -139,7 +139,7 @@ def main():
         sources = {"before": Path(directory) / "src", "after": ROOT / "src"}
         result = {
             "baseline": baseline, "package_source_sha256": {name: source_hash(path) for name, path in sources.items()},
-            "workload": args.workload, "dtype": "bfloat16", "seed": 0, "partition_policy": "ordered", "fusion": "off",
+            "workload": args.workload, "dtype": "bfloat16", "seed": 0,
             "device": "npu:0", "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
             "cpu_affinity": sorted(os.sched_getaffinity(0)), "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
             "python": platform.python_version(), "versions": {},

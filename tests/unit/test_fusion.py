@@ -1,6 +1,6 @@
 """Fusion must preserve results and require valid, repeatable measurements."""
 
-from types import SimpleNamespace
+from torch_tilelang.compat import profiler
 
 import pytest
 import torch
@@ -18,10 +18,6 @@ from torch_tilelang.fusion import (
 from torch_tilelang.errors import MeasurementUnavailableError
 
 
-def _options(**kwargs):
-    return SimpleNamespace(benchmark_repeats=3, benchmark_backend="event", min_speedup=0.05, max_regression=0.02, **kwargs)
-
-
 def test_fuse_relax_call_tir_chain():
     class Model(torch.nn.Module):
         def forward(self, x, bias):
@@ -36,152 +32,38 @@ def test_fuse_relax_call_tir_chain():
     assert kernel_count(mod) == 3
 
 
-def test_fusion_requires_correctness_and_repeatable_speedup():
+def test_fusion_uses_paired_device_samples(monkeypatch):
     def baseline(x):
         return x + 1
 
     def candidate(x):
         return x + 1
 
-    def benchmark(runner, inputs, device, backend):
-        if backend == "wall":
-            return 2.0 if runner is baseline else 1.9
-        return 1.0 if runner is baseline else 0.8
+    def measure(runners, args, device, repeats):
+        assert runners == [baseline, candidate]
+        return (1.0,) * repeats, (0.8,) * repeats
 
-    selected = select_fusion(baseline, candidate, [torch.arange(8.0)], _options(), reference=baseline, benchmark=benchmark)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    selected = select_fusion(baseline, candidate, [torch.arange(8.0)])
     assert selected.fusion_decision.accepted
     assert selected.runner is candidate
     assert selected.fusion_decision.speedup == pytest.approx(1.25)
     torch.testing.assert_close(selected(torch.ones(3)), torch.full((3,), 2.0))
 
 
-@pytest.mark.parametrize("sample", [None, 0.0, -1.0, float("nan"), float("inf")])
-def test_invalid_timing_retains_baseline(sample):
-    def baseline(x):
-        return x + 1
+@pytest.mark.parametrize("candidate", [(), (1.,), (0.2, 0.2, 0), (0.1, float("nan"), 0.1)])
+def test_missing_or_invalid_samples_retain_baseline(candidate):
+    from torch_tilelang.fusion import _kernel_decision
 
-    def candidate(x):
-        return x + 1
-
-    selected = select_fusion(baseline, candidate, [torch.ones(8)], _options(), benchmark=lambda *args: sample)
-    assert selected.runner is baseline
-    assert not selected.fusion_decision.accepted
-    assert "timing" in selected.fusion_decision.reason
+    assert not _kernel_decision((1.,) * 3, candidate).accepted
 
 
-def test_missing_npu_measurement_retains_baseline():
-    def baseline(x):
-        return x + 1
-
-    selected = select_fusion(baseline, lambda x: x + 1, [torch.ones(8)], _options())
-    assert selected.runner is baseline
-    assert "unavailable" in selected.fusion_decision.reason
-
-
-def test_wrong_candidate_is_rejected_before_benchmark():
-    def benchmark(*args):
-        pytest.fail("Incorrect fusion candidates must never be benchmarked")
-
-    def baseline(x):
-        return x + 1
-
-    selected = select_fusion(baseline, lambda x: x - 1, [torch.ones(8)], _options(), benchmark=benchmark)
+def test_wrong_candidate_is_rejected_before_benchmark(monkeypatch):
+    monkeypatch.setattr(profiler, "measure_kernel_plans", lambda *args: pytest.fail("Incorrect candidate reached timing"))
+    baseline = torch.relu
+    selected = select_fusion(baseline, torch.neg, [torch.ones(8)])
     assert selected.runner is baseline
     assert "correctness" in selected.fusion_decision.reason
-
-
-def test_baseline_is_checked_against_torch_reference():
-    with pytest.raises(GraphValidationError, match="correctness"):
-        select_fusion(lambda x: x - 1, lambda x: x - 1, [torch.ones(8)], _options(), reference=lambda x: x + 1)
-
-
-@pytest.mark.parametrize("failure", ["wall_regression", "inconsistent", "small_gain"])
-def test_fusion_rejects_unreliable_or_regressing_measurements(failure):
-    def baseline(x):
-        return x + 1
-
-    def candidate(x):
-        return x + 1
-
-    calls = 0
-
-    def benchmark(runner, inputs, device, backend):
-        nonlocal calls
-        calls += 1
-        if backend == "wall":
-            return 1.1 if failure == "wall_regression" and runner is candidate else 1.0
-        if runner is baseline:
-            return 1.0
-        if failure == "inconsistent":
-            return 0.8 if calls < 8 else 1.1
-        return 0.98 if failure == "small_gain" else 0.8
-
-    selected = select_fusion(baseline, candidate, [torch.ones(8)], _options(), benchmark=benchmark)
-    assert not selected.fusion_decision.accepted
-    assert selected.runner is baseline
-
-
-def _select_with_timings(base_device, fused_device, base_wall=(1., 1., 1.), fused_wall=(1., 1., 1.), *, timer="event"):
-    def baseline(x):
-        return x + 1
-
-    def candidate(x):
-        return x + 1
-
-    samples = {
-        (baseline, timer): iter(base_device),
-        (candidate, timer): iter(fused_device),
-        (baseline, "wall"): iter(base_wall),
-        (candidate, "wall"): iter(fused_wall),
-    }
-
-    def benchmark(runner, inputs, device, backend):
-        return next(samples[runner, backend])
-
-    config = _options()
-    config.benchmark_backend = timer
-    selected = select_fusion(baseline, candidate, [torch.ones(8)], config, benchmark=benchmark)
-    assert selected.runner is (candidate if selected.fusion_decision.accepted else baseline)
-    return selected.fusion_decision
-
-
-def test_embedding_bag_msprof_replay():
-    # Three paired measurements in ms, including a slower second candidate wall sample.
-    base_device = (0.04740048318042814, 0.047373929292929294, 0.061120910662824206)
-    fused_device = (0.004011528662420382, 0.0040069699999999995, 0.004650492957746479)
-    result = _select_with_timings(
-        base_device, fused_device,
-        (0.11287000961601734, 0.07293903036043048, 0.0775560038164258),
-        (0.057725992519408464, 0.09801698615774512, 0.0489029916934669), timer="msprof",
-    )
-    assert result.accepted and "conservative" in result.reason
-    assert result.baseline_device_ms == base_device
-    assert result.candidate_device_ms == fused_device
-    assert result.speedup == pytest.approx(base_device[0] / fused_device[0])
-
-
-@pytest.mark.parametrize("candidate, accepted", [((0.7, 0.7, 0.8), True), ((0.7, 0.7, 0.96), False)])
-def test_noisy_candidate_requires_worst_case_gain(candidate, accepted):
-    result = _select_with_timings((1, 1, 1), candidate)
-    assert result.accepted is accepted
-    assert "conservative" in result.reason
-
-
-def test_wall_variability_alone_requires_conservative_gain():
-    result = _select_with_timings((99, 100, 101), (94, 95, 95), fused_wall=(1, 1, 1.2))
-    assert not result.accepted and "conservative" in result.reason
-
-
-def test_inclusive_spread_gain_and_wall_limits():
-    result = _select_with_timings((99, 100, 101), (94, 95, 95), fused_wall=(1.02,) * 3)
-    assert result.accepted and "conservative" not in result.reason
-    result = _select_with_timings((100, 110, 120), (90, 94, 95), fused_wall=(1.02,) * 3)
-    assert result.accepted and "conservative" in result.reason
-
-
-def test_noisy_gain_still_rejects_wall_regression():
-    result = _select_with_timings((1, 2, 3), (0.5,) * 3, fused_wall=(1., 1.021, 1.1))
-    assert not result.accepted and result.reason == "end-to-end graph regression"
 
 
 def test_device_failures_are_not_converted_into_eager_fallback():
@@ -192,22 +74,24 @@ def test_device_failures_are_not_converted_into_eager_fallback():
         validate_runner(broken, lambda x: x + 1, [torch.ones(8)])
 
 
-def test_missing_profile_retains_baseline_but_measurement_device_errors_escape():
+def test_missing_profile_retains_baseline_but_measurement_device_errors_escape(monkeypatch):
     def baseline(x):
         return x + 1
 
     def unavailable(*args):
         raise MeasurementUnavailableError("no target kernels")
 
-    selected = select_fusion(baseline, baseline, [torch.ones(8)], _options(), benchmark=unavailable)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", unavailable)
+    selected = select_fusion(baseline, baseline, [torch.ones(8)])
     assert selected.runner is baseline
     assert "unavailable" in selected.fusion_decision.reason
 
     def device_failure(*args):
         raise RuntimeError("device synchronization failed")
 
+    monkeypatch.setattr(profiler, "measure_kernel_plans", device_failure)
     with pytest.raises(RuntimeError, match="device synchronization failed"):
-        select_fusion(baseline, baseline, [torch.ones(8)], _options(), benchmark=device_failure)
+        select_fusion(baseline, baseline, [torch.ones(8)])
 
 
 @pytest.mark.parametrize("candidate", [lambda x: [x], lambda x: x.half(), lambda x: x[:1]])
@@ -246,7 +130,7 @@ def test_fusion_rejects_copied_transpose_with_identical_values_and_strides(owner
     reference.has_transpose_views = True
     x = torch.arange(35.0).view(5, 7)
     torch.testing.assert_close(candidate(x), reference(x), check_stride=True)
-    selected = select_fusion(reference, candidate, (x,), _options(), benchmark=lambda *_: pytest.fail("Copied view was benchmarked"))
+    selected = select_fusion(reference, candidate, (x,))
     assert selected.runner is reference
     assert not selected.fusion_decision.accepted
 
@@ -306,35 +190,10 @@ def test_linear_relu_fusion_requires_direct_consumer():
     ((0.96, 0.96, 0.84), False),
 ])
 def test_kernel_decision_uses_paired_improvements(ratios, accepted):
-    from torch_tilelang import GraphConfig
     from torch_tilelang.fusion import _kernel_decision
 
-    config = GraphConfig()
-    assert config.benchmark_backend == "kernel"
     base = (1.0, 1.12, 0.89)
     candidate = tuple(t * ratio for t, ratio in zip(base, ratios))
-    decision = _kernel_decision(base, candidate, config)
+    decision = _kernel_decision(base, candidate)
     assert decision.accepted is accepted
     assert decision.candidate_device_ms == candidate
-    assert not decision.candidate_wall_ms and not decision.baseline_wall_ms
-
-
-def test_kernel_mode_injected_measurement_does_not_time_host():
-    from torch_tilelang import GraphConfig
-
-    def baseline(x):
-        return x + 1
-
-    def candidate(x):
-        return x + 1
-
-    order = []
-
-    def measure(runner, inputs, device, backend):
-        assert backend == "kernel"
-        order.append(runner)
-        return 1.0 if runner is baseline else 0.8
-
-    selected = select_fusion(baseline, candidate, [torch.ones(8)], GraphConfig(), benchmark=measure)
-    assert selected.runner is candidate
-    assert order == [baseline, candidate, candidate, baseline, baseline, candidate]

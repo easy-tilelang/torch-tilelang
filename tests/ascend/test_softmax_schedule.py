@@ -1,7 +1,7 @@
 """Recognition and generated code of the standalone last-axis Softmax schedule."""
 
 import pytest
-from torch_tilelang import GraphConfig
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.softmax import try_schedule_softmax
 from torch_tilelang.softmax import SOFTMAX_ATTR, softmax_last_axis
@@ -50,7 +50,7 @@ def test_softmax_requires_marker_and_canonical_dataflow():
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("threads", [37, 128])
 def test_softmax_lowers_to_one_vector_function(target, threads):
-    config = GraphConfig(target=target, threads=threads)
+    config = _ScheduleConfig(target=target, threads=threads)
     source = lower_for_source(try_schedule_softmax(_program(), config), config).kernel_source
     if target == "pto":
         assert source.count("with pto.simt(") == 1

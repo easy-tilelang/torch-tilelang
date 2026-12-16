@@ -5,6 +5,7 @@ import operator
 import pytest
 import torch
 
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import kernel_count
 from torch_tilelang.fx_ops import bmm_nt, embedding_bag_sum
@@ -132,7 +133,6 @@ def test_each_simt_function_captures_only_one_bag():
 ])
 def test_grouped_bag_vectorization_per_table(dims, requested, expected):
     from tvm import tirx
-    from torch_tilelang import GraphConfig
     from torch_tilelang.autotune import Schedule, schedule_module
     from torch_tilelang.schedules.ascend import schedule_primfunc
     from torch_tilelang.schedules.ascend.embedding_bag import bag_vector_width
@@ -143,7 +143,7 @@ def test_grouped_bag_vectorization_per_table(dims, requested, expected):
     assert bag_vector_width(mod["grouped_embedding_bag"], requested) == (4 if expected else 1)
 
     def vector_loops(module):
-        func = schedule_primfunc(module["grouped_embedding_bag"], GraphConfig(vector_width=requested))
+        func = schedule_primfunc(module["grouped_embedding_bag"], _ScheduleConfig(vector_width=requested))
         loops = []
 
         def record(node):

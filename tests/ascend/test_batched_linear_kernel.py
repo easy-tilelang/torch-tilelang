@@ -6,7 +6,7 @@ import torch
 import tilelang.testing
 from torch_tilelang import GraphConfig
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend, _config, matmul_settings  # noqa: F401
+from tests.ascend.test_backend import _capture_backend, matmul_settings  # noqa: F401
 
 
 @tilelang.testing.requires_ascend
@@ -19,7 +19,7 @@ from tests.ascend.test_backend import _capture_backend, _config, matmul_settings
 ])
 def test_batched_linear_reuses_weights(target, mode, dtype, shape, n):
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     layer = torch.nn.Linear(shape[-1], n, bias=False, dtype=dtype, device="npu").eval()
     model = torch.compile(layer, backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(shape, dtype=dtype, device="npu")
@@ -46,7 +46,7 @@ def test_batched_linear_reuses_weights(target, mode, dtype, shape, n):
 @tilelang.testing.requires_ascend
 def test_batched_linear_rechecks_precision(matmul_settings):  # noqa: F811
     torch._dynamo.reset()
-    backend, reports = _capture_backend(GraphConfig(partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig())
     compiled = torch.compile(torch.nn.functional.linear, backend=backend, fullgraph=True, dynamic=False)
     x = torch.ones(2, 3, 32, device="npu")
     w = torch.ones(16, 32, device="npu")

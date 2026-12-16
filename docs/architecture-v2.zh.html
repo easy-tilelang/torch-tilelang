@@ -188,22 +188,22 @@
         <dl class="entries">
           <div>
             <dt>Dynamo 入口与编译目标</dt>
-            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>，也可通过 <code>make_backend(GraphConfig(...))</code> 配置。默认目标为 AscendC，指定 <code>target="pto"</code> 可切换到 PTO。TileLang 根据目标自动选择执行适配器。</dd>
+            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>。后端选项只有 <code>target</code> 和 <code>debug</code>。编译目标默认读取 <code>TILELANG_DEFAULT_TARGET</code>，未设置时使用 AscendC。指定 <code>target="pto"</code> 可切换到 PTO。TileLang 自动选择执行适配器。</dd>
             <dd class="refs"><a href="../pyproject.toml">入口注册</a><a href="../src/torch_tilelang/compat/tilelang.py">目标与代码生成能力检查</a><a href="../tests/ascend/test_backend.py">执行报告测试</a></dd>
           </div>
           <div>
             <dt>FX 转 Relax 与 TIR</dt>
-            <dd><code>fx_to_relax</code> 将纯计算分区导入 Relax，用 <code>LegalizeOps</code> 生成 <code>call_tir</code>。例如 <code>relu(x + bias) * bias</code> 在关闭融合时对应三次内核调用。</dd>
+            <dd><code>fx_to_relax</code> 将纯计算分区导入 Relax，用 <code>LegalizeOps</code> 生成 <code>call_tir</code>。例如 <code>relu(x + bias) * bias</code> 的原始基线包含三次内核调用。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/frontend.py">图转换</a><a href="../examples/ascend/test_torch_compile.py">最小示例</a><a href="../tests/ascend/test_backend.py">内核计数测试</a></dd>
           </div>
           <div>
             <dt>分区与回退</dt>
-            <dd>默认 <code>conservative</code> 策略提取支持的子图，遇到无法安全重排的副作用可整图交给 Torch。框架在分区前检查编译目标和所需的代码生成能力。分区构建或首轮数值校验失败时，默认可回退。开启 <code>strict=True</code> 后会报告这些错误。设备执行错误直接向上传播。</dd>
+            <dd>后端只合并相邻的可编译节点，原生调用与写入保留原顺序。实际输入或导入超出支持范围时，相关分区交给 Torch。编译目标不可用、基线编译失败、基线数值不符或设备执行失败时直接报错。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/backend.py">分区实现</a><a href="../tests/unit/test_runtime.py">边界测试</a></dd>
           </div>
           <div>
-            <dt>有序分区与执行报告</dt>
-            <dd><code>partition_policy="ordered"</code> 只合并相邻的可编译节点，外部调用与原生写入保留原顺序。Dynamo 后端返回的 <code>runner.graph_report</code> 记录原生节点及原因、各分区的内核数、编译执行次数和回退次数。严格模式也允许计划内的原生节点。直接对已有 FX GraphModule 调用 <code>make_backend(...)(gm, inputs)</code> 时，更换顶层 buffer 或新增局部 forward hook 后应重新创建运行器。</dd>
+            <dt>执行报告与调试</dt>
+            <dd>后端返回的 <code>runner.graph_report</code> 记录原生节点及原因、各分区的内核数、编译执行次数和回退次数。传入 <code>options={"debug": True}</code> 可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">离线报告</a>对照原始基线与最终方案的设备耗时。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/ordered.py">有序分区</a><a href="../tests/ascend/test_backend.py">共享缓存测试</a></dd>
           </div>
           <div>
@@ -213,7 +213,7 @@
           </div>
           <div>
             <dt>结果校验与实测融合</dt>
-            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。默认 <code>fusion="off"</code>。启用 <code>"profile"</code> 后，基线至少有两个内核才尝试整分区融合。独立的 FX 改写按各自的规则匹配。默认按分区的设备内核累计耗时比较至少三轮，提速达到阈值才选用候选。</dd>
+            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。独立的 FX 改写按各自的规则匹配。候选通过校验后，再按分区的设备内核累计耗时交替比较三轮，收益达到阈值才可替换当前方案。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a></dd>
           </div>
           <div>
@@ -241,7 +241,7 @@
           </div>
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
-            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。启用融合选优后，连续的末两轴交替归一化可由<a href="../src/torch_tilelang/schedules/ascend/normalization.py">单内核</a>执行。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
+            <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。满足融合条件的连续末两轴交替归一化可由<a href="../src/torch_tilelang/schedules/ascend/normalization.py">单内核</a>执行。通用归约沿归约轴每块最多处理 16384 个元素。一维 <code>mean(-1)</code> 的标量输出存在覆盖缺口。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
@@ -290,7 +290,7 @@
       <dl class="entries operator-list">
         <div>
           <dt>四则运算与广播</dt>
-          <dd><code>add</code>、<code>sub / subtract</code>、<code>mul / multiply</code>、<code>div / divide / true_divide</code>，以及 <code>+ - * /</code>。支持张量广播和实数常量。二元算术使用位置参数，例如 <code>torch.add(x, y)</code>。改为 <code>torch.add(input=x, other=y)</code> 时，默认策略可能回退整个分区，有序策略将该加法留给 Torch。加减要求 <code>alpha=1</code>，除法使用 <code>rounding_mode=None</code>。</dd>
+          <dd><code>add</code>、<code>sub / subtract</code>、<code>mul / multiply</code>、<code>div / divide / true_divide</code>，以及 <code>+ - * /</code>。支持张量广播和实数常量。二元算术使用位置参数，例如 <code>torch.add(x, y)</code>。改为 <code>torch.add(input=x, other=y)</code> 时，后端将该加法留给 Torch。加减要求 <code>alpha=1</code>，除法使用 <code>rounding_mode=None</code>。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">算术转换</a><a href="../tests/ascend/test_backend.py">标量数值测试</a></dd>
         </div>
         <div>
@@ -309,7 +309,7 @@
           <dt>末轴归约、倒数第二轴求和与 Softmax</dt>
           <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 均有保留或移除归约轴的路径。一维 FP32 输入（如长度 7）的 <code>x.mean(-1)</code> 返回标量时，当前调度会拒绝该分区；<code>x.mean(-1, keepdim=True)</code> 可编译。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
           <dd>末轴 Softmax 满足<a href="ascend-walkthrough.zh.md#453-调度">单内核调度条件</a>时，前端生成一个包含完整计算的 <code>call_tir</code>。调度器核对函数体后，在一个内核中用 FP32 逐行计算最大值、指数、总和及归一化结果。其他受支持的 Softmax 沿用分解计算。<a href="../src/torch_tilelang/softmax.py">前端计算定义</a> · <a href="../src/torch_tilelang/schedules/ascend/softmax.py">专用调度</a></dd>
-          <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。已在 Ascend 950PR 上复现：FP32 <code>[2,9,3]</code> 全为 <code>-0.0</code> 时，中间轴求和和均值在 AscendC、PTO 返回 <code>+0.0</code>，同设备 eager 返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若分区首次校验遇到该差异，默认模式会回退，严格模式会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
+          <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。已在 Ascend 950PR 上复现：FP32 <code>[2,9,3]</code> 全为 <code>-0.0</code> 时，中间轴求和和均值在 AscendC、PTO 返回 <code>+0.0</code>，同设备 eager 返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若基线首次校验遇到该差异，后端会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>
         <div>
@@ -349,7 +349,7 @@
         <li><strong>限定可编译的调用。</strong> 在 <code>_SupportedOperators.is_node_supported</code> 检查支持的参数。若算子有专属的重载、轴、别名或模块规则，再同步 <code>ordered.py</code> 的 <code>_native_reason</code>，让超出范围的调用保留在 Torch。<a href="../src/torch_tilelang/backend.py">分区器</a> · <a href="../src/torch_tilelang/ordered.py">有序分区</a></li>
         <li><strong>表达 PyTorch 数值语义。</strong> <code>frontend.py</code> 的 <code>_AscendFXImporter.create_convert_map</code> 继承 TVM 的 FX 转换。已有映射且 dtype、舍入和参数语义匹配时可直接复用。需要特殊处理时，在此添加转换或分解。例如 <code>_square_power</code> 将 <code>pow(x, 2)</code> 转成已有的 <code>relax.multiply</code>。<a href="../src/torch_tilelang/frontend.py">转换映射与平方分解</a></li>
         <li><strong>只扩展现有规则无法生成的内核。</strong> 新逐元素数学指令先核对 <code>elementwise.py</code> 的 <code>_SCALAR_INTRINSICS</code>、<code>_validate_scalar</code> 和低精度计算规则，可对照 <code>exp / sqrt / rsqrt</code>。如果目标代码生成器尚不能发出该指令，可分解成已有运算，或在 TileLang 中补对应目标的实现。新归约方式或 GEMM 后处理看 <code>operators.py</code> 的 <code>try_schedule_reduction</code>、<code>try_schedule_gemm</code>。引入全新调度族时才在 <code>schedule_primfunc</code> 登记。沿用现有 <code>call_tir</code> 张量接口即可复用运行时。<a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素</a> · <a href="../src/torch_tilelang/schedules/ascend/operators.py">归约与 GEMM</a> · <a href="../src/torch_tilelang/schedules/ascend/schedule.py">调度分派</a></li>
-        <li><strong>证明新算子确实进入了编译分区。</strong> 补 FX 转换、支持参数和拒绝边界用例。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查编译目标、内核数和回退次数。混合图使用有序分区时，还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_runtime.py">前端与分区测试</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>
+        <li><strong>证明新算子确实进入了编译分区。</strong> 补 FX 转换、支持参数和拒绝边界用例。对新调度检查 AscendC 与 PTO 生成的源码。真机用包含新算子的最小图与 eager 对齐，检查编译目标、内核数和回退次数。混合图还要在 <code>graph_report.partitions</code> 的 <code>targets</code> 中找到新算子，避免把同图其他内核的成功误计为该算子覆盖。<a href="../tests/unit/test_runtime.py">前端与分区测试</a> · <a href="../tests/ascend/test_schedule.py">逐元素测试</a> · <a href="../tests/ascend/test_operators.py">归约与 GEMM 测试</a> · <a href="../tests/ascend/test_backend.py">真机图测试</a></li>
       </ol>
       <p class="note"><strong>三维中间轴归约示例。</strong> FX 前端把 <code>dim</code> 传给 Relax。有序分区按输入秩检查归约轴，<code>try_schedule_reduction</code> 再从输入下标识别归约变量的位置。即使 M 和 N 相等，也能区分 <code>x[b,m,n]</code> 沿 M 和沿 N 的两种归约。<a href="../tests/ascend/test_operators.py">归约边界测试</a></p>
     </section>
@@ -372,12 +372,12 @@
         </article>
         <article class="check">
           <h3>真机是否执行了内核？</h3>
-          <p>该用例以 <code>relu(x + bias) * bias</code> 检查输出、3 次内核调用和分区的回退计数，并核对报告中的编译目标、执行适配器与实际内核是否一致。</p>
+          <p>该用例以 <code>relu(x + bias) * bias</code> 检查输出、选中方案的内核调用次数（融合后 1 次，基线 3 次）和分区的回退计数，并核对报告中的编译目标、执行适配器与实际内核是否一致。</p>
           <code>python -m pytest -q tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels</code>
           <p class="result">覆盖 AscendC、PTO 各自的 FP16、BF16 和 FP32。</p>
         </article>
       </div>
-      <p class="note"><strong>融合计时的环境限制。</strong> 历史环境（Ascend 950PR、x86 驱动 25.7.rc1、CANN 9.3.0）曾在 event 计时清理 L2 缓存时返回 <samp>207000</samp>。在 TileLang <code>4b03a249</code> 中，该错误被归为计时不可用，<code>fusion="profile"</code> 保留已编译的基线。其他设备执行错误仍会上抛。<a href="install.zh.md">环境记录与复查命令</a></p>
+      <p class="note"><strong>设备计时。</strong>框架自动采集 NPU 计算内核时长。采集器被占用或记录不完整时，保留已校验的 TileLang 方案。设备执行和同步错误仍会上抛。<a href="install.zh.md">环境检查与复查命令</a></p>
       <p class="section-intro">进一步验证可用<a href="../scripts/verify_npu.py">真机验收脚本</a>运行回归、示例、持续运行和基准测试。编译各阶段的输入、输出及模块关系见<a href="architecture.zh.html#pipeline">编译流程</a>和<a href="architecture.zh.html#modules">模块依赖图</a>。</p>
     </section>
   </div>

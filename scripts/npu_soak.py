@@ -133,7 +133,7 @@ def validate_case(case, expected_backend):
 def run(args, result):
     import torch_npu  # noqa: F401
 
-    config = GraphConfig(target=args.target, strict=True, fusion="off")
+    config = GraphConfig(target=args.target)
     context = resolve_graph_context(config)
     config = resolved_config(config, context)
     result.update(target=config.target, target_backend=context.module.name)

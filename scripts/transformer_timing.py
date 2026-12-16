@@ -5,7 +5,7 @@ import statistics
 
 import torch
 
-from torch_tilelang.compat.profiler import measure
+from tilelang.profiler import do_bench
 
 
 _EVENT_SAMPLES = 101
@@ -45,7 +45,7 @@ def _measure_round(fn, device, method):
     if method == "wall":
         # TileLang times one complete invocation, synchronizing the device
         # before the host timestamp and again before stopping the clock.
-        return measure(fn, (), device, "wall")
+        return do_bench(fn, device=device, backend="wall", warmup=10, rep=30, early_stop_baseline=None, return_mode="median")
 
     # Use the same warm cache as the wall measurements. TileLang's cold-cache
     # event profiler requires a driver L2 flush before each sample.

@@ -76,7 +76,30 @@ def _version(v, nodes):
             if plan.get("ir"):
                 yield _link(plan["ir"], "失败方案 IR")
         yield "</div>"
+    if "device" in v:
+        yield _details("原始基线与最终方案 · 设备样本（毫秒）", v["device"])
     yield from _events(v["events"])
+
+
+def _device_summary(summary):
+    if not summary["partitions"]:
+        return
+    yield '<h2>设备计算耗时</h2><p>各分区最新规格的 NPU 计算内核累计耗时中位数。合计仅包含 TileLang 分区，缺少样本时不计算合计。</p>'
+    yield ('<table><tr><th>分区</th><th>基线 Kernel 数</th><th>最终 Kernel 数</th>'
+           '<th>原始基线 μs</th><th>最终方案 μs</th><th>加速比</th></tr>')
+    rows = list(summary["partitions"].items())
+    if summary["total"]:
+        rows.append(("合计", summary["total"]))
+    for name, row in rows:
+        title = _link("#" + name, name) if name in summary["partitions"] else name
+        yield (f'<tr><td>{title}</td><td>{row.get("baseline_kernels", "—")}</td>'
+               f'<td>{row.get("selected_kernels", "—")}</td>')
+        if "reason" in row:
+            yield f'<td colspan="3">未测量 · {_e(row["reason"])}</td></tr>'
+        else:
+            yield (f'<td>{row["baseline_us"]:.3f}</td><td>{row["selected_us"]:.3f}</td>'
+                   f'<td>{row["speedup"]:.2f}×</td></tr>')
+    yield '</table>'
 
 
 def _sections(data):
@@ -100,13 +123,14 @@ def _sections(data):
            f'{_e(data["created_at"])}</p>')
     yield '<header>TORCH · TILELANG　 /　 ASCEND</header><h1>编译诊断</h1>'
     yield (f'<p>{len(calls)} 个 FX 调用　{len(parts)} 个分区　{len(calls)-len(owners)} 个分区外调用　'
-           f'{_e(config["partition_policy"])} · {_e(config["fusion"])} · {_e(config["benchmark_backend"])}</p>')
+           f'{_e(config["target"])}</p>')
     yield '<nav><input placeholder="搜索节点、模块、Kernel、原因…" aria-label="搜索">'
     yield _link("#fx", "FX 与断点") + _link("#plans", "执行计划") + _link("report.json", "JSON") + "</nav>"
     for msg in (data.get("error"), data.get("fallback_reason")):
         if msg:
             yield f'<p class="warn">{_e(msg)}</p>'
     yield _details("编译配置", config)
+    yield from _device_summary(data["device_summary"])
     yield '<h2 id="plans">执行计划</h2>'
     for name, p in parts.items():
         yield f'<section id="{_e(name)}"><h2>{_e(name)}</h2>'

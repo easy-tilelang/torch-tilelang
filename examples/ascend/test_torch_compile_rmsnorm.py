@@ -35,7 +35,6 @@ def test_torch_compile_rmsnorm(device, dtype, seed, module_cls):
         backend="tilelang",
         fullgraph=True,
         dynamic=False,
-        options={"strict": True, "fusion": "off"},
     )
     rtol, atol = {
         torch.float16: (1e-2, 1e-2),

@@ -69,7 +69,7 @@ def test_kernel_pool_checks_equivalence_even_on_hash_collision(monkeypatch):
     kernel = pool.compile(first, config)
     assert pool.compile(same, config) is kernel
     assert pool.compile(same.with_attr("tl.horizontal_threads", 64), config) is not kernel
-    assert pool.compile(same, replace(config, threads=64)) is not kernel
+    assert pool.compile(same, replace(config, target="pto")) is not kernel
     assert (pool.hits, pool.misses) == (1, 3)
 
 

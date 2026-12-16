@@ -7,7 +7,8 @@ import tilelang.testing
 from torch_tilelang import build_runner, fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _assert_exact_values, _capture_backend, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _assert_exact_values, _capture_backend
 
 
 def _check_fused_fp32(fn, inputs, target):
@@ -15,7 +16,7 @@ def _check_fused_fp32(fn, inputs, target):
     gm = torch.fx.symbolic_trace(fn)
     warm = tuple(torch.ones_like(x) for x in inputs)
     mod = make_fusion_candidate(fx_to_relax(gm, warm))
-    runner = build_runner(mod, _config(target))
+    runner = build_runner(mod, GraphConfig(target=target))
     assert runner.kernel_count == 1
     validate_runner(runner, gm, warm)
     _assert_exact_values(runner(*inputs), gm(*inputs))
@@ -49,9 +50,8 @@ def test_fused_fp32_product_rounds_before_addition(fn, offset, target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("policy", ["conservative", "ordered"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_zero_dimensional_tensor_keeps_eager_rounding(target, policy, dtype):
+def test_zero_dimensional_tensor_keeps_eager_rounding(target, dtype):
     def model(x, scale):
         return (
             (x + scale).float() - x.float(),
@@ -65,7 +65,7 @@ def test_zero_dimensional_tensor_keeps_eager_rounding(target, policy, dtype):
         )
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     x = torch.ones(16, dtype=dtype, device="npu")
     s = torch.ones((), dtype=torch.float32, device="npu")
@@ -86,7 +86,7 @@ def test_zero_dimensional_tensor_keeps_eager_rounding(target, policy, dtype):
 def test_offline_mixed_scalar_rounding_runs_on_npu(target, sample_device):
     gm = torch.fx.symbolic_trace(lambda x, s: x + s)
     examples = (torch.ones((5, 7), dtype=torch.float16, device=sample_device).t(), torch.ones((), device=sample_device))
-    runner = build_runner(fx_to_relax(gm, examples), _config(target))
+    runner = build_runner(fx_to_relax(gm, examples), GraphConfig(target=target))
     x = torch.full((5, 7), -65504, dtype=torch.float16, device="npu").t()
     scalar = torch.tensor(65536.0, device="npu")
     expected = gm(x, scalar)
@@ -99,7 +99,7 @@ def test_offline_mixed_scalar_rounding_runs_on_npu(target, sample_device):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_relu_preserves_ascend_signed_zero_after_warmup(target, dtype):
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(torch.relu, backend=backend, fullgraph=True, dynamic=False)
     values = torch.tensor([-0.0, 0.0, -1.0, 1.0, float("nan"), -float("inf"), float("inf")], dtype=dtype, device="npu")
     for x in (torch.ones_like(values), values):
@@ -116,7 +116,7 @@ def test_fused_gemm_relu_keeps_its_scalar_predicate(target):
     bias = torch.tensor([1, -1, 0, -0.0, float("nan"), float("inf"), -float("inf"), 0] * 4, dtype=x.dtype, device="npu")
     inputs = (x, -x, bias)
     mod = make_fusion_candidate(fx_to_relax(model, inputs))
-    runner = build_runner(mod, _config(target))
+    runner = build_runner(mod, GraphConfig(target=target))
     kernel, = runner.kernels.values()
     assert kernel.prim_func.attrs["tl.graph_schedule"] == "gemm_epilogue"
     _assert_exact_values(runner(*inputs), model(*inputs))

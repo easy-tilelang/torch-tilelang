@@ -20,17 +20,17 @@
 | 场景 | `8a8a84b` 的实测行为 | 复验或使用建议 |
 | --- | --- | --- |
 | FP32 极小输入的平方根 | 在 Ascend 950PR 上，用两份独立的全 1 张量预热 `y / torch.sqrt(x)`，再以相同签名传入 `x=1e-40`、`y=1`。AscendC 与 PTO 均得到 `inf`，同卡 eager 约为 `1e20`。 | 若输入可能包含 FP32 次正规数，对照 eager 检查后续调用的值和有限性。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) |
-| 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 会令整个分区回退。 | 用 `signbit()` 检查零符号；分别测试 `keepdim=True/False` 和分区计数。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
-| FX 入口和调用参数 | 使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 在保守策略下整段回退，有序策略只编译 ReLU。 | 此加法用位置参数可编译两个内核。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
+| 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 曾令整个分区回退。 | 当前基线调度遇到该标量输出会抛出 `UnsupportedScheduleError`。分别测试 `keepdim=True/False`，用 `signbit()` 检查零符号。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
+| FX 入口和调用参数 | 使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 仅编译 ReLU。 | 使用位置参数时加法与 ReLU 均可编译。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
 | 签名复用 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。 | 分别记录分区准备次数和实际内核数。[运行器缓存](../src/torch_tilelang/backend.py) |
 
 ## 已交付的里程碑
 
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
-| P0　已完成：登记 ATen 重载并检查命名空间 | 两种分区策略会检查调用目标，外部算子可保留原实现。直接 FX 入口也核对调用身份，拒绝未支持的 ATen 重载与同名外部函数。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。两种策略都只编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
+| P0　已完成：登记 ATen 重载并检查命名空间 | 分区器会检查调用目标，外部算子可保留原实现。直接 FX 入口也核对调用身份，拒绝未支持的 ATen 重载与同名外部函数。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。仅编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
 | P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
-| P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 两种分区策略均从 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、部分零符号组合和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
+| P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 通过 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、部分零符号组合和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时，三维 `bmm` 以及二维 FP16 矩阵乘用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 | P1d　已完成 BF16 末轴 Softmax 热点 | 五种 PyTorch 入口共用参数解析。连续、零偏移的 BF16 `[B,M,128]` 沿末轴计算并输出 BF16 时，在一个内核中完成 FP32 归约和归一化。 | 两条后端上，`[4,128,128]` 的独立 Softmax 从 7 次内核调用降至 1 次，完整注意力从 14 次降至 8 次，保留单分区、两次编译的 `bmm` 和零回退。[真机用例](../tests/ascend/test_softmax_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
 | P1e　已完成 BF16 精确模式 GELU | 函数、模块和 ATen 入口共用准入条件。`approximate="none"` 的 BF16 GELU 复用逐元素调度。 | AscendC 和 PTO 上，前馈层从两个编译分区和一个 Torch GELU 变为一个编译分区，两次矩阵乘和 GELU 都进入 TileLang，回退次数为零。[真机用例](../tests/ascend/test_gelu_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |
@@ -59,14 +59,14 @@
 
 ## 待验证的通用算子融合方案
 
-开启 `fusion="profile"` 后，框架按分区[评估组合和单项改写](../src/torch_tilelang/candidates.py)。归约调度已覆盖部分[乘积与加权求和](../src/torch_tilelang/schedules/ascend/reduction_prologue.py)以及[末轴归一化](../src/torch_tilelang/schedules/ascend/reduction_epilogue.py)。后续沿用现有分区、校验和调优流程，先验证端到端收益，再扩大融合范围。
+框架自动按分区[评估组合和单项改写](../src/torch_tilelang/candidates.py)。归约调度已覆盖部分[乘积与加权求和](../src/torch_tilelang/schedules/ascend/reduction_prologue.py)以及[末轴归一化](../src/torch_tilelang/schedules/ascend/reduction_epilogue.py)。后续沿用现有分区、校验和调优流程，先验证设备计算收益，再扩大融合范围。
 
-### P1　评估端到端收益并选择多组融合
+### P1　依据设备计算耗时选择多组融合
 
-[PR #6](https://github.com/easy-tilelang/torch-tilelang/pull/6) 的实验表明，内核累计耗时下降时，主机调度、索引回读和同步仍可能使端到端耗时上升。先区分内核收益与完整调用收益，再决定是否扩展选型。
+[PR #6](https://github.com/easy-tilelang/torch-tilelang/pull/6) 的实验表明，内核累计耗时下降时，主机调度、索引回读和同步仍可能使端到端耗时上升。当前阶段按 NPU 计算内核的累计耗时选优，主机提交和端到端延迟留作单独分析。
 
 1. **已完成合并启动对照基准。** 参考[启动次数对照实验](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/scripts/benchmark_indexed_launches.py)，以同一分组归约实现比较两次启动与一次启动，分别测量预分配回放、完整调用与实际选型。[测量方法与跨进程复测](benchmarks/launches.zh.md)
-2. **待验证同一区域内的多组选择。** 对无副作用的连续 FX 子图，以各候选相对基线节省的设备时间为权重，用[加权区间调度](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/src/torch_tilelang/selection.py#L41-L61)选出总收益最大的互不重叠组合。保留组间 Torch 算子的执行顺序，不跨越原位写入。组合后重新校验完整区域并计时。即使各组单独加速，若组合校验失败或端到端耗时回退超过阈值，仍保留原方案。
+2. **待验证同一区域内的多组选择。** 对无副作用的连续 FX 子图，以各候选相对基线节省的设备时间为权重，用[加权区间调度](https://github.com/easy-tilelang/torch-tilelang/blob/a07ea6fc756f96cef871251d29bddfa1ba24dcdb/src/torch_tilelang/selection.py#L41-L61)选出总收益最大的互不重叠组合。保留组间 Torch 算子的执行顺序，不跨越原位写入。组合后重新校验完整区域并计时。即使各组单独加速，若组合校验失败或设备计算收益未达到阈值，仍保留原方案。
 
 验收时，在两组 `Linear + ReLU` 之间保留一次由 Torch 执行的残差加法。用可控计时验证候选重叠、局部编译失败和组合后变慢时的选择与回退逻辑，用真机实测判断是否加速。
 
@@ -104,6 +104,6 @@
 ## 各里程碑的验收口径
 
 - 用同一输入对照 **PyTorch eager**，覆盖 dtype、形状边界、首次校验通过后同签名的新数据，以及声明支持范围以外的用例。对除法、平方根和归约，显式检查有限性、NaN 和零的符号。复用[单元测试](../tests/unit)和[真机测试](../tests/ascend)。
-- 从 **`torch.compile` 入口**运行，分别在 AscendC 和 PTO 目标下核对执行报告与实际内核使用的目标和适配器，验证目标分区的 `kernel_count > 0`、`compiled_calls > 0` 和 `fallback_calls == 0`。在 `ordered` 下还要核对 `targets` 和 `native_nodes`，因为 `strict=True` 仍允许计划内的 Torch 节点。[现有端到端断言](../tests/ascend/test_backend.py)
-- 对声称有加速的优化，用相同的输入、目标和运行条件记录**设备耗时和端到端耗时**。融合候选沿用现有至少三轮配对测量及可配置阈值，同时报告被拒绝的候选。[测量实现](../src/torch_tilelang/fusion.py)
+- 从 **`torch.compile` 入口**运行，分别在 AscendC 和 PTO 目标下核对执行报告与实际内核使用的目标和适配器，验证目标分区的 `kernel_count > 0`、`compiled_calls > 0` 和 `fallback_calls == 0`。核对 `targets` 和 `native_nodes`，确认由 Torch 执行的原生节点符合预期。[现有端到端断言](../tests/ascend/test_backend.py)
+- 对声称有加速的优化，用相同的输入、目标和运行条件记录**设备计算耗时**。融合候选沿用三轮配对测量和统一收益阈值，同时报告被拒绝的候选。[测量实现](../src/torch_tilelang/fusion.py)
 - 使用 `scripts/verify_npu.py` 验收时，在运行前核对被测包的导入路径与待验提交。当前脚本单独记录 checkout 的 HEAD 和发行版版本，多个工作树共用 editable 环境时可能指向不同源码。使用普通 Python 解释模式运行；`-O` 或 `PYTHONOPTIMIZE=1` 会移除基准与 soak 校验中的 `assert`。[验收脚本](../scripts/verify_npu.py)

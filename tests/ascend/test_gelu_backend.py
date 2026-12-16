@@ -6,24 +6,25 @@ import torch
 import tilelang.testing
 from scripts.transformer_workloads import make_workload
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels
 
 
 @tilelang.testing.requires_ascend
 @runtime_targets
 @pytest.mark.parametrize(
-    "model,policy",
+    "model",
     [
-        (lambda x: torch.nn.functional.gelu(x, approximate="none"), "ordered"),
-        (torch.nn.GELU(), "conservative"),
-        (lambda x: torch.ops.aten.gelu.default(x), "ordered"),
+        lambda x: torch.nn.functional.gelu(x, approximate="none"),
+        torch.nn.GELU(),
+        lambda x: torch.ops.aten.gelu.default(x),
     ],
     ids=["functional", "module", "aten"],
 )
-def test_exact_bf16_gelu_is_one_kernel(model, policy, target, monkeypatch):
+def test_exact_bf16_gelu_is_one_kernel(model, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     activation = torch.randn(128, 1024, generator=torch.Generator().manual_seed(3)).bfloat16()
@@ -49,7 +50,7 @@ def test_ffn_keeps_gelu_and_both_gemms_in_one_partition(target, monkeypatch):
     torch._dynamo.reset()
     case = make_workload("ffn", device="npu", dtype=torch.bfloat16, seed=0)
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered", fusion="off"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(case.model, backend=backend, fullgraph=True, dynamic=False)
     for inputs in (case.inputs, case.second_inputs):
         torch.testing.assert_close(compiled(*inputs), case.model(*inputs), rtol=0.02, atol=0.02)

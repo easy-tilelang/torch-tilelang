@@ -9,7 +9,8 @@ import tilelang.testing
 from torch_tilelang import build_runner, fx_to_relax
 from torch_tilelang.fx_ops import bmm_nt
 
-from tests.ascend.test_backend import _capture_backend, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _capture_backend
 
 
 @tilelang.testing.requires_ascend
@@ -20,7 +21,7 @@ def test_host_index_outputs_preserve_identity_and_storage():
     x = torch.arange(24, device="npu", dtype=torch.float32).view(2, 3, 4)
     i, j = torch.tensor([0, 2]), torch.tensor([0, -1])
     args = x, i, j
-    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(gather), args), _config("ascend"))
+    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(gather), args), GraphConfig(target="ascend"))
     for first in (0, 1):
         expected = gather(*args)
         actual = runner(*args)
@@ -32,14 +33,12 @@ def test_host_index_outputs_preserve_identity_and_storage():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("fusion", ["off", "profile"])
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_cached_gather_wraps_negative_indices(fusion, policy):
+def test_cached_gather_wraps_negative_indices():
     def model(x, i, j):
         return x[:, i, j]
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", partition_policy=policy, fusion=fusion))
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     x = torch.arange(12, dtype=torch.float32, device="npu").view(1, 3, 4)
     i, j = (torch.ones(1, dtype=torch.int64, device="npu") for _ in range(2))
@@ -77,7 +76,7 @@ def test_live_index_boundaries_and_recovery(dot, row_dtype, col_dtype):
     i = torch.tensor([-3, 1, -1, 1], device="npu", dtype=row_dtype)
     j = torch.tensor([-5, -1, 4, -1], device="npu", dtype=col_dtype)
     args = (*data, i, j)
-    runner = build_runner(fx_to_relax(gm, args, fuse_gather=dot), _config("ascend"))
+    runner = build_runner(fx_to_relax(gm, args, fuse_gather=dot), GraphConfig(target="ascend"))
     assert runner.kernel_count == 1
     reference = gm(*(arg.cpu() for arg in args))
     torch.testing.assert_close(runner(*args).cpu(), reference, rtol=1e-4, atol=1e-5)
@@ -97,7 +96,7 @@ def test_invalid_first_call_does_not_poison_cached_gather():
         return x[:, i, j]
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     args = (torch.arange(12, device="npu", dtype=torch.float32).view(1, 3, 4),
             torch.tensor([1], device="npu"), torch.tensor([4], device="npu"))
@@ -112,13 +111,12 @@ def test_invalid_first_call_does_not_poison_cached_gather():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_cached_zero_beta_keeps_gather_errors_without_launching_gather(policy):
+def test_cached_zero_beta_keeps_gather_errors_without_launching_gather():
     def model(x, i, j, a, b):
         return torch.addmm(x[:, i, j], a, b, beta=0)
 
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config("ascend", partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     args = (torch.ones(3, 4, 5, device="npu"), torch.tensor([1, 2, 3], device="npu"),
             torch.tensor([1, 2, 3], device="npu"), torch.eye(3, device="npu"), torch.eye(3, device="npu"))

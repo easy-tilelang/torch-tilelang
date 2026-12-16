@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.fx_views import materialize_views
 from torch_tilelang.fx_ops import reshape_contiguous
 from tests.unit.test_runtime import _cpu_backend
@@ -23,16 +23,15 @@ def _data():
     return torch.arange(6.0).reshape(3, 2)
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("use_out", [False, True])
-def test_view_copy_keeps_output_contract(monkeypatch, policy, use_out):
+def test_view_copy_keeps_output_contract(monkeypatch, use_out):
     def model(x, buf):
         copied = aten.view_copy.out(x, [2, 3], out=buf) if use_out else aten.view_copy.default(x, [2, 3])
         return copied, torch.relu(x)
 
     x, buf = _data(), torch.full((2, 3), -1.0)
     gm = _trace(model, x, buf)
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
+    backend = _cpu_backend(monkeypatch)
     run = backend(gm, (x, buf))
     for _ in range(2):
         buf.fill_(-1)
@@ -47,10 +46,7 @@ def test_view_copy_keeps_output_contract(monkeypatch, policy, use_out):
         torch.testing.assert_close(x, reference)
         x.add_(1)
     report = run.graph_report
-    if use_out and policy == "conservative":
-        assert report.fallback_reason and not report.partitions
-    else:
-        assert report.partitions and all(p.compiled_calls == 2 and not p.fallback_calls for p in report.partitions)
+    assert report.partitions and all(p.compiled_calls == 2 and not p.fallback_calls for p in report.partitions)
 
 
 def test_copy_write_does_not_mutate_original_input(monkeypatch):
@@ -60,7 +56,7 @@ def test_copy_write_does_not_mutate_original_input(monkeypatch):
         return torch.relu(x), y
 
     x, reference = _data(), _data()
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(_trace(model, x), (x,))
+    run = _cpu_backend(monkeypatch)(_trace(model, x), (x,))
     torch.testing.assert_close(run(x), model(reference))
     torch.testing.assert_close(x, reference)
     assert run.graph_report.partitions[0].compiled_calls == 1
@@ -153,7 +149,7 @@ def test_unsafe_view_preserves_separate_version_counter(monkeypatch):
         return aten._unsafe_view.default(x, [2, 3]), torch.relu(x)
 
     x, reference = _data(), _data()
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(_trace(model, x), (x,))
+    run = _cpu_backend(monkeypatch)(_trace(model, x), (x,))
     result, _ = run(x)
     expected, _ = model(reference)
     result.add_(1)
@@ -163,15 +159,14 @@ def test_unsafe_view_preserves_separate_version_counter(monkeypatch):
     assert x._version == reference._version and result._version == expected._version
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("require_view", [True, False])
-def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, require_view, policy):
+def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, require_view):
     def model(x):
         flat = x.view(2, -1) if require_view else x.reshape(2, -1)
         return flat, torch.relu(flat)
 
     x = _data()
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(_trace(model, x), (x,))
+    run = _cpu_backend(monkeypatch)(_trace(model, x), (x,))
     for current in (x, torch.arange(8.0).view(2, 4)):
         actual = run(current)
         torch.testing.assert_close(actual, model(current))
@@ -205,7 +200,8 @@ def test_default_policy_keeps_view_writes_native(monkeypatch):
     run = _cpu_backend(monkeypatch)(_trace(model, x), (x,))
     torch.testing.assert_close(run(x), model(reference))
     torch.testing.assert_close(x, reference)
-    assert run.graph_report.fallback_reason and not run.graph_report.partitions
+    assert run.graph_report.partitions[0].compiled_calls == 1
+    assert any("add_" in node.target for node in run.graph_report.native_nodes)
 
 
 @pytest.mark.parametrize("args, kwargs", [

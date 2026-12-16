@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 
 import torch
 import torch.nn.functional as F
@@ -141,7 +141,6 @@ def compile_attention_control(workload: Workload, config: GraphConfig):
 
 @torch.no_grad()
 def _compile_checked(name, model, reference, batches, config):
-    config = replace(config, strict=True, partition_policy="ordered", fusion="off")
     context = resolve_graph_context(config)
     backend = make_backend(config)
     reports = []

@@ -192,7 +192,7 @@ body:has(dialog[open]){overflow:hidden}
 <div><b>1.87×</b><span>开启融合相对 off 再降低 46.45% 耗时</span></div>
 </div>
 <p class="note warn"><b>展示口径</b>　2.46× 仅适用于计算内核时长之和。同步测得的端到端耗时由 0.5076 增至 1.2699 ms/批，主机调度和启动间隙仍有开销。</p>
-<p class="caption">各模式独立测试 3 次，每次单独采集 100 批，取 3 个批均耗时的中位数。上图 Eager 与 profile 同进程配对。所有差值和比率均用未舍入数据计算。</p>
+<p class="caption">本文沿用历史实验标签，off 指融合前基线，profile 指实测选优方案。当前接口自动选优。各组独立测试 3 次，每次单独采集 100 批，取 3 个批均耗时的中位数。上图 Eager 与 profile 同进程配对。所有差值和比率均用未舍入数据计算。</p>
 </section>
 <section id="graph">
 <div class="tag">02　网络结构 <small>DLRM　/　89,937 PARAMETERS</small></div>
@@ -254,8 +254,7 @@ body:has(dialog[open]){overflow:hidden}
 <section id="compile">
 <div class="tag">03　编译与分区 <small>TORCH.COMPILE　/　ORDERED　/　ASCENDC</small></div>
 <h2>一张 FX 图进入一个分区，分区内执行 11 个内核</h2>
-<pre><code>compiled = torch.compile(model.eval(), backend=<em>"tilelang"</em>, fullgraph=True, dynamic=False,
-                         options={<em>"partition_policy"</em>: <em>"ordered"</em>, <em>"fusion"</em>: <em>"profile"</em>})
+<pre><code>compiled = torch.compile(model.eval(), backend=<em>"tilelang"</em>, fullgraph=True, dynamic=False)
 with torch.inference_mode():
     y = compiled(dense_x, sparse_indices, sparse_offsets)</code></pre>
 <div class="steps">

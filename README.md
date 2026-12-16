@@ -22,7 +22,7 @@
 
 - 用标准 PyTorch 表达计算，无需手写 TileLang 内核。
 - 根据计算语义融合算子、消除冗余计算，按输入规格和硬件能力选择调度方案。
-- 开启 `fusion="profile"` 后，校验数值，按设备内核累计耗时比较融合与未融合的编译方案。
+- 自动校验候选方案，按 NPU 计算内核的累计耗时选择执行方案。
 - 通过[编译诊断](docs/ascend-walkthrough.zh.md#一键查看编译诊断)从内核名称反查 FX 节点、调度前后的 TIR 和融合决策。
 
 ## 什么场景适合尝试 torch-tilelang
@@ -42,20 +42,20 @@
 ```python
 import torch
 
-compiled = torch.compile(
-    model.eval(),
-    backend="tilelang",
-    dynamic=False,
-    options={"partition_policy": "ordered", "fusion": "profile"},
-)
+compiled = torch.compile(model.eval(), backend="tilelang")
 
 with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-示例显式开启有序分区和融合选优。默认分区策略为 `conservative`，可选融合默认关闭。首次调用包含编译、校验和选优开销，后续相同输入规格的调用可以复用执行计划。
+首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果并实测可用的融合方案。相同输入规格可复用选中的执行计划。
 
-默认编译目标为 AscendC。在 `options` 中加入 `"target": "pto"` 可切换到 PTO。TileLang 根据目标自动选择执行适配器。详见[后端选择](docs/install.zh.md#5-后端选择)。
+后端仅接受两个可选参数，均通过 `options` 传入。
+
+| 参数 | 默认值 | 用法 |
+| --- | --- | --- |
+| `target` | `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | `"pto"` 选择 PTO，`"ascendc"` 选择 AscendC。[编译目标](docs/install.zh.md#5-后端选择) |
+| `debug` | `False` | `True` 写入 `./torch_tilelang_debug`，也可给出目录字符串。[编译报告](docs/ascend-walkthrough.zh.md#一键查看编译诊断) |
 
 ## torch-tilelang 架构设计
 
@@ -67,17 +67,17 @@ flowchart TD
     C --> E["保留原生调用"]
     D --> F["转换为 TVM Relax 和 TIR"]
     F --> G["应用昇腾调度，通过 TileLang 编译内核"]
-    G --> H["校验数值，按配置实测融合候选"]
+    G --> H["校验数值，实测融合候选"]
     H --> I["按图中依赖执行，分区间传递 PyTorch 张量"]
     E --> I
 ```
 
 **分区决定哪些计算交给编译器，融合决定哪些计算可以共享一次内核启动。** 一个分区可以生成多个内核。
 
-用户自定义的 Python 函数或模块，只要能被捕获并展开成受支持的 PyTorch 算子，就可以参与编译。对于图中仍为不透明调用的自定义算子，框架保留其原有实现。`ordered` 策略在原位置执行这些调用，并分别编译其前后满足条件的连续区域。
+用户自定义的 Python 函数或模块，只要能被捕获并展开成受支持的 PyTorch 算子，就可以参与编译。对于图中仍为不透明调用的自定义算子，框架保留其原有实现。后端在原位置执行这些调用，并分别编译其前后满足条件的连续区域。
 
 ## 如何判断优化是否有效
 
-在 `options` 中加入 `"diagnostics": True`，检查耗时较高的计算是否进入编译分区、最终启动了哪些内核。内核数量减少本身不能保证加速。
+传入 `options={"debug": True}`，打开首次调用时打印的 `index.html`。在「设备计算耗时」中查看每个分区的原始 TileLang 基线、最终方案、内核数和加速比。未测量的分区标明原因。
 
 比较不同后端时，固定设备、输入和计算精度，先以 Eager 校验输出，再分别预热并重复测量。每次推理累加设备内核耗时，各组取中位数。**相对 Eager 的设备加速比 = Eager 中位数 ÷ 对应后端中位数**。这个指标不包含主机提交任务的间隙。评估图回放等调度优化时，还需单独测量端到端延迟。

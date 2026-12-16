@@ -5,7 +5,7 @@
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 import json
 import os
@@ -20,6 +20,8 @@ import torch.nn.functional as F
 import torch_tilelang
 from torch_tilelang import GraphConfig, autotune, fx_to_relax, make_backend
 from torch_tilelang.candidates import _rewrite_graph
+from torch_tilelang.config import _ScheduleConfig
+from torch_tilelang.fusion import MEASUREMENT_ROUNDS
 from torch_tilelang.compat.profiler import measure_kernel_plans
 from torch_tilelang.errors import MeasurementUnavailableError
 
@@ -85,20 +87,21 @@ def prepare(inputs, config, width=None):
         return fx_to_relax(_rewrite_graph(graph), args, fuse_bags=True, horizontal_capacity=width, **options)
 
     call = partial(torch.compile(sums, backend=capture, fullgraph=True, dynamic=False), *inputs)
-    with patch("torch_tilelang.backend.fx_to_relax", lower) if width else nullcontext():
+    # Fixed comparisons bypass selection only inside this experiment.
+    fixed = patch("torch_tilelang.backend._CompiledPartition._optimize", lambda self, mod, base, *_: base)
+    with (fixed if width is not None else nullcontext(),
+          patch("torch_tilelang.backend.fx_to_relax", lower) if width else nullcontext()):
         torch.npu.synchronize()
         start = perf_counter()
         result = call()
         torch.npu.synchronize()
         first_ms = (perf_counter() - start) * 1000
     _check(result, sums(*inputs))
-    part = partition(reports)
-    if (part.fusion_decision is not None) != (config.fusion == "profile"):
-        raise RuntimeError(f"Unexpected fusion decision for fusion={config.fusion!r}: {part.fusion_decision}")
+    partition(reports)
     return call, reports, first_ms
 
 
-def prepare_profile(inputs, config):
+def prepare_optimized(inputs, config):
     # A rejected rewrite can leave the previous stage's decision and samples
     # in the partition report. Observe the grouped search itself, including
     # a full search that supersedes a slow cache hit.
@@ -116,7 +119,7 @@ def prepare_profile(inputs, config):
         return samples
 
     with patch.object(autotune, "measure_kernel_plans", capture):
-        plan = prepare(inputs, replace(config, fusion="profile"))
+        plan = prepare(inputs, config)
     return plan, measurement
 
 
@@ -144,7 +147,7 @@ def run(device, target, bags, shared, rounds):
     torch._dynamo.reset()
     torch.manual_seed(0)
     config = GraphConfig(target=target)
-    fixed = replace(config, vector_width=4)
+    fixed = _ScheduleConfig(target=target, vector_width=4)
     inputs = make_inputs(device, bags, shared)
     eager = partial(sums, *inputs)
     plans = {name: prepare(inputs, fixed, width) for name, width in _WIDTHS.items()}
@@ -154,8 +157,8 @@ def run(device, target, bags, shared, rounds):
         groups[name], outputs[name] = capture_group(call, partition(reports), width)
     cores = cores_per_table(groups)
     replay = {name: preallocated(launches) for name, launches in groups.items()}
-    plans["off"] = prepare(inputs, replace(config, fusion="off"))
-    plans["profile"], selection = prepare_profile(inputs, config)
+    plans["baseline"] = prepare(inputs, config, width=0)
+    plans["optimized"], selection = prepare_optimized(inputs, config)
 
     # Every captured output must track the live index buffers. Validate before
     # replaying the raw kernels, which bypass all graph-level bounds checks.
@@ -172,12 +175,12 @@ def run(device, target, bags, shared, rounds):
     timing = benchmark_callables({
         "preallocated": replay,
         "end_to_end": {name: plans[name][0] for name in _WIDTHS},
-        "selection": {"eager": eager, "off": plans["off"][0], "profile": plans["profile"][0]},
+        "selection": {"eager": eager, "baseline": plans["baseline"][0], "optimized": plans["optimized"][0]},
     }, device, repeats=rounds)
     timing["protocol"].update(
         preparation_order=list(plans),
         first_call_scope="first call in this process, sharing compiler caches with earlier plans",
-        selection_rounds=config.benchmark_repeats,
+        selection_rounds=MEASUREMENT_ROUNDS,
         kernel_boundary="sum of device kernel durations per preallocated replay, excluding gaps",
         kernel_warmup_calls=10,
         kernel_samples_per_round=64,
@@ -198,8 +201,8 @@ def run(device, target, bags, shared, rounds):
         "protocol": timing["protocol"], "timing": scopes, "selection_measurement": selection,
         "wall_speedup": {
             "split_over_merged": _paired_ratio(scopes["end_to_end"]["split"], scopes["end_to_end"]["merged"], "wall"),
-            "off_over_profile": (
-                _paired_ratio(scopes["selection"]["off"], scopes["selection"]["profile"], "wall")
+            "baseline_over_optimized": (
+                _paired_ratio(scopes["selection"]["baseline"], scopes["selection"]["optimized"], "wall")
                 if selection["status"] == "measured" else None
             ),
         },

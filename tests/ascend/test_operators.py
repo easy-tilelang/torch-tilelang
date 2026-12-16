@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import tilelang.testing
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.operators import try_schedule_gemm, try_schedule_reduction
@@ -182,7 +183,7 @@ def test_large_reduction_schedules_bounded_parallel_loops(op):
 def test_large_reduction_codegen_at_int32_limit(shape, op, dim, target):
     # Rounding a row to whole chunks or the row count to whole core groups
     # can produce a loop domain larger than signed int32.
-    config = GraphConfig(target=target, num_cores=31)
+    config = _ScheduleConfig(target=target, num_cores=31)
     scheduled = try_schedule_reduction(reduction_program(op, shape=shape, dtype="float32", dim=dim), config)
     assert scheduled is not None
     assert scheduled.attrs["tl.graph_schedule"] == ("middle_axis_" if dim == 1 else "last_axis_") + op
@@ -475,7 +476,7 @@ def test_dispatch_preserves_configuration_error_from_matching_rule(kind):
     else:
         program = reduction_program() if kind == "reduction" else gemm_program()
     with pytest.raises(ValueError, match="1024") as error:
-        schedule_primfunc(program, GraphConfig(threads=1025))
+        schedule_primfunc(program, _ScheduleConfig(threads=1025))
     assert not isinstance(error.value, UnsupportedScheduleError)
 
 

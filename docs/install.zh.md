@@ -215,7 +215,7 @@ import torch
 
 x = torch.tensor([-1., 2.], device="npu:0")
 compiled = torch.compile(torch.relu, backend="tilelang", fullgraph=True,
-                         options={"target": "pto", "strict": True})
+                         options={"target": "pto"})
 torch.testing.assert_close(compiled(x), torch.relu(x))
 ```
 
@@ -293,10 +293,9 @@ python -m pip install --no-deps -e .
 
 缓存复用相关问题见[跨进程测试](../tests/ascend/test_pto_cache.py)。
 
-### 6.7 融合计时的已知问题
+### 6.7 融合计时不可用
 
-- **NPU 冷缓存计时。** 较早的 Ascend 950PR 环境（x86 驱动 25.7.rc1、CANN 9.3.0）曾在 `fusion="profile"` 的 event 计时阶段返回 `aclrtDeviceL2CacheFlush failed: 207000`。实际处理取决于所安装的 TileLang 如何上报该错误。当它抛出 `ProfileUnavailableError` 时，融合选择器记录 `measurement unavailable` 并使用已编译的未融合版本。普通运行时错误继续抛出。默认 `fusion="off"` 会跳过候选计时。[计时适配](../src/torch_tilelang/compat/profiler.py) · [融合选择](../src/torch_tilelang/fusion.py)
-- **可选的 msprof 计时。** 当已安装的 TileLang 缺少 `tilelang.profiler.errors.ProfileUnavailableError` 时，选择 `benchmark_backend="msprof"` 会让融合选择器记录 `measurement unavailable` 并沿用已编译的未融合版本。CPU 测试会跳过依赖该异常类型的用例，另有兼容测试验证这个行为。
+在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。若采集器已被占用、设备记录不完整或无法确认内核顺序，框架保留已校验的方案。排查时先关闭同一进程中的其他采集任务。内核执行和设备同步错误会直接抛出。
 
 用当前环境分别验证两种目标的融合选择和 profiler 异常适配。
 

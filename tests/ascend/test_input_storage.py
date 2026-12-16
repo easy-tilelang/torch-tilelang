@@ -11,7 +11,7 @@ from torch_tilelang import GraphConfig, build_runner, fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
 
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend, _capture_kernels, _config
+from tests.ascend.test_backend import _capture_backend, _capture_kernels
 
 
 def _mm(x, weight):
@@ -37,14 +37,13 @@ def _fractal_nz_weight(weight):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("policy", ["conservative", "ordered"])
-def test_compiled_mm_rechecks_physical_storage(matrix_inputs, policy, target):
+def test_compiled_mm_rechecks_physical_storage(matrix_inputs, target):
     import torch_npu
 
     x, weight = matrix_inputs
     packed = _fractal_nz_weight(weight)
     torch._dynamo.reset()
-    backend, reports = _capture_backend(GraphConfig(target=target, partition_policy=policy))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(_mm, backend=backend, fullgraph=True, dynamic=False)
 
     expected = torch.mm(x, weight)
@@ -76,7 +75,7 @@ def test_ordered_matmul_plans_parameter_data_storage(matrix_inputs, packed_weigh
     x, weight = matrix_inputs
     model = Projection(_fractal_nz_weight(weight) if packed_weight else weight)
     torch._dynamo.reset()
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     for activation in (x, -x):
@@ -105,7 +104,7 @@ def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, tar
     gm = torch.fx.symbolic_trace(_mm)
     with pytest.raises(UnsupportedGraphError, match="linear NPU storage"):
         fx_to_relax(gm, (x, packed))
-    runner = build_runner(fx_to_relax(gm, (x, weight)), _config(target))
+    runner = build_runner(fx_to_relax(gm, (x, weight)), GraphConfig(target=target))
     with pytest.raises(ValueError, match="layout"):
         runner(x, packed)
     torch.testing.assert_close(runner(x, weight), torch.mm(x, weight))
@@ -113,14 +112,13 @@ def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, tar
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("fusion", ["off", "profile"])
-def test_cache_hit_queries_physical_format_once_per_tensor(target, fusion, kernel_count_timer):
+def test_cache_hit_queries_physical_format_once_per_tensor(target, kernel_count_timer):
     import torch_npu
 
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)
-    backend, reports = _capture_backend(_config(target, fusion=fusion))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
     for inputs in ((x, y), (x, x), (x, y)):
@@ -130,12 +128,8 @@ def test_cache_hit_queries_physical_format_once_per_tensor(target, fusion, kerne
         torch.testing.assert_close(actual, gm(*inputs))
     (part,) = reports[0].partitions
     assert part.compiled_calls == 4 and part.fallback_calls == 0
-    if fusion == "profile":
-        assert kernel_count_timer == [(2, 1)]
-        assert part.fusion_decision.accepted and part.kernel_count == 1
-    else:
-        assert not kernel_count_timer
-        assert part.fusion_decision is None and part.kernel_count == 2
+    assert kernel_count_timer == [(2, 1)]
+    assert part.fusion_decision.accepted and part.kernel_count == 1
 
 
 @tilelang.testing.requires_ascend
@@ -170,7 +164,7 @@ def test_npu_format_guard_falls_back_before_subclass_dispatch():
 def test_slices_reuse_runner_within_alignment_class(target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(torch.add, backend=backend, fullgraph=True, dynamic=False)
     base = torch.arange(160, dtype=torch.float16, device="npu")
     bias = torch.ones(128, dtype=base.dtype, device=base.device)

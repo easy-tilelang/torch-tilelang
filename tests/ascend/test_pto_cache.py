@@ -38,7 +38,7 @@ _CACHE_PROBE = textwrap.dedent(
         JITKernel._compile_and_create_adapter = forbid_compile
 
     reports = []
-    backend = make_backend(GraphConfig(target='pto', strict=True))
+    backend = make_backend(GraphConfig(target='pto'))
 
     def capture(gm, inputs):
         runner = backend(gm, inputs)
@@ -64,10 +64,13 @@ _CACHE_PROBE = textwrap.dedent(
     status, = reports[-1].partitions
     assert status.compiled and status.compiled_calls == 2 and status.fallback_calls == 0
     assert status.target_backend == 'pto'
-    assert status.kernel_count == len(status.kernels) == 2
-    assert tuple(restored) == (status.kernels if sys.argv[1] == 'reload' else ())
+    assert status.kernel_count == len(status.kernels) == (1 if status.fusion_decision.accepted else 2)
+    if sys.argv[1] == 'reload':
+        assert all(kernel in restored for kernel in status.kernels)
+    else:
+        assert not restored
     print('PTO_GRAPH_CACHE=' + json.dumps({
-        'kernels': [kernel.name for kernel in status.kernels],
+        'target': status.target_backend,
         'backend': status.execution_backend,
         'sum': actual.sum().item(),
         'again_sum': again.sum().item(),

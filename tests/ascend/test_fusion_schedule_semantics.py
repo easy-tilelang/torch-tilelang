@@ -14,7 +14,8 @@ from torch_tilelang.schedules.ascend.getitem import try_schedule_getitem
 from torch_tilelang.schedules.ascend.reshape import try_schedule_reshape
 from tvm import te, tirx, topi
 
-from tests.ascend.test_backend import _capture_backend, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _capture_backend
 
 
 def _activation_case(producer, activation, device):
@@ -149,7 +150,7 @@ def test_grouped_bag_marker_checks_every_result():
 def test_profile_preserves_relu_after_positive_warmup(producer, kernel_count_timer):
     torch._dynamo.reset()
     model, inputs = _activation_case(producer, torch.relu, "npu")
-    backend, reports = _capture_backend(_config("ascend", partition_policy="ordered", fusion="profile"))
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*inputs), model(*inputs))

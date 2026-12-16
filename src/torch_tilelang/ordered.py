@@ -99,6 +99,10 @@ def _native_reason(node, submodules, placeholders, support, validate_inputs):
     operands = matmul_args(node) if name in GEMM_NAMES else node.all_input_nodes
     inputs = [example_value(arg, placeholders) if isinstance(arg, fx.Node) else arg for arg in operands]
     output = example_value(node, placeholders)
+    if "example_value" not in node.meta and "val" not in node.meta:
+        # Plain symbolic_trace graphs lack tensor metadata. Import validates
+        # these pure operations against real inputs at the partition boundary.
+        return None
     if not inputs or not all(isinstance(value, torch.Tensor) for value in (*inputs, output)):
         return "missing static tensor signature or non-tensor operand"
     if any(type(dim) is not int for value in (*inputs, output) for dim in value.shape):

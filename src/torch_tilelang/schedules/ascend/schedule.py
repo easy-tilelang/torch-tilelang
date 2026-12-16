@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from tvm import tirx
 
-from ...config import GraphConfig
+from ...config import _ScheduleConfig
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from ...ops.normalization import MARKER as NORMALIZATION
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
@@ -23,10 +21,9 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     try_schedule rules return None. Errors from a matching rule propagate.
     """
     if func.attrs is not None and func.attrs.get("tl.horizontal_threads"):
-        config = config or GraphConfig()
-        config = replace(
-            config, threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"]),
-            vector_width=int(func.attrs.get("tl.horizontal_vector_width", config.vector_width)),
+        config = _ScheduleConfig(
+            threads=int(func.attrs["tl.horizontal_threads"]), num_cores=int(func.attrs["tl.horizontal_cores"]),
+            vector_width=int(func.attrs.get("tl.horizontal_vector_width", _ScheduleConfig.vector_width)),
         )
     # Explicit rewrite markers restrict dispatch. An invalid marked program
     # must not fall through to a different family based on its buffer shapes.

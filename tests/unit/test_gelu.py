@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
-from torch_tilelang import GraphConfig, fx_to_relax
+from torch_tilelang import fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
 from torch_tilelang.fusion import kernel_count
 
@@ -48,11 +48,10 @@ def test_gelu_accepts_only_its_supported_tensor_domain(shape, dtype, reason):
         fx_to_relax(torch.fx.symbolic_trace(lambda x: F.gelu(x)), (x,))
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("mode,dtype,compile_gelu", [
     ("none", torch.bfloat16, True), ("none", torch.float32, False), ("tanh", torch.bfloat16, False),
 ])
-def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, policy, mode, dtype, compile_gelu):
+def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, mode, dtype, compile_gelu):
     graph = torch.fx.symbolic_trace(lambda x: torch.relu(F.gelu(x.to(dtype), approximate=mode)))
     x = torch.linspace(-3, 3, 15, dtype=torch.float32 if dtype == torch.bfloat16 else torch.bfloat16)
     FakeTensorProp(graph).propagate(x)
@@ -65,13 +64,12 @@ def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, policy, mo
             return lambda arg, out: out.copy_(F.gelu(arg))
         return _cpu_kernel_compiler(func, config)
 
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True), compiler=compiler)(graph, (x,))
+    run = _cpu_backend(monkeypatch, compiler=compiler)(graph, (x,))
     torch.testing.assert_close(run(x), graph(x), atol=0, rtol=0)
     assert ("gelu" in compiled) == compile_gelu
     assert any(name.startswith("relu") for name in compiled)
     assert all(part.fallback_calls == 0 for part in run.graph_report.partitions)
-    if policy == "ordered":
-        assert any(node.name == "gelu" for node in run.graph_report.native_nodes) != compile_gelu
+    assert any(node.name == "gelu" for node in run.graph_report.native_nodes) != compile_gelu
 
 
 def test_gelu_module_with_replaced_forward_is_opaque():

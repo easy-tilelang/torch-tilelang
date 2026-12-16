@@ -55,13 +55,12 @@ flowchart TD
 model.eval()
 compiled = torch.compile(
     model, backend="tilelang", dynamic=False, fullgraph=True,
-    options={"partition_policy": "ordered", "fusion": "profile"},
 )
 with torch.inference_mode():
     prediction = compiled(dense_x, sparse_indices, sparse_offsets)
 ```
 
-脚本用 `torch._dynamo.lookup_backend("tilelang")` 包装同一后端，以便记录编译报告。分支默认关闭可选融合，此例显式指定 `profile`。
+脚本用 `torch._dynamo.lookup_backend("tilelang")` 包装同一后端，以便记录编译报告。上例使用当前自动选优接口。本文数据来自历史提交 `8f61b00`，表中 `off` 和 `profile` 分别标记当时的基线与实测选优实验。
 
 1. **Dynamo 捕获计算图。** `fullgraph=True` 要求一次捕获完整前向。后端仍会独立判断哪些连续区域可编译，捕获一张图不能保证只有一个分区。
 2. **规范化并分区。** [backend.py](https://github.com/easy-tilelang/torch-tilelang/blob/8f61b00e2c49a819338290ea45f24c655ec51138/src/torch_tilelang/backend.py#L638-L674) 将紧邻 BMM、仅供右操作数使用的三维转置折入 `bmm_nt`，把连续 View 标记为共享存储的 reshape。[ordered.py](https://github.com/easy-tilelang/torch-tilelang/blob/8f61b00e2c49a819338290ea45f24c655ec51138/src/torch_tilelang/ordered.py#L163-L219) 按 FX 顺序检查算子支持、布局、设备、形状和副作用。遇原生节点就结束当前区域。本例全部通过，`off` 和 `profile` 均生成一个 `tilelang_partition_0`，覆盖原始 22/22 个计算节点，原生节点为 0。

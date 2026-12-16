@@ -41,9 +41,7 @@ def graph_digest(gm, inputs):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def model_label(gm, label):
-    if label.strip():
-        return re.sub(r"[^\w-]+", "_", label.strip())[:48]
+def model_label(gm):
     for node in gm.graph.nodes:
         for path, cls in (node.meta.get("nn_module_stack") or {}).values():
             if path in ("", "L['self']"):

@@ -16,7 +16,7 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 | 对照 | 执行方式 | 能回答的问题 |
 | --- | --- | --- |
 | 固定分组 | `split` 每次启动处理两张表，`merged` 一次处理四张表 | 相同分组归约实现下，合并启动对设备和完整调用各有什么影响 |
-| 实际选型 | PyTorch `eager`、`fusion="off"`、`fusion="profile"` | 用户打开融合后实际选中了哪个方案，耗时如何变化 |
+| 实际选型 | PyTorch `eager`、固定基线 `baseline`、自动选优 `optimized` | 框架实际选中了哪个方案，耗时如何变化 |
 
 单表调度与分组调度的线程分工、向量化方式不同。固定对照只在首次导入时指定分组宽度，两边都用[分组归约](../../src/torch_tilelang/schedules/ascend/embedding_bag.py)，保持相同的 32 核预算、128 个线程和 4 元素向量宽度。脚本读取实际生成的内核网格，按同形状表的数量均分，默认每张表分到 4 个核。合并后同时工作的核数会变化，耗时差包含表间并行度的影响，不能直接用作一次启动的固定开销。
 
@@ -30,7 +30,7 @@ do
 done
 ```
 
-每个进程都使用独立的空调优参数缓存，底层 TileLang 编译缓存仍可复用。实际选型沿用框架默认配置，只指定目标后端和融合模式。比较 `plans.profile.partition` 中的 `fusion_decision`、`kernel_count` 和各轮耗时，确认选型和收益能否复现。使用同一个调优参数缓存路径还可测量缓存复用。
+每个进程都使用独立的空调优参数缓存，底层 TileLang 编译缓存仍可复用。自动选优使用默认策略，只指定编译目标。固定基线仅供对照实验使用。比较 `plans.optimized.partition` 中的 `fusion_decision`、`kernel_count` 和各轮耗时，确认选型和收益能否复现。使用同一个调优参数缓存路径还可测量缓存复用。
 
 - 调整 `--bags` 可以改变每表工作量。两种方案的每表核数不一致时，脚本会拒绝对照。
 - 默认每张表使用独立索引与偏移。使用 `--target pto` 可测量 PTO。两端都用 int32，避免向量化归约在 PTO 上分配不支持的 int64 局部变量。
@@ -40,13 +40,13 @@ done
 
 ### 如何读 JSON
 
-时间单位为毫秒。脚本按 `protocol.preparation_order` 依次准备 `split → merged → off → profile`。后面的方案可以直接命中前面方案编译过的内核，尤其是 `profile` 可能选中与 `merged` 相同的内核。`first_call_ms` 仅用于诊断本进程的准备开销，不能用来比较独立冷启动成本或推算调优成本的摊销次数。
+时间单位为毫秒。脚本按 `protocol.preparation_order` 依次准备 `split → merged → baseline → optimized`。后面的方案可以直接命中前面方案编译过的内核，尤其是 `optimized` 可能选中与 `merged` 相同的内核。`first_call_ms` 仅用于诊断本进程的准备开销，不能用来比较独立冷启动成本或推算调优成本的摊销次数。
 
-`--rounds` 控制外部稳态测量轮数（`protocol.rounds`），默认 5 轮。框架内部自动选型的配置轮数 `protocol.selection_rounds` 沿用 `GraphConfig.benchmark_repeats`，默认 3 轮。`protocol.round_statistic` 按指标给出轮内统计方式，`protocol.across_rounds` 表示轮间取中位数。
+`--rounds` 控制外部稳态测量轮数（`protocol.rounds`），默认 5 轮。框架内部自动选型的轮数 `protocol.selection_rounds` 固定为 3 轮。`protocol.round_statistic` 按指标给出轮内统计方式，`protocol.across_rounds` 表示轮间取中位数。
 
 分组候选未被选中时，`fusion_decision` 可能保留前一阶段的决策和样本。请用 `selection_measurement.status` 判断分组候选是否完成计时。缓存命中后若重新搜索，以最后一次采集为准。
 
-| 状态 | 含义及对 `wall_speedup.off_over_profile` 的影响 |
+| 状态 | 含义及对 `wall_speedup.baseline_over_optimized` 的影响 |
 | --- | --- |
 | `measured` | 已取得分组候选的设备样本，`selection_measurement.rounds` 记录实际轮数。即使实测后保留基线，仍按下述稳定性规则计算耗时比。 |
 | `unavailable` | 设备计时不可用，`selection_measurement.reason` 记录原因。保留各方案原始耗时，耗时比为 `null`。 |

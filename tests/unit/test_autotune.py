@@ -130,9 +130,9 @@ def test_single_trace_keeps_two_stage_thresholds(intermediate, expected, base_ms
         assert device == args[1].device  # A host index vector can precede the table.
         return [(10,) * repeats, (intermediate,) * repeats, (7,) * repeats]
 
-    samples = stage.measure(["trial"], args, GraphConfig(), measure)
+    samples = stage.measure(["trial"], args, measure)
     assert samples == ((base_ms,) * 3, (7,) * 3)
-    assert stage.finish(args, GraphConfig()).runner == expected
+    assert stage.finish(args).runner == expected
     assert stage.candidate is None
 
 
@@ -180,7 +180,7 @@ def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch)
     args = (torch.ones(1),)
     result, _ = at.tune(plan, stage, args, None, lambda _: (trial, ()))
     assert not result.fusion_decision.accepted
-    assert result.runner is stage.finish(args, plan.config).runner is intermediate
+    assert result.runner is stage.finish(args).runner is intermediate
 
 
 def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
@@ -194,7 +194,7 @@ def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
     monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
     stage = KernelComparison(SelectedRunner("base", FusionDecision(False, "baseline")), "fused", "unsupported")
     for _ in range(2):
-        result = stage.finish((torch.ones(1),), GraphConfig())
+        result = stage.finish((torch.ones(1),))
         assert result.runner == "fused"
         assert "unsupported" in result.fusion_decision.reason
     assert calls == [["base", "fused"]]
@@ -204,7 +204,7 @@ def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
     ((7, 7, 7), True), ((7, 7.5, 7), False), ((9.4, 9.4, 9.4), False), ((11, 11, 11), False),
 ])
 def test_only_stable_clear_cache_wins_can_stop_sampling(times, clear):
-    assert at._clear_cache_win([(12,)*3, (10,)*3, times], GraphConfig()) is clear
+    assert at._clear_cache_win([(12,)*3, (10,)*3, times]) is clear
 
 
 def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatch, tmp_path):
@@ -233,7 +233,7 @@ def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatc
     assert compiled == [3]
 
 
-def test_bag_search_covers_scalar_and_vector_threads_and_respects_pinned_width():
+def test_bag_search_covers_scalar_and_vector_threads():
     default = at.Schedule(4, 32, 128, 4)
     choices = list(at.search_space(default))
     assert choices[0] == default
@@ -242,7 +242,6 @@ def test_bag_search_covers_scalar_and_vector_threads_and_respects_pinned_width()
         for threads in (64, 128, 256):
             assert at.Schedule(4, 32, threads, lanes) in choices
     assert at.Schedule(4, 16, 128, 4) in choices
-    assert all(s.vector_width == 4 for s in at.search_space(default, auto_vector=False))
     assert all(s.vector_width == 1 for s in at.search_space(at.Schedule(4, 32, 128, 1)))
 
 

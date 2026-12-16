@@ -5,7 +5,8 @@ import torch
 
 import tilelang.testing
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels, _config
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels
 from tests.ascend.test_operators import reduction_program
 from torch_tilelang.schedules.ascend.operators import try_schedule_reduction
 
@@ -25,7 +26,7 @@ def test_short_penultimate_sum_order_after_warmup(monkeypatch, target, extent, c
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     # The wrong pairing loses both small terms in batch 0 and overflows in batch 1.
     rows = torch.tensor([[1.0, 1.0, -1e10, 1e10, 7.0], [3e38, -3e38, 3e38, -3e38, 7.0]], dtype=torch.float32)[:, :extent]
@@ -53,7 +54,7 @@ def test_penultimate_sum_execution(monkeypatch, target, shape, dim, keepdim, dty
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(_config(target, partition_policy="ordered"))
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     # Sparse inputs make every output exactly representable, even across chunks.
     x = torch.zeros(shape, dtype=dtype)

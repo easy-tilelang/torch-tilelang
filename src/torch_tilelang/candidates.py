@@ -13,7 +13,7 @@ from tvm import relax
 from .diagnostics import record
 from .layout import compute_device
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
-from .config import GraphConfig
+from .config import GraphConfig, _ScheduleConfig
 from .horizontal import vector_core_budget
 from .frontend import BAG_RULE, fx_to_relax
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
@@ -84,42 +84,30 @@ def _rewrite_graph(original):
     return fx.GraphModule(original, graph)
 
 
-def _compile_plan(original, args, config, plan, attempts, *, schedule=None, pool=None, defer=False):
+def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
     options = {rule.option: True for rule in plan}
     horizontal = _horizontal_rules(plan)
     if horizontal:
-        cores = vector_core_budget(compute_device(args), config.num_cores)
+        cores = vector_core_budget(compute_device(args), _ScheduleConfig.num_cores)
         options["horizontal_capacity"] = schedule.width if schedule else cores
 
-    while True:
-        gm = _rewrite_graph(original)
-        mod = fx_to_relax(gm, args, matrix_matmul_only=True, **options)
-        targeted = linear_relu_candidate(mod)
-        if targeted is not None:
-            mod = targeted
-        labels = _applied(mod, plan)
-        if not labels:
-            return None, ()
-        if schedule is not None:
-            return build_runner(schedule_module(mod, horizontal, schedule), config, kernel_pool=pool), labels
-        width = group_width(mod, horizontal) if horizontal else 0
-        if width:
-            budget = Schedule(width, cores, config.threads)
-            if cores < config.num_cores:
-                # Keep unrelated kernels on the original partition configuration.
-                mod = schedule_module(mod, horizontal, budget)
-            if defer:
-                lanes = group_vector_width(mod, horizontal, config.vector_width)
-                return LoweredPlan(mod, config, replace(budget, vector_width=lanes)), labels
-        try:
-            return build_runner(mod, config, kernel_pool=pool), labels
-        except Exception as error:
-            # Only retry compilation. No candidate has been launched here.
-            if width <= 2 or width > options["horizontal_capacity"]:
-                raise
-            smaller = (width + 1) // 2
-            attempts.append(f"horizontal width {width} compilation failed: {error}, retry width {smaller}")
-            options["horizontal_capacity"] = smaller
+    mod = fx_to_relax(_rewrite_graph(original), args, matrix_matmul_only=True, **options)
+    targeted = linear_relu_candidate(mod)
+    if targeted is not None:
+        mod = targeted
+    labels = _applied(mod, plan)
+    if not labels:
+        return None, ()
+    if schedule is not None:
+        mod = schedule_module(mod, horizontal, schedule)
+    elif horizontal and (width := group_width(mod, horizontal)):
+        # The tuner owns both regular search and recovery from resource limits.
+        lanes = group_vector_width(mod, horizontal, _ScheduleConfig.vector_width)
+        budget = Schedule(width, cores, _ScheduleConfig.threads, lanes)
+        if cores < _ScheduleConfig.num_cores:
+            mod = schedule_module(mod, horizontal, budget)
+        return LoweredPlan(mod, config, budget), labels
+    return build_runner(mod, config, kernel_pool=pool), labels
 
 
 def profile_rewrites(original, selected, args, config: GraphConfig, *, reference=None, rules=REWRITES, pool=None, comparison=None):
@@ -127,7 +115,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
     nodes = tuple(original.graph.nodes)
     active = tuple(rule for rule in rules if rule.applicable(nodes))
     if not active:
-        return comparison.finish(args, config) if comparison else selected
+        return comparison.finish(args) if comparison else selected
     # Try composition first. If it fails, a single rewrite can still win.
     plans = [active]
     if len(active) > 1:
@@ -136,10 +124,8 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
     pool = pool or KernelPool()
     for plan in plans:
         horizontal = _horizontal_rules(plan)
-        enabled = (horizontal and config.horizontal_autotune
-                   and config.benchmark_backend == "kernel" and compute_device(args).type == "npu")
         try:
-            candidate, labels = _compile_plan(original, args, config, plan, attempts, pool=pool, defer=enabled)
+            candidate, labels = _compile_plan(original, args, config, plan, pool=pool)
             if candidate is None:
                 record("event", "rewrite", rules=[r.option for r in plan], result="no applicable lowering")
                 continue
@@ -154,7 +140,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         if isinstance(candidate, LoweredPlan):
             def compile_variant(schedule):
                 if schedule.width != candidate.default.width:
-                    return _compile_plan(original, args, config, plan, attempts, schedule=schedule, pool=pool)
+                    return _compile_plan(original, args, config, plan, schedule=schedule, pool=pool)
                 mod = candidate.mod
                 if schedule != candidate.default:
                     # Grid and thread changes leave the legalized graph intact.
@@ -164,13 +150,13 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
             stage = comparison or KernelComparison(selected)
             result, applied = tune(candidate, stage, args, reference, compile_variant)
             labels = applied or labels
-            selected = stage.finish(args, config)
+            selected = stage.finish(args)
             comparison = None
         else:
             if comparison:
-                selected = comparison.finish(args, config)
+                selected = comparison.finish(args)
                 comparison = None
-            result = select_fusion(selected.runner, candidate, args, config, reference=reference)
+            result = select_fusion(selected.runner, candidate, args, reference=reference)
         label = " + ".join(labels)
         decision = result.fusion_decision
         record("event", "rewrite", rules=[r.option for r in plan], applied=labels, decision=decision)
@@ -182,7 +168,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         else:
             attempts.append(f"{label} rejected: {decision.reason}")
     if comparison:
-        selected = comparison.finish(args, config)
+        selected = comparison.finish(args)
     if pool.hits or pool.misses:
         attempts.append(f"kernel reuse {pool.hits}, compiler calls {pool.misses}")
     if attempts:

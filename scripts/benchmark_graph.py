@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, make_backend
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
@@ -66,7 +67,7 @@ def summarize_measurements(result):
 
 
 def benchmark_transformer(args, device):
-    config = GraphConfig(target=args.target, partition_policy="ordered", strict=True, fusion="off")
+    config = GraphConfig(target=args.target)
     with torch.no_grad():
         workload = transformer_workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
         compiled, graph = transformer_workloads.compile_and_validate(workload, config)
@@ -80,8 +81,6 @@ def benchmark_transformer(args, device):
             "device_name": torch.npu.get_device_name(device),
             "versions": {name: version(name) for name in ("torch", "torch-npu", "tilelang")},
             "target": config.target,
-            "partition_policy": config.partition_policy,
-            "fusion": config.fusion,
             "graph": graph,
         }
         if args.native_softmax_control:
@@ -165,7 +164,7 @@ def main():
             torch.randn(args.cols, device=device, dtype=dtype),
         ]
     mod = fx_to_relax(torch.fx.symbolic_trace(selected_model), inputs)
-    default_config = GraphConfig(target=args.target, tile_size=args.default_tile, strict=True)
+    default_config = _ScheduleConfig(target=args.target, tile_size=args.default_tile)
     candidate_config = replace(default_config, tile_size=args.candidate_tile)
     variants = {
         "A_default_unfused": build_runner(mod, default_config),

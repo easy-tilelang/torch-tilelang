@@ -2,7 +2,7 @@
 
 本文记录 2026-12-02 的基线与 Softmax、GELU 对照实验。在 `c348d13` 和 `9386f7e` 之间，BF16 `[4,128,128]` 末轴 Softmax 在 AscendC 和 PTO 上均由 7 次内核调用减至 1 次，完整注意力由 14 次减至 8 次。在 `9386f7e` 和 `459f078` 之间，完整前馈层的 GELU 进入了 TileLang 分区。两组跨版本测量的波动均超过报告稳定加速比所用的 2% 阈值。[Softmax 原始数据](softmax-before-after.json) · [GELU 原始数据](gelu-before-after.json)
 
-`c348d13` 的基线与原生 Softmax 对照使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。后续 Softmax、GELU 跨版本测量记录的是 CANN 9.3.0。各组均使用 PyTorch 2.12.0+cpu、torch-npu 2.12.0.post2、BF16、种子 0、静态形状、有序分区和 `fusion="off"`。基线 JSON 记录的 TileLang 发行包版本为 `0.1.15+gitabaa21cb`，跨版本 JSON 还记录了实际源码提交 TileLang `4b03a249` 和 TVM `5fb5cb27e`。[基线环境](ascendc-attention.json) · [跨版本环境](softmax-before-after.json)
+`c348d13` 的基线与原生 Softmax 对照使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。后续 Softmax、GELU 跨版本测量记录的是 CANN 9.3.0。各组均使用 PyTorch 2.12.0+cpu、torch-npu 2.12.0.post2、BF16、种子 0、静态形状、有序分区和 当时的未融合基线。基线 JSON 记录的 TileLang 发行包版本为 `0.1.15+gitabaa21cb`，跨版本 JSON 还记录了实际源码提交 TileLang `4b03a249` 和 TVM `5fb5cb27e`。[基线环境](ascendc-attention.json) · [跨版本环境](softmax-before-after.json)
 
 ## 测量当前检出
 

@@ -14,7 +14,7 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .diagnostics import record
-from .config import GraphConfig
+from .config import _ScheduleConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
@@ -139,7 +139,7 @@ def validate_inputs(
 class _AscendFXImporter(TorchFXImporter):
     """Keep Torch output dtypes while accumulating reduced values in fp32."""
 
-    def __init__(self, *, matrix_matmul_only, horizontal_capacity=GraphConfig.num_cores):
+    def __init__(self, *, matrix_matmul_only, horizontal_capacity=_ScheduleConfig.num_cores):
         super().__init__()
         self.matrix_matmul_only = matrix_matmul_only
         self.transpose_views = {}
@@ -785,7 +785,7 @@ def _transpose_output_attrs(gm, inputs, importer):
 def fx_to_relax(
     gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor], *, matrix_matmul_only: bool = False,
     fuse_bags: bool = False, fuse_gather: bool = False, fuse_normalization: bool = False,
-    horizontal_capacity: int = GraphConfig.num_cores,
+    horizontal_capacity: int = _ScheduleConfig.num_cores,
 ) -> tvm.IRModule:
     """Convert one pure FX partition to unscheduled ``relax.call_tir`` IR.
 

@@ -5,21 +5,20 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
-from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 
 
 def _inputs(shape=(2, 3), dtype=torch.float32):
     return torch.full(shape, 2.0, dtype=dtype), torch.arange(-4, 4, dtype=dtype).view(2, 4), torch.arange(12, dtype=dtype).view(4, 3)
 
 
-def _compile(monkeypatch, model, inputs, policy):
+def _compile(monkeypatch, model, inputs):
     gm = torch.fx.symbolic_trace(model)
     FakeTensorProp(gm).propagate(*inputs)
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))
+    backend = _cpu_backend(monkeypatch)
     return backend(gm, inputs)
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("op, shape", [
     (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=1), (2, 3)),
     (lambda b, x, w: b.addmm(x, w, alpha=-0.0), (2, 3)),
@@ -27,12 +26,12 @@ def _compile(monkeypatch, model, inputs, policy):
     (lambda b, x, w: torch.addmm(b, mat2=w, mat1=x, alpha=0, beta=2), (2, 1)),
     (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=0), (3,)),
 ])
-def test_zero_alpha_keeps_torch_storage_and_broadcast(monkeypatch, policy, op, shape):
+def test_zero_alpha_keeps_torch_storage_and_broadcast(monkeypatch, op, shape):
     def model(b, x, w):
         return op(b, x, w), torch.relu(x)
 
     inputs = _inputs(shape)
-    run = _compile(monkeypatch, model, inputs, policy)
+    run = _compile(monkeypatch, model, inputs)
     bias = inputs[0]
     for _ in range(2):
         bias.add_(1)
@@ -45,15 +44,13 @@ def test_zero_alpha_keeps_torch_storage_and_broadcast(monkeypatch, policy, op, s
         assert result[0].untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
     (part,) = run.graph_report.partitions
     assert part.compiled_calls == 2 and not part.fallback_calls and part.kernel_count == 1
-    if policy == "ordered":
-        (native,) = run.graph_report.native_nodes
-        assert "addmm" in native.name
+    (native,) = run.graph_report.native_nodes
+    assert "addmm" in native.name
     with pytest.raises(UnsupportedGraphError, match="addmm"):
         fx_to_relax(torch.fx.symbolic_trace(model), inputs)
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_addmm_keyword_and_repeated_operands_compile(monkeypatch, policy):
+def test_addmm_keyword_and_repeated_operands_compile(monkeypatch):
     def model(b, x, w):
         return (
             torch.addmm(mat2=w, input=b, mat1=x),
@@ -64,7 +61,7 @@ def test_addmm_keyword_and_repeated_operands_compile(monkeypatch, policy):
 
     x = torch.arange(16.0).view(4, 4)
     inputs = torch.arange(3.0), x, torch.arange(12.0).view(4, 3)
-    run = _compile(monkeypatch, model, inputs, policy)
+    run = _compile(monkeypatch, model, inputs)
     actual = run(*inputs)
     torch.testing.assert_close(actual, model(*inputs), check_stride=True)
     actual[-1].add_(1)
@@ -80,7 +77,7 @@ def test_addmm_scaled_calls_stay_native(monkeypatch, alpha, beta):
         return torch.addmm(b, mat2=w, mat1=x, alpha=alpha, beta=beta), torch.relu(x)
 
     inputs = _inputs((3,))
-    run = _compile(monkeypatch, model, inputs, "ordered")
+    run = _compile(monkeypatch, model, inputs)
     torch.testing.assert_close(run(*inputs), model(*inputs))
     (native,) = run.graph_report.native_nodes
     assert "alpha=1" in native.reason
@@ -123,7 +120,7 @@ def test_addmm_preserves_low_precision_output(monkeypatch, dtype, beta):
         return b.addmm(x, w, beta=beta), torch.relu(x)
 
     inputs = _inputs(dtype=dtype)
-    run = _compile(monkeypatch, model, inputs, "ordered")
+    run = _compile(monkeypatch, model, inputs)
     torch.testing.assert_close(run(*inputs), model(*inputs))
     (native,) = run.graph_report.native_nodes
     assert "addmm" in native.name
@@ -137,7 +134,7 @@ def test_addmm_out_preserves_destination(monkeypatch, op):
         return op(b, x, w, out=buf), torch.relu(x)
 
     inputs = (*_inputs(), torch.full((2, 3), -99.0))
-    run = _compile(monkeypatch, model, inputs, "ordered")
+    run = _compile(monkeypatch, model, inputs)
     reference = tuple(v.clone() for v in inputs)
     actual = run(*inputs)
     torch.testing.assert_close(actual, model(*reference))
@@ -173,7 +170,7 @@ def test_addmm_rejects_replaced_method(monkeypatch):
 
     inputs = _inputs()
     inputs[0].addmm = lambda x, w: inputs[0]
-    run = _compile(monkeypatch, model, inputs, "ordered")
+    run = _compile(monkeypatch, model, inputs)
     assert run(*inputs)[0] is inputs[0]
     with pytest.raises(UnsupportedGraphError, match="standard Tensor.addmm"):
         fx_to_relax(torch.fx.symbolic_trace(model), inputs)

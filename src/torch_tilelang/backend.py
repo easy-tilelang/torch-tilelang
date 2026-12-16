@@ -13,8 +13,6 @@ import torch
 from torch import fx
 from torch._guards import CompileContext
 from torch.fx._lazy_graph_module import _LazyGraphModule
-from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
-from torch.fx.passes.operator_support import OperatorSupportBase
 
 from .compat.tilelang import KernelReport, gemm_stride_reason
 from .diagnostics import Diagnostics, record
@@ -26,12 +24,12 @@ from .fx_ops import (
     function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
     has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_reshape_source, is_plain_tensor,
     native_function_reason, npu_matmul_mode,
-    UnsupportedMatmulMode, reshape_contiguous, rms_norm_argument_reason, tensor_effect_reason, transpose_view_input,
+    UnsupportedMatmulMode, rms_norm_argument_reason, transpose_view_input,
 )
 from .fx_reference import PartitionSources
-from .fx_views import bmm_transpose_operands, is_reshape_call, materialize_views, reshape_view_args, rewrite_bmm_transposes
+from .fx_views import materialize_views, rewrite_bmm_transposes
 from .layout import _linear_storage_for_call, compute_device, has_compact_strides, input_offset_alignment, is_dense_transpose
-from .ordered import NativeNodeReport, partition_in_order, target_name
+from .ordered import NativeNodeReport, partition_in_order
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
 logger = logging.getLogger(__name__)
@@ -65,11 +63,6 @@ class GraphReport:
 
 _METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
 _MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
-_PURE_TORCH_BOUNDARIES = frozenset({
-    torch.sin, torch.cos, torch.tanh, torch.nn.functional.gelu, torch.addmm,
-    torch.rms_norm, torch.nn.functional.rms_norm,
-})
-_PURE_METHOD_BOUNDARIES = frozenset({"sin", "cos", "tanh"})
 
 
 def _is_dtype_query(node: fx.Node) -> bool:
@@ -96,71 +89,7 @@ def _expand_rms_norm_modules(gm):
         node.kwargs = {}
 
 
-def _has_unsafe_effects(gm: fx.GraphModule, example_inputs=()) -> bool:
-    if _has_forward_hooks(gm):
-        return True
-    placeholders = dict(zip((node for node in gm.graph.nodes if node.op == "placeholder"), example_inputs))
-    proven_views = set()
-    for node in gm.graph.nodes:
-        if is_reshape_call(node):
-            if reshape_view_args(node, gm, placeholders) is None:
-                return True
-            continue
-        if bmm_transpose_operands(node, placeholders) is not None:
-            continue
-        source = transpose_view_input(node)
-        if source is not None:
-            # A .t() method on an unknown object can run user code. Only a
-            # known Tensor or a prior proven view may bypass the alias gate.
-            value = example_value(source, placeholders)
-            if source not in proven_views and (not is_plain_tensor(value) or value.ndim != 2):
-                return True
-            proven_views.add(node)
-            continue
-        if node.op in ("call_method", "call_function") and tensor_effect_reason(node) is not None:
-            return True
-        if node.op == "call_method":
-            name = str(node.target)
-            if name not in _METHOD_NAMES and name not in _PURE_METHOD_BOUNDARIES:
-                return True
-        elif node.op == "call_module":
-            module = gm.get_submodule(str(node.target))
-            # An opaque module may mutate its inputs or internal state. Keep
-            # it in its original graph instead of moving partitions across it.
-            if not is_plain_module(module, *_MODULE_TYPES, torch.nn.RMSNorm, torch.nn.GELU):
-                return True
-            if getattr(module, "inplace", False):
-                return True
-        elif node.op == "call_function":
-            if _is_dtype_query(node):
-                continue
-            target = node.target
-            if isinstance(target, torch._ops.OpOverloadPacket):
-                # Without a selected schema the packet may dispatch a write.
-                return True
-            schema = getattr(target, "_schema", None)
-            if schema is not None:
-                if schema.is_mutable:
-                    return True
-                if any(argument.alias_info is not None for argument in schema.returns):
-                    return True
-                random_tag = getattr(torch.Tag, "nondeterministic_seeded", None)
-                if random_tag is not None and random_tag in getattr(target, "tags", ()):
-                    return True
-            name = function_name(target)
-            module = getattr(target, "__module__", "")
-            if schema is None and not module.startswith(("torch", "_operator", "operator", "math")):
-                return True
-            if schema is None and module.startswith("torch") and target not in _PURE_TORCH_BOUNDARIES and (
-                name not in FUNCTION_NAMES or native_function_reason(node) is not None
-            ):
-                # A Torch Python function is not necessarily functional (for
-                # example training batch_norm updates running statistics).
-                return True
-    return False
-
-
-class _SupportedOperators(OperatorSupportBase):
+class _SupportedOperators:
     def __init__(self, placeholders=None):
         self.placeholders = placeholders if placeholders is not None else {}
 
@@ -295,48 +224,43 @@ class _CompiledPartition(torch.nn.Module):
         self._compile_lock = threading.Lock()
 
     def _prepare(self, args):
-        pool = KernelPool() if self.config.fusion == "profile" else None
+        from .fusion import validate_runner
+
+        # A supported FX region can still receive an unsupported runtime layout
+        # or matmul mode. Only explicit capability rejections may use Torch.
         try:
             device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
             mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
-            baseline = build_runner(mod, self.config, kernel_pool=pool)
-            baseline._check_device(device)
-            # A no-op dtype conversion can expose a graph input to an implicit view.
-            baseline._check_reshape_inputs(args)
-            if baseline.kernel_count == 0 and (self.config.partition_policy == "ordered" or self._has_transpose_views):
-                raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
-        except Exception as error:
-            # This region only constructs and compiles IR. Kernel execution,
-            # including validation/profiling below, is outside this catch.
-            if self.config.strict:
-                raise
-            logger.debug("Ascend partition %s uses Torch: %s", self.report.name, error, exc_info=True)
+        except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
-            return self.reference.forward, f"{type(error).__name__}: {error}", mode
+            return self.reference.forward, str(error), mode
 
-        from .fusion import GraphValidationError, validate_runner
-
+        pool = KernelPool()
+        baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
-            validate_runner(baseline, self.reference, args)
-        except GraphValidationError as error:
-            if self.config.strict:
-                raise
+            baseline._check_device(device)
+            baseline._check_reshape_inputs(args)
+        except UnsupportedGraphError as error:
             return self.reference.forward, str(error), None
+        if not baseline.kernel_count:
+            raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
+        validate_runner(baseline, self.reference, args)
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
-        # Only the imported operation knows its dtype after internal casts.
-        mode = "FP32" if baseline.requires_fp32_matmul else None
-        if self.config.fusion != "profile":
-            return baseline, None, mode
+        runner = self._optimize(mod, baseline, args, pool)
+        if self.diagnostics:
+            from .diagnostics import report_timing
+            report_timing(baseline, getattr(runner, "runner", runner), args)
+        return runner, None, "FP32" if baseline.requires_fp32_matmul else None
 
+    def _optimize(self, mod, baseline, args, pool):
         from .candidates import profile_rewrites
 
         selected, comparison = self._initial_fusion(mod, baseline, args, pool)
-        runner = profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
-        return runner, None, mode
+        return profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
 
     def _initial_fusion(self, mod, baseline, args, pool):
         """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""
-        from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, select_fusion, validate_runner
+        from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, validate_runner
 
         if baseline.kernel_count < 2:
             return SelectedRunner(baseline, FusionDecision(False, "no kernels to combine")), None
@@ -349,21 +273,13 @@ class _CompiledPartition(torch.nn.Module):
             logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
             selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
         else:
-            if self.config.benchmark_backend == "kernel" and compute_device(args).type == "npu":
-                selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
-                try:
-                    validate_runner(candidate, self.reference, args)
-                except GraphValidationError as error:
-                    selected.fusion_decision = FusionDecision(False, str(error))
-                else:
-                    return selected, KernelComparison(selected, candidate, full_failure)
+            selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
+            try:
+                validate_runner(candidate, self.reference, args)
+            except GraphValidationError as error:
+                selected.fusion_decision = FusionDecision(False, str(error))
             else:
-                selected = select_fusion(baseline, candidate, args, self.config, reference=self.reference)
-                if full_failure:
-                    decision = selected.fusion_decision
-                    selected.fusion_decision = replace(
-                        decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {full_failure})"
-                    )
+                return selected, KernelComparison(selected, candidate, full_failure)
         record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
         return selected, None
 
@@ -424,8 +340,7 @@ def _fallback(original: Callable, reason: str, report: GraphReport | None = None
 
 
 def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
-    # FX's capability partitioner assigns operator.getitem to its tuple
-    # producer. A tensor gather instead depends on three independent tensors.
+    # Expose the three independent tensor operands of a paired gather.
     changed = False
     for node in gm.graph.nodes:
         if node.target is operator.getitem and (args := paired_index_args(node)) is not None:
@@ -478,17 +393,15 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         # Resolve environment defaults when Dynamo compiles the graph, even
         # if the named entry point was already loaded earlier in the process.
         local_config = GraphConfig(**options) if config is None else replace(config, **options)
-        diagnostics = local_config.diagnostics
-        label = local_config.diagnostics_label
-        if diagnostics or label:
-            # Reporting must never change pool keys, schedule cache hits or generated code.
-            local_config = replace(local_config, diagnostics=False, diagnostics_label="")
+        debug = local_config.debug
+        if debug:
+            local_config = replace(local_config, debug=False)
         context = _resolve_graph_context(local_config)
         local_config = _resolved_config(local_config, context)
-        if not diagnostics:
+        if not debug:
             return compile_graph(gm, example_inputs, local_config, context)
         try:
-            dump = Diagnostics(diagnostics, gm, example_inputs, local_config, label)
+            dump = Diagnostics(debug, gm, example_inputs, local_config)
         except Exception:
             logger.warning("Cannot initialize graph diagnostics", exc_info=True)
             return compile_graph(gm, example_inputs, local_config, context)
@@ -512,7 +425,6 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                     logger.warning("Cannot publish graph diagnostics", exc_info=True)
             return run
 
-        ordered = local_config.partition_policy == "ordered"
         # Exported graphs retain their original compile ID. Only a graph from
         # the active Dynamo callback has a synthetic root whose hooks we skip.
         original = gm
@@ -521,15 +433,8 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             # The lazy forward calls gm(...) on its first execution.
             _LazyGraphModule.force_recompile(gm)
             original = gm.forward
-        unsafe = _has_forward_hooks(gm) if ordered else _has_unsafe_effects(gm, example_inputs)
-        if unsafe:
-            if local_config.strict:
-                raise UnsupportedGraphError("Graph contains mutation, aliases, or opaque effects")
-            return publish(_fallback(original, "Graph contains mutation, aliases, or opaque effects"))
-        if not ordered and any(not isinstance(value, torch.Tensor) for value in example_inputs):
-            if local_config.strict:
-                raise UnsupportedGraphError("Graph requires tensor-only static inputs")
-            return publish(_fallback(original, "Graph requires tensor-only static inputs"))
+        if _has_forward_hooks(gm):
+            return publish(_fallback(original, "Graph contains forward hooks"))
         # Copy graph structure while retaining the user's modules and tensors.
         # Deep-copying the entire module could duplicate NPU parameters.
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
@@ -557,41 +462,14 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
         support = _SupportedOperators(placeholders)
         report = GraphReport()
-        if ordered:
-            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
-        else:
-            partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)
-            partitions = [
-                p for p in partitioner.propose_partitions()
-                if any(transpose_view_input(n) is None and n.target is not reshape_contiguous for n in p.nodes)
-            ]
-            if partitions:
-                partitioned = partitioner.fuse_partitions(partitions, prefix="tilelang_partition_")
-            planned = {
-                str(node.target): ((), ()) for node in partitioned.graph.nodes
-                if node.op == "call_module" and str(node.target).startswith("tilelang_partition_")
-            } if partitions else {}
+        planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
         if not planned:
-            if local_config.strict:
-                raise UnsupportedGraphError("Graph has no supported Ascend partitions")
             return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():
             status = PartitionReport(name, target_backend=context.module.name, node_names=node_names, targets=targets)
             report.partitions.append(status)
             region = partitioned.get_submodule(name)
-            try:
-                reference = sources.reference(region)
-            except UnsupportedGraphError as error:
-                if local_config.strict:
-                    raise
-                # No graph operation has run yet. Discard the entire rewrite
-                # if its original inputs and outputs cannot be reconstructed.
-                return publish(_fallback(original, str(error)))
-            if not ordered:
-                # Use the recovered FX operations before any many-to-one rewrites.
-                ops = [n for n in reference.graph.nodes if n.op.startswith("call_")]
-                status.node_names = tuple(n.name for n in ops)
-                status.targets = tuple(map(target_name, ops))
+            reference = sources.reference(region)
             partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))
 
         guard = _manual_graph_guard(gm) if original is gm else None
@@ -600,8 +478,6 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             # Check before any partition or native effect runs.
             reason = guard() if guard is not None else ("Graph contains global forward hooks" if has_global_forward_hooks() else None)
             if reason:
-                if local_config.strict:
-                    raise UnsupportedGraphError(reason)
                 report.fallback_reason = reason
                 return original(*args)
             report.fallback_reason = None
