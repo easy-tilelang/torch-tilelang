@@ -292,12 +292,16 @@ def command_passed(record):
     return record["exit_code"] == 0 and record.get("acceptance_passed") is not False
 
 
-def validate_partitions(partitions, backend):
-    assert partitions and all(
+def validate_partitions(partitions, backend, *, name="Benchmark", calls=None):
+    if not partitions or not all(
         p["compiled"] and p["kernel_count"] > 0 and p["compiled_calls"] > 0
         and not p["fallback_calls"] and p["target_backend"] == backend
         for p in partitions
-    ), f"Expected compiled {backend} kernels without fallback"
+    ):
+        raise AssertionError(f"{name} did not consistently use {backend} kernels")
+    # Each invocation of a static graph runs every compiled partition once.
+    if calls is not None and any(p["compiled_calls"] != calls for p in partitions):
+        raise AssertionError(f"{name} expected {calls} compiled calls per partition")
 
 
 def validate_soak(path, backend, seconds, min_calls):
@@ -311,9 +315,7 @@ def validate_soak(path, backend, seconds, min_calls):
                       for dtype in ("float16", "bfloat16", "float32")}
     assert len(cases) == len(expected_names) and {case["name"] for case in cases} == expected_names, "Incomplete soak cases"
     for case in cases:
-        partitions = case["partitions"]
-        validate_partitions(partitions, backend)
-        assert sum(p["compiled_calls"] for p in partitions) == case["calls_including_warmup"], "Call count mismatch"
+        validate_partitions(case["partitions"], backend, name=case["name"], calls=case["calls_including_warmup"])
     assert sum(case["calls_including_warmup"] for case in cases) == result["calls"] + 10 * len(cases), "Warmup accounting mismatch"
     samples = result["memory_samples"]
     assert len(samples) >= 2, "Missing memory samples"

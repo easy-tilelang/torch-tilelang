@@ -18,9 +18,10 @@ import torch
 import torch.nn.functional as F
 
 import torch_tilelang
-from torch_tilelang import GraphConfig, autotune, fx_to_relax, make_backend
+from torch_tilelang import GraphConfig, autotune, make_backend
 from torch_tilelang.candidates import _rewrite_graph
 from torch_tilelang.config import _ScheduleConfig
+from torch_tilelang.frontend import import_partition
 from torch_tilelang.fusion import MEASUREMENT_ROUNDS
 from torch_tilelang.compat.profiler import measure_kernel_plans
 from torch_tilelang.errors import MeasurementUnavailableError
@@ -84,13 +85,13 @@ def prepare(inputs, config, width=None):
     # Only the fixed comparison overrides grouping. Keep the actual Dynamo,
     # partition and runtime guard paths for the synchronized graph timings.
     def lower(graph, args, **options):
-        return fx_to_relax(_rewrite_graph(graph), args, fuse_bags=True, horizontal_capacity=width, **options)
+        return import_partition(_rewrite_graph(graph), args, fuse_bags=True, horizontal_capacity=width, **options)
 
     call = partial(torch.compile(sums, backend=capture, fullgraph=True, dynamic=False), *inputs)
     # Fixed comparisons bypass selection only inside this experiment.
     fixed = patch("torch_tilelang.backend._CompiledPartition._optimize", lambda self, mod, base, *_: base)
     with (fixed if width is not None else nullcontext(),
-          patch("torch_tilelang.backend.fx_to_relax", lower) if width else nullcontext()):
+          patch("torch_tilelang.backend.import_partition", lower) if width else nullcontext()):
         torch.npu.synchronize()
         start = perf_counter()
         result = call()

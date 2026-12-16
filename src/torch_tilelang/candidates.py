@@ -15,7 +15,7 @@ from .layout import compute_device
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig, _ScheduleConfig
 from .horizontal import vector_core_budget
-from .frontend import BAG_RULE, fx_to_relax
+from .frontend import BAG_RULE, import_partition
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
 from .fx_ops import bmm_nt, paired_index_args
 from .ops import normalization
@@ -91,7 +91,7 @@ def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
         cores = vector_core_budget(compute_device(args), _ScheduleConfig.num_cores)
         options["horizontal_capacity"] = schedule.width if schedule else cores
 
-    mod = fx_to_relax(_rewrite_graph(original), args, matrix_matmul_only=True, **options)
+    mod = import_partition(_rewrite_graph(original), args, **options)
     targeted = linear_relu_candidate(mod)
     if targeted is not None:
         mod = targeted

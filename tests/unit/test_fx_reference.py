@@ -118,7 +118,7 @@ def force_fallback(monkeypatch):
         raise UnsupportedGraphError("deliberate import failure")
 
     monkeypatch.setattr(backend._CompiledPartition, "_prepare", record)
-    monkeypatch.setattr(backend, "fx_to_relax", reject)
+    monkeypatch.setattr(backend, "import_partition", reject)
     return references
 
 

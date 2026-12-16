@@ -106,24 +106,22 @@ def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
 
 def test_diagnostic_fallback_and_new_graph(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-
-    def reject(*args, **kwargs):
-        raise UnsupportedGraphError("unsupported layout")
-
     backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=True))
-    monkeypatch.setattr("torch_tilelang.backend.fx_to_relax", reject)
-    x = torch.randn(5)
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
-    run = backend(gm, (x,))
+    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    x = torch.arange(5)
+    # A partition planned for floating inputs can receive a different signature.
+    run = backend(gm, (x.float(),))
     torch.testing.assert_close(run(x), gm(x))
     root, report = _load(run)
     assert root.parent == tmp_path / "torch_tilelang_debug"
     version = next(iter(report["partitions"].values()))["versions"][0]
-    assert "unsupported layout" in version["events"][-1]["fallback"]
+    assert "int64" in version["events"][-1]["fallback"]
     assert not version["launches"]
-    other = backend(torch.fx.symbolic_trace(lambda x: torch.sin(x)), (x,))
+    other = backend(gm, (x,))
     root2, report2 = _load(other)
     assert root2 != root and report2["fallback_reason"]
+    native, = report2["native_nodes"]
+    assert "int64" in native["reason"]
 
 
 def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
@@ -269,6 +267,32 @@ def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_pat
         baseline_kernels=2, selected_kernels=2, baseline_us=16, selected_us=16, speedup=1,
     )
     assert "原始基线 μs" in (root / "index.html").read_text()
+
+
+def test_debug_preserves_failure_during_supplemental_timing(tmp_path, monkeypatch):
+    from torch_tilelang.compat import profiler
+
+    def measure(runners, inputs, device, repeats):
+        if inputs[0].numel() == 4:
+            return [(0.001,) * repeats]
+        raise RuntimeError("device synchronization failed")
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    x = torch.randn(4)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=_compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    with pytest.raises(RuntimeError, match="device synchronization failed"):
+        run(torch.randn(8))
+
+    root, data = _load(run)
+    (name, part), = data["partitions"].items()
+    previous, failed = part["versions"]
+    assert "device" in previous and "device" not in failed
+    assert "device synchronization failed" in failed["error"]
+    assert data["device_summary"]["partitions"][name]["reason"] == failed["error"]
+    assert data["device_summary"]["total"] is None
+    assert failed["error"] in (root / "index.html").read_text()
 
 
 def test_debug_preserves_original_baseline_across_rewrites(tmp_path, monkeypatch):

@@ -15,9 +15,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from torch_tilelang.capabilities.core import SupportStatus
+from torch_tilelang.capabilities.registry import check_node
 from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, build_runner, fx_to_relax, make_backend
 from torch_tilelang.frontend import UnsupportedGraphError, validate_inputs
+from torch_tilelang.schedules.ascend import UnsupportedScheduleError
 from tvm import relax, tirx
 
 
@@ -491,7 +494,7 @@ def test_output_reshape_requires_a_kernel_allocation():
 @pytest.mark.parametrize("transpose", [False, True], ids=["slice", "transpose"])
 def test_reduction_schedule_rejects_direct_view_read(transpose):
     from torch_tilelang.layout import OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR
-    from torch_tilelang.schedules.ascend import UnsupportedScheduleError, schedule_primfunc
+    from torch_tilelang.schedules.ascend import schedule_primfunc
 
     x = torch.arange(32, dtype=torch.float32).view(2, 16)
     gm = torch.fx.symbolic_trace(lambda a: a.sum(dim=-1))
@@ -831,8 +834,6 @@ def test_bmm_element_limit_includes_batch(monkeypatch, m, k, n):
     ],
 )
 def test_bmm_explicit_outputs_stay_native(target, use_out):
-    from torch_tilelang.backend import _SupportedOperators
-
     graph = torch.fx.Graph()
     x, y = graph.placeholder("x"), graph.placeholder("y")
     kwargs = {"out": x} if use_out else {}
@@ -842,7 +843,7 @@ def test_bmm_explicit_outputs_stay_native(target, use_out):
     graph.output(value)
     gm = torch.fx.GraphModule({}, graph)
     inputs = (torch.ones(2, 3, 3, dtype=torch.float16),) * 2
-    assert not _SupportedOperators().is_node_supported({}, value)
+    assert check_node(value, {}, {}, validate_inputs).status is SupportStatus.UNSUPPORTED
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, inputs)
 
@@ -1377,8 +1378,6 @@ def test_torch_compile_keeps_external_add_native(monkeypatch):
 
 @pytest.mark.parametrize("case", ["external", "external_packet", "rounding", "scalar_int", "out", "python_out"])
 def test_partition_and_frontend_reject_unhandled_targets(case):
-    from torch_tilelang.backend import _SupportedOperators
-
     graph = torch.fx.Graph()
     x, y = graph.placeholder("x"), graph.placeholder("y")
     if case in ("external", "external_packet"):
@@ -1394,7 +1393,7 @@ def test_partition_and_frontend_reject_unhandled_targets(case):
         target = torch.add if case == "python_out" else torch.ops.aten.add.out
         value = graph.call_function(target, (x, y), {"out": x})
     graph.output(value)
-    assert not _SupportedOperators().is_node_supported({}, value)
+    assert check_node(value, {}, {}, validate_inputs).status is SupportStatus.UNSUPPORTED
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(torch.fx.GraphModule({}, graph), (torch.ones(4), torch.ones(4)))
 
@@ -1608,15 +1607,19 @@ def test_mutation_keeps_write_in_place_and_compiles_following_region(monkeypatch
     assert run.graph_report.partitions[0].compiled_calls == 1
 
 
-def test_backend_propagates_compilation_failure(monkeypatch):
+@pytest.mark.parametrize("failure", [UnsupportedGraphError, UnsupportedScheduleError])
+def test_backend_propagates_compilation_failure(monkeypatch, failure):
     def reject(_func, _config):
-        raise UnsupportedGraphError("unsupported schedule")
+        raise failure("unsupported schedule")
 
     backend = _cpu_backend(monkeypatch, compiler=reject)
     gm = torch.fx.symbolic_trace(lambda x, y: x + y)
     x, y = torch.randn(2, 4), torch.randn(2, 4)
-    with pytest.raises(UnsupportedGraphError, match="unsupported schedule"):
-        backend(gm, (x, y))(x, y)
+    run = backend(gm, (x, y))
+    with pytest.raises(failure, match="unsupported schedule"):
+        run(x, y)
+    part, = run.graph_report.partitions
+    assert part.compiled_calls == part.fallback_calls == 0
 
 
 def test_entirely_unsupported_graph_runs_in_torch():
@@ -1889,7 +1892,6 @@ def test_aten_out_overload_keeps_write_and_alias(monkeypatch):
 @pytest.mark.parametrize("fn, module", [(torch.nn.functional.silu, torch.nn.SiLU), (torch.nn.functional.relu, torch.nn.ReLU)])
 def test_mutating_activation_writes_once_and_preserves_alias(monkeypatch, form, fn, module):
     from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-    from torch_tilelang.backend import _SupportedOperators
 
     graph = torch.fx.Graph()
     modules = {}
@@ -1910,7 +1912,7 @@ def test_mutating_activation_writes_once_and_preserves_alias(monkeypatch, form, 
     gm = torch.fx.GraphModule(modules, graph)
     x = torch.tensor([-2.0, 0.0, 3.0])
     FakeTensorProp(gm).propagate(x)
-    assert not _SupportedOperators().is_node_supported(modules, written)
+    assert check_node(written, modules, {}, validate_inputs).status is SupportStatus.UNSUPPORTED
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, (x,))
 

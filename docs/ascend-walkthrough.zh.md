@@ -35,7 +35,7 @@ python -m torch_tilelang.lookup grouped_embedding_bag_d3e8373d_kernel --root ./r
 Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信息的 SHA-256 前 8 位，完整摘要见 `report.json` 的 `graph_digest`。模型标签、时间、权重数值和融合策略不参与计算。该标识用于检索，不能证明两张图语义相同。捕获方式、设备或输入规格变化可能改变摘要。短 Hash 可能碰撞，同一 Kernel 也可能多次出现，查询会保留全部匹配项。跨图搜索只读取各图的 `summary.json`。
 
 - **设备计算耗时** 对照原始 TileLang 基线与最终执行方案。基线已通过 Torch 参考校验，尚未参加融合选优。即使中途选中多个候选，基线也保持不变。每个分区取最近一次准备的规格，列出内核启动次数、每轮设备样本的中位数（μs）和加速比。合计为各分区中位数之和，加速比为两列合计之比。统计范围仅含 TileLang 分区，不含原生节点、主机开销或编译时间。
-- **原始样本** `report.json` 的 `device_summary` 包含各分区和合计，`partitions` 下每个分区的 `versions[].device` 保存最初基线和最终方案的毫秒样本。没有可测候选时，调试模式会对已校验的基线补测一次，基线被保留时只计时一个方案。缺少样本时标明原因，合计为 `null`。
+- **原始样本** `report.json` 的 `device_summary` 包含各分区和合计。调试模式为尚无样本的方案补测，基线与最终方案相同时只测一次。`versions[].device` 保存完整的毫秒样本或计时不可用的原因。若补测时内核启动或同步失败，报告在该版本的 `error` 中记录异常，页面显示失败原因，设备异常继续向上传播。任一分区缺少样本时，合计为 `null`。
 - **FX 与分区断点** 展示 Dynamo 传给后端的节点、输入依赖、模块路径、源码栈和张量规格。模块路径和源码取决于 FX 元数据。点击 Kernel 名称可跳到对应启动位置。原生边界和编译回退分开记录。后端看不到 Dynamo 捕获前的代码或图间断点原因，排查图间中断可另开 `TORCH_LOGS=graph_breaks`。
 - **执行计划** 按启动顺序列出来源节点、实际符号、缓冲区 ABI、调度和 TIR。映射通过 FX 原始节点、导入时的 Relax 变量及融合前后数据依赖恢复。图中显式的共享存储视图单独列出。高维线性投影恢复输出形状时，来源节点归到投影内核。无法核对的映射保留为空。相同符号的多次启动分别展示。源码中相邻的算子未合并，并不能说明已尝试过该组合。
 - **候选与调优记录** 可查看候选分组、失败的 PrimFunc、失败 IR、正确性与时间判定、缓存和最终选择。调优时间是分区测量结果，原始样本为毫秒，页面显示中位数微秒。通过收益阈值的方案可能在后续择优中被替换。未执行的候选没有测量值。逐算子时间需用实际 Kernel 名称及启动次序关联 msprof。
@@ -63,6 +63,7 @@ Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信�
 │ 注册层   torch_dynamo_backends entry point     │
 ├──────────────────────────────────────────────┤
 │ 后端层   backend.py（安全判定/分区/降级）        │
+│ 算子准入 capabilities/（分区与导入共用）        │
 │ 前端层   frontend.py（FX → Relax → TIR）        │
 │ 调度层   schedules/ascend/*（Ascend 调度）      │
 │ 运行时   runtime.py（执行计划/内存生命周期）      │
@@ -79,7 +80,8 @@ Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信�
 | --- | --- | --- |
 | 后端注册 | [pyproject.toml](../pyproject.toml) | 注册 `tilelang`、`torch_tilelang_ascend` 两个后端名 |
 | 后端入口 | `backend.py` | 配置解析、安全判定、有序分区、分区编译、降级、报告 |
-| 分区规则 | [fx_ops.py](../src/torch_tilelang/fx_ops.py)、[ordered.py](../src/torch_tilelang/ordered.py) | 算子身份与参数检查、有序分区边界 |
+| 有序分区 | [ordered.py](../src/torch_tilelang/ordered.py) | 按 FX 顺序组合相邻节点，记录原生边界 |
+| 算子准入 | [capabilities/registry.py](../src/torch_tilelang/capabilities/registry.py)、[fx_ops.py](../src/torch_tilelang/fx_ops.py) | 分区和导入共用算子约束，复用 FX 参数绑定与重载检查 |
 | 前端 | `frontend.py` | FX→Relax 转换、数值语义修正、输入契约校验 |
 | 调度 | `schedules/ascend/` | 调度族选择、SIMT/VF、归约、GEMM+epilogue |
 | 运行时 | `runtime.py` | IR 校验、kernel 编译、执行计划、Torch 张量生命周期 |
@@ -196,13 +198,15 @@ sin                    Torch 执行
 y
 ```
 
-分区之间传递的仍然是 Torch Tensor，整个模型按图中的依赖执行。这里划分的是计算图中的算子组，并不切分输入张量。对含写入、视图或未知调用的图，执行范围取决于所选分区策略。
+分区之间传递 Torch Tensor，整个计算图按原有依赖执行。分区只对算子分组，输入张量保持完整。
 
 **一个分区可以启动多个内核。** 本例的 `add → relu → mul` 在基线中启动三个内核。后端会尝试合并，候选通过调度、数值校验和设备耗时检查后才会被采用。
 
 #### 代码中的分区流程
 
-后端检查前向 hook、算子身份、重载、输入布局和参数。标准 RMSNorm 模块可展开为带权重输入的函数调用。框架按执行顺序把受支持的连续节点组成分区，写入、第三方算子及其他原生边界保留在原位置。单独的视图或只含视图与类型转换的区域保留给 Torch。[分区入口](../src/torch_tilelang/backend.py) · [有序分区实现](../src/torch_tilelang/ordered.py)
+后端检查前向 hook，并将符合条件的标准 RMSNorm 模块展开为带权重输入的函数调用。[有序分区器](../src/torch_tilelang/ordered.py) 按 FX 顺序调用 [`check_node`](../src/torch_tilelang/capabilities/registry.py)，根据调用身份、参数、已知输入及输出信息检查[算子支持范围](architecture-v2.zh.html#operators)。
+
+检查通过的相邻节点可以组成分区。已知不支持的调用在原位置交给 Torch，写入和只含视图或类型转换的区域也留在 Torch。普通 `symbolic_trace` 图即使没有输出元数据，仍会检查已知输入的布局和归约轴。例如，矩阵的 `x.sum(0)` 以及不支持的跨步切片读取都留在 Torch。允许延后判断的约束在导入分区时按实际操作数复核。
 
 <a id="partition-report"></a>
 
@@ -234,7 +238,7 @@ print([(p.kernel_count, p.compiled_calls, p.fallback_calls) for p in report.part
 print([(p.target_backend, p.execution_backend) for p in report.partitions if p.compiled_calls])
 ```
 
-本例应看到一个 `sin` 原生节点，以及两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核，二者均执行 1 次且无回退。最后一行显示各编译分区的代码生成模块和 TileLang 实际选择的执行适配器。切换到 `target="pto"` 后可用同一段代码核对执行情况。
+本例应看到一个 `sin` 原生节点，以及两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核。一次图调用后，两个分区各有 `compiled_calls=1`、`fallback_calls=0`。`kernel_count` 只统计选中方案每次执行的启动次数，首次选优可能编译更多候选内核。最后一行显示各编译分区的代码生成模块和 TileLang 实际选择的执行适配器。切换到 `target="pto"` 后可用同一段代码核对执行情况。
 
 直接向 `make_backend` 提供已有 FX 图时，运行器在执行前核对图引用的属性、子模块、已折入图中的选项和前向 hook。原位更新 buffer 的值时仍可复用计划。替换根模块的 buffer、修改 ReLU 的 `inplace` 或新加局部 hook 时，执行当前原图并在报告中记录原因。还原这些状态后可以继续复用。要按新状态编译或更改 FX 图结构，需重新构造运行器。[状态回归测试](../tests/unit/test_fx_state.py)
 
@@ -311,13 +315,13 @@ assert activated[2, 1].item() == 5
 
 #### 4.5.2 FX → Relax
 
-`fx_to_relax` 把分区转换为未调度的 Relax/TIR。[FX 导入器](../src/torch_tilelang/frontend.py)
+基线和 FX 改写候选通过 [`import_partition`](../src/torch_tilelang/frontend.py) 导入。导入器用实际输入和中间值的类型、形状复核算子约束。若此时确认超出支持范围，基线分区执行原始 FX，改写候选则被放弃。单独调用 `fx_to_relax` 可表达更广的离线 IR，例如带批次广播的 `matmul`。成功导入 IR 不保证存在可用的 Ascend 调度。
 
 1. 再次校验输入（`require_npu=False`），拒绝 forward hook；
 2. 构造 `_AscendFXImporter`，扩展 `create_convert_map`：
    - 二维 `matmul/mm` 和同批次三维 `bmm` 使用 FP32 累加，并返回输入 dtype。
-   - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。二维及以上的紧凑无偏置输入 `[...,K]` 与同类型权重 `[N,K]` 在 `K > 1` 时，矩阵乘直接读取原权重，无需单独转置。三维及以上输入还会用共享存储的视图合并前导维度，计算后直接用内核分配的存储返回形状为 `[...,N]` 的独立结果。在 `torch.no_grad()` 下可以对该结果调用 `detach_()`，后续显式的 `view` 仍与它共享存储。支持 FP16、BF16、FP32，沿用矩阵规模、搬运跨度及精度检查。三维及以上输入的 K 为 1 时保留原生执行，避免改变零的符号。[高维线性投影测试](../tests/ascend/test_batched_linear_kernel.py)
-   - `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。若静态紧凑输入均为 FP16 或均为 BF16，拼接后立即转为 FP32，可在同一个内核中按段读取、转换并写回。其他类型组合或额外变换不走此候选。[拼接测试](../tests/ascend/test_concat_cast.py)
+   - `F.linear` 用 FP32 累加并加上可选偏置，随后转回输入类型。即使下游紧接 `.float()`，也会保留 Linear 输出的舍入和溢出语义。二维及以上的紧凑无偏置输入 `[...,K]` 与同类型权重 `[N,K]` 在 `K > 1` 时，矩阵乘直接读取原权重，无需单独转置。三维及以上输入还会用共享存储的视图合并前导维度，计算后直接用内核分配的存储返回形状为 `[...,N]` 的独立结果。在 `torch.no_grad()` 下可以对该结果调用 `detach_()`，后续显式的 `view` 仍与它共享存储。支持 FP16、BF16、FP32，沿用矩阵规模、搬运跨度及精度检查。三维及以上仅适用无偏置投影，K 为 1 时保留原生执行，避免改变零的符号。[高维线性投影测试](../tests/ascend/test_batched_linear_kernel.py)
+   - 同类型浮点张量的 `torch.cat` 解析位置参数、`dim` 和别名 `axis`，缺省时沿第 0 维拼接。若静态紧凑输入均为 FP16 或均为 BF16，拼接后立即转为 FP32，可在同一个内核中按段读取、转换并写回。其他类型组合或额外变换不走此候选。[拼接测试](../tests/ascend/test_concat_cast.py)
    - 张量索引支持三维输入的 `x[:, i, j]`，其中 `i` 和 `j` 是等长的一维整数向量。后端将 `x[0]` 这类张量整数索引留给 Torch。直接导入不支持的索引时抛出 `UnsupportedGraphError`。
    - 单表 `embedding_bag` 支持无填充、无逐样本权重的求和模式。按偏移分段，用 FP32 累加，最后一次性转回表的类型。按当前 Ascend 求和语义，`include_last_offset=True` 时袋数为偏移数减一，末袋读至索引向量末尾，即使末偏移小于索引总数。CPU eager 在这种情况下可能提前截断。[真机测试](../tests/ascend/test_embedding_bag_execution.py)
    - `torch.addmm`、`Tensor.addmm` 和 `aten.addmm.default` 使用相同的参数规则。矩阵与可广播的偏置均为 FP32、`alpha=1`、`beta` 为 0 或 1 时，后端可将其转换为矩阵乘和可选的偏置加法。`beta=0` 时仍校验偏置形状和类型，但不读取其数值，避免传播 NaN。
@@ -354,7 +358,7 @@ assert activated[2, 1].item() == 5
   - 决定向量宽度（`(7,65)` 末维 65 不满足 4 对齐 → **vector_width=1**）；
   - 生成 `blockIdx.x`（核）+ `SIMT_VF`（线程域）结构。
 - **专用 Softmax**：连续、零偏移的三维输入沿末轴归一化且输入输出同类型时，BF16 宽度 128、FP32 宽度 128、256、512 或 1024 可使用单内核。其他受支持的形状、轴或类型组合沿用分解路径。[Softmax 调度](../src/torch_tilelang/schedules/ascend/softmax.py)
-- **reduction**：支持末轴及三维输入的中间轴，四维及以上的浮点输入还支持倒数第二轴求和，sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。一维 `mean(-1)` 返回标量时，当前调度可能拒绝 TVM 生成的终结块，导致基线编译报错。
+- **reduction** 中的 sum/mean 使用 FP32 累加，max 显式处理 NaN 与全 `-inf`。可编译的归约轴和标量输出限制见[算子支持表](architecture-v2.zh.html#operators)。
   - 对紧凑的 `[B,R,C]`，当 `2 ≤ R ≤ 8` 且 `C ≥ 32` 时，中间轴求和与均值让相邻线程读取相邻列，每个线程用平衡加法树对一列求和。四维及以上的紧凑浮点输入也支持沿倒数第二轴求和，可保留或移除该维。不限制末轴列数。归约长度为 1 时复制到独立输出，长度为 2 到 8 时逐列求和。只有一列时，归约轴连续，每轮将相邻元素配对相加，落单的尾项留到下一轮。多列时，按归约轴下标的奇偶递归分组求和。交替归一化的短轴求和也按这两种步长选择加法顺序。更长的轴使用通用分块归约，全负零输入可能得到正零。[短轴求和测试](../tests/ascend/test_penultimate_sum.py)
   - 框架自动对 `(values.float() * weights).sum(dim=-2)` 尝试融合。紧凑输入为三维及以上的 `[...,R,C]`，要求 `2 ≤ R ≤ 8`、`C ≥ 32`，权重须为 FP32 `[...,R,1]` 且前导维完全相同。输出为 FP32，支持保留归约维。后续降精度转换单独执行。调度检查广播索引和完整求和域。该候选在 AscendC 上关闭乘加收缩，保留各项乘积的 FP32 舍入。若工具链不支持相应编译选项，候选编译失败时保留已验证方案。[加权求和测试](../tests/ascend/test_fused_reduction.py) · [高维输入](../tests/ascend/test_penultimate_weighted_sum.py)
   - 对三维及以上紧凑 FP32 输入，后端可将 `x = x / (x.sum(dim, keepdim=True) + eps)` 沿最后两轴交替执行的连续步骤合成一个内核。每个线程在本地保存一整个小矩阵，按原顺序更新，最后写回。末两维各为 2 到 8，乘积不超过 32。每组 2 到 64 步，要求使用相同的正标量偏移，其值在 FP32 正规数范围内，组内中间结果没有其他消费者。前端核对依赖并按实际输入秩统一正负轴号。连续两步沿同一轴归一化时，从第二步开始新组。例如三维输入的 `(-1, -2, 1, 2)` 会分成两个两步组。调度器复核完整计算与缓冲区布局。候选须通过数值校验和性能选优，不满足要求时保留已有方案。报告以 `alternating_normalization(步数)` 标记该候选。[计算定义](../src/torch_tilelang/ops/normalization.py) · [真机测试](../tests/ascend/test_normalization_kernel.py)
@@ -588,9 +592,9 @@ python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --s
 
 | 功能 | 源码与符号 |
 | --- | --- |
-| Dynamo 后端、分区与运行器缓存 | [backend.py](../src/torch_tilelang/backend.py) 的 `make_backend`、`_SupportedOperators`、`_CompiledPartition` |
-| 有序分区、算子身份及输入布局 | [partition_in_order](../src/torch_tilelang/ordered.py) · [native_function_reason](../src/torch_tilelang/fx_ops.py) · [input_layout_reason](../src/torch_tilelang/layout.py) |
-| FX → Relax | [frontend.py](../src/torch_tilelang/frontend.py) 的 `fx_to_relax`、`_AscendFXImporter` |
+| Dynamo 后端、分区与运行器缓存 | [backend.py](../src/torch_tilelang/backend.py) 的 `make_backend`、`_CompiledPartition` |
+| 有序分区、算子准入及输入布局 | [partition_in_order](../src/torch_tilelang/ordered.py) · [check_node 与 require_supported](../src/torch_tilelang/capabilities/registry.py) · [input_layout_reason](../src/torch_tilelang/layout.py) |
+| FX → Relax | [frontend.py](../src/torch_tilelang/frontend.py) 的 `import_partition`、`fx_to_relax`、`_AscendFXImporter` |
 | 内核调度 | [分派](../src/torch_tilelang/schedules/ascend/schedule.py) · [逐元素](../src/torch_tilelang/schedules/ascend/elementwise.py) · [Softmax](../src/torch_tilelang/schedules/ascend/softmax.py) · [归约与 GEMM](../src/torch_tilelang/schedules/ascend/operators.py) |
 | 编译、执行与验证 | [compile_kernel](../src/torch_tilelang/compat/tilelang.py) · [TorchGraphRunner](../src/torch_tilelang/runtime.py) · [validate_runner 与 select_fusion](../src/torch_tilelang/fusion.py) |
 

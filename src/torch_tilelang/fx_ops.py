@@ -235,12 +235,6 @@ def gelu_argument_reason(node, *, bf16, shape, module=None):
     return None
 
 
-def gelu_partition_reason(node, placeholders, module=None):
-    arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
-    value = example_value(arg, placeholders) if isinstance(arg, torch.fx.Node) else None
-    return gelu_argument_reason(node, bf16=getattr(value, "dtype", None) == torch.bfloat16, shape=getattr(value, "shape", ()), module=module)
-
-
 def matmul_args(node: torch.fx.Node):
     """Resolve operands in logical order, even for reversed keywords or x @ x."""
     lhs = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
@@ -507,44 +501,6 @@ def _static_tensor(arg, placeholders):
     return None
 
 
-def gemm_dma_inputs(node: torch.fx.Node, placeholders) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
-    """Resolve known physical matrix rows. The schedule rechecks the final TIR buffers."""
-    name = node.target if node.op == "call_method" else function_name(node.target)
-    if name in GEMM_NAMES:
-        lhs, rhs = matmul_args(node)
-    elif name == "linear":
-        lhs, rhs, bias = linear_args(node)
-    elif name == "addmm":
-        try:
-            spec = AddmmSpec.bind(node)
-        except UnsupportedGraphError:
-            return None
-        lhs, rhs = spec.mat1, spec.mat2
-    else:
-        return None
-    a, b = _static_tensor(lhs, placeholders), _static_tensor(rhs, placeholders)
-    rank = 3 if name in ("bmm", "bmm_nt") else 2
-    if a is None or b is None or b.ndim != rank:
-        return None
-    if a.dtype != b.dtype or a.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return None
-    if name == "linear" and a.ndim >= 3 and bias is None:
-        return (math.prod(a.shape[:-1]), a.shape[-1]), b.shape, a.dtype.itemsize
-    if a.ndim != rank:
-        return None
-    if matmul_uses_multiply(name, a.shape, b.shape, a.dtype):
-        return None
-    b_shape = b.shape
-    if name == "linear":
-        bias_value = _static_tensor(bias, placeholders)
-        if bias is not None and bias_value is None:
-            return None
-        if not linear_uses_nt(a, b, bias_value):
-            # Generic Relax linear materializes the transposed weight first.
-            b_shape = (b.shape[1], b.shape[0])
-    return a.shape, b_shape, a.dtype.itemsize
-
-
 def transpose_view_input(node: torch.fx.Node, *, rank: int = 2) -> torch.fx.Node | None:
     """Bind a last-two-axis swap. The caller verifies the actual input rank."""
     if node.op == "call_method" and node.target in ("t", "transpose") and node.args:
@@ -670,8 +626,6 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         return "native external or opaque callable"
     if name == "addmm":
         return addmm_partition_reason(node, placeholders)
-    if name == "gelu" and placeholders is not None:
-        return gelu_partition_reason(node, placeholders)
     if name == "rms_norm":
         try:
             arg, shape, _, eps = rms_norm_args(node)

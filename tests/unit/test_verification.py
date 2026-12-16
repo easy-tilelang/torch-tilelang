@@ -261,13 +261,15 @@ def soak_result(tmp_path):
             cases.append({"name": f"{model}_torch.{dtype}", "calls_including_warmup": 1010, "partitions": [{
                 "compiled": True, "kernel_count": 1, "fallback_calls": 0, "compiled_calls": 1010, "target_backend": "pto",
             }]})
+    partitions = cases[0]["partitions"]
+    partitions.append(partitions[0].copy())
     data = {"status": "passed", "target_backend": "pto", "calls": 12000,
             "elapsed_seconds": 1800, "cases": cases, "memory_samples": [{"allocated_bytes": 128}, {"allocated_bytes": 128}]}
     return tmp_path / "soak.json", data
 
 
 @pytest.mark.parametrize("fault", [
-    None, "backend", "partition", "no_kernel", "fallback", "count", "memory", "duration", "cases", "warmup", "status",
+    None, "backend", "partition", "no_kernel", "fallback", "count", "uneven", "memory", "duration", "cases", "warmup", "status",
 ])
 def test_soak_artifact_requires_real_backend_full_coverage_and_bounded_memory(soak_result, fault):
     path, data = soak_result
@@ -281,6 +283,10 @@ def test_soak_artifact_requires_real_backend_full_coverage_and_bounded_memory(so
         data["cases"][0]["partitions"][0]["fallback_calls"] = 1
     elif fault == "count":
         data["cases"][0]["partitions"][0]["compiled_calls"] -= 1
+    elif fault == "uneven":
+        first, second = data["cases"][0]["partitions"]
+        first["compiled_calls"] -= 1
+        second["compiled_calls"] += 1
     elif fault == "memory":
         data["memory_samples"][1]["allocated_bytes"] += 1024 * 1024 + 1
     elif fault == "duration":
@@ -387,13 +393,22 @@ def test_soak_case_checks_resolved_backend_and_memory():
     from scripts import npu_soak
     from torch_tilelang.backend import GraphReport, PartitionReport
 
-    partition = PartitionReport("main", compiled=True, kernel_count=1, compiled_calls=11, target_backend="pto")
-    case = {"name": "elementwise", "calls": 11, "reports": [GraphReport(partitions=[partition])]}
-    assert npu_soak.validate_case(case, "pto")["calls_including_warmup"] == 11
+    partitions = [
+        PartitionReport(name, compiled=True, kernel_count=1, compiled_calls=11, target_backend="pto")
+        for name in ("first", "second")
+    ]
+    case = {"name": "elementwise", "calls": 11, "reports": [GraphReport(partitions=partitions)]}
+    snapshot = npu_soak.validate_case(case, "pto")
+    assert snapshot["calls_including_warmup"] == 11
+    assert [p["compiled_calls"] for p in snapshot["partitions"]] == [11, 11]
     with pytest.raises(AssertionError, match="consistently"):
         npu_soak.validate_case(case, "ascend")
-    partition.fallback_calls = 1
+    partitions[0].fallback_calls = 1
     with pytest.raises(AssertionError, match="consistently"):
+        npu_soak.validate_case(case, "pto")
+    partitions[0].fallback_calls = 0
+    partitions[0].compiled_calls, partitions[1].compiled_calls = 5, 6
+    with pytest.raises(AssertionError, match="per partition"):
         npu_soak.validate_case(case, "pto")
     npu_soak.validate_memory_samples([{"allocated_bytes": 0}, {"allocated_bytes": 1024 * 1024}])
     with pytest.raises(AssertionError, match="grew"):

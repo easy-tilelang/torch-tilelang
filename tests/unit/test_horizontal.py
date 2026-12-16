@@ -77,7 +77,7 @@ def test_composition_failure_retries_against_best_runner(monkeypatch, failure):
     initial = SelectedRunner("initial", FusionDecision(False, "base"))
     comparisons = []
 
-    def lower(gm, args, matrix_matmul_only, **options):
+    def lower(gm, args, **options):
         if len(options) == 2 and failure == "compile":
             raise ValueError("unsupported composition")
         return tuple(options)
@@ -88,7 +88,7 @@ def test_composition_failure_retries_against_best_runner(monkeypatch, failure):
         accept = candidate == "left"
         return SelectedRunner(candidate if accept else base, FusionDecision(accept, "measured"))
 
-    monkeypatch.setattr(candidates, "fx_to_relax", lower)
+    monkeypatch.setattr(candidates, "import_partition", lower)
     monkeypatch.setattr(candidates, "linear_relu_candidate", lambda _: None)
     monkeypatch.setattr(candidates, "_applied", lambda mod, plan: mod)
     monkeypatch.setattr(candidates, "build_runner", lambda mod, _, **kw: "+".join(mod))

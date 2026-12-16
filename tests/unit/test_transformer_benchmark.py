@@ -1,6 +1,7 @@
 """Regression coverage for the representative transformer benchmark."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import sys
 from types import SimpleNamespace
@@ -26,9 +27,20 @@ def test_software_versions_distinguish_loaded_source_from_distribution(monkeypat
 
 @pytest.mark.parametrize("mismatch", [None, "ascendc/after", "pto/before"])
 def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, mismatch):
+    @dataclass
+    class HistoricalConfig:
+        target: str
+        partition_policy: str = "conservative"
+        strict: bool = False
+        fusion: str = "off"
+
     def prepare(source, target, workload, revision):
+        config, policy = revisions._worker_config(HistoricalConfig if revision == "before" else GraphConfig, target)
+        assert config.target == target
+        if revision == "before":
+            assert config.partition_policy == "ordered" and config.strict and config.fusion == "off"
         runtime = "other" if f"{target}/{revision}" == mismatch else "worker"
-        return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}
+        return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}, policy
 
     output = tmp_path / "result.json"
     monkeypatch.setattr(sys, "argv", ["benchmark", "--rounds", "3", "--output", str(output)])
@@ -46,7 +58,13 @@ def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, 
         assert not output.exists()
     else:
         revisions.main()
-        assert json.loads(output.read_text())["versions"] == {"tilelang": "installed", "tilelang_runtime": "worker"}
+        result = json.loads(output.read_text())
+        assert result["versions"] == {"tilelang": "installed", "tilelang_runtime": "worker"}
+        for backend in result["backends"].values():
+            assert backend["policies"] == {
+                "before": {"partition_policy": "ordered", "strict": True, "fusion": "off"},
+                "after": {"partition_policy": "ordered", "fusion": "auto"},
+            }
 
 
 @pytest.mark.parametrize("name", ["ffn", "attention"])

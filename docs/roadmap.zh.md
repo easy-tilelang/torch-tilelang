@@ -20,7 +20,7 @@
 | 场景 | `8a8a84b` 的实测行为 | 复验或使用建议 |
 | --- | --- | --- |
 | FP32 极小输入的平方根 | 在 Ascend 950PR 上，用两份独立的全 1 张量预热 `y / torch.sqrt(x)`，再以相同签名传入 `x=1e-40`、`y=1`。AscendC 与 PTO 均得到 `inf`，同卡 eager 约为 `1e20`。 | 若输入可能包含 FP32 次正规数，对照 eager 检查后续调用的值和有限性。[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) |
-| 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 曾令整个分区回退。 | 当前基线调度遇到该标量输出会抛出 `UnsupportedScheduleError`。分别测试 `keepdim=True/False`，用 `signbit()` 检查零符号。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
+| 归约的符号位与标量输出 | 两个后端对全为 `-0.0` 的 FP32 `(2,9,3)` 沿中间轴求和、求均值时得到 `+0.0`，eager 得到 `-0.0`。在 AscendC 上，长度 7 的一维 FP32 输入执行 `(x+1).mean(-1)` 曾令整个分区回退。 | 一维均值的标量输出由 Torch 执行，见[算子支持表](architecture-v2.zh.html#operators)。分别测试 `keepdim=True/False`，用 `signbit()` 检查零符号。现有中间轴回归豁免了全负零列的部分断言。[归约实现](../src/torch_tilelang/schedules/ascend/operators.py) · [真机测试](../tests/ascend/test_backend.py) |
 | FX 入口和调用参数 | 使用 `torch.compile` 时，`relu(torch.add(input=x, other=y))` 仅编译 ReLU。 | 使用位置参数时加法与 ReLU 均可编译。[前端](../src/torch_tilelang/frontend.py) · [有序分区](../src/torch_tilelang/ordered.py) |
 | 签名复用 | 分区仅保存最近一次签名，两种对齐类别交替时会反复准备。 | 分别记录分区准备次数和实际内核数。[运行器缓存](../src/torch_tilelang/backend.py) |
 

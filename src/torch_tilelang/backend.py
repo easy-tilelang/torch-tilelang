@@ -14,21 +14,20 @@ from torch import fx
 from torch._guards import CompileContext
 from torch.fx._lazy_graph_module import _LazyGraphModule
 
-from .compat.tilelang import KernelReport, gemm_stride_reason
+from .capabilities.registry import MODULES
+from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
-from .frontend import UnsupportedGraphError, _has_forward_hooks, fx_to_relax, validate_inputs
+from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
 from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, autocast_dtype, example_value,
-    function_name, gelu_partition_reason, gemm_dma_inputs, gemm_precision_reason, paired_index, paired_index_args,
-    has_default_matmul_output, has_global_forward_hooks, is_plain_module, is_plain_reshape_source, is_plain_tensor,
-    native_function_reason, npu_matmul_mode,
-    UnsupportedMatmulMode, rms_norm_argument_reason, transpose_view_input,
+    UnsupportedMatmulMode, accepts_transpose_input, autocast_dtype, example_value, has_global_forward_hooks, is_plain_module,
+    is_plain_reshape_source, is_plain_tensor, npu_matmul_mode, paired_index, paired_index_args, rms_norm_argument_reason,
+    transpose_view_input,
 )
 from .fx_reference import PartitionSources
 from .fx_views import materialize_views, rewrite_bmm_transposes
-from .layout import _linear_storage_for_call, compute_device, has_compact_strides, input_offset_alignment, is_dense_transpose
+from .layout import _linear_storage_for_call, compute_device, input_offset_alignment, is_dense_transpose
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
@@ -61,14 +60,6 @@ class GraphReport:
     diagnostics_path: str | None = None
 
 
-_METHOD_NAMES = frozenset(name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)) | {"to", "float", "half", "bfloat16", "type_as"}
-_MODULE_TYPES = (torch.nn.ReLU, torch.nn.Softmax)
-
-
-def _is_dtype_query(node: fx.Node) -> bool:
-    return node.op == "call_function" and node.target is getattr and len(node.args) == 2 and node.args[1] == "dtype"
-
-
 def _expand_rms_norm_modules(gm):
     # A weight read in the outer graph remains live when the user replaces a
     # Parameter. Importing it as a Relax constant would freeze the first value.
@@ -87,88 +78,6 @@ def _expand_rms_norm_modules(gm):
         node.target = torch.rms_norm
         node.args = (value, module.normalized_shape, weight, module.eps)
         node.kwargs = {}
-
-
-class _SupportedOperators:
-    def __init__(self, placeholders=None):
-        self.placeholders = placeholders if placeholders is not None else {}
-
-    def input_reason(self, submodules, node):
-        source = transpose_view_input(node)
-        for operand in node.all_input_nodes:
-            value = example_value(operand, self.placeholders)
-            if source is not None and value is not None and not is_plain_tensor(value):
-                return "Matrix transpose views require a standard Torch tensor"
-            if not isinstance(value, torch.Tensor) or value.layout != torch.strided:
-                continue
-            offset = value.storage_offset()
-            if type(offset) is not int:
-                return "Ascend graph inputs require a static storage offset"
-            if source is not None:
-                if (value.ndim != 2 or any(type(size) is not int or size <= 1 for size in value.shape)
-                        or offset or not (has_compact_strides(value) or is_dense_transpose(value))):
-                    return "Matrix transpose views require a non-degenerate zero-offset dense matrix"
-                continue
-            if offset and not accepts_offset_input(node, submodules):
-                return "Nonzero storage offset requires a read-only elementwise input"
-            if is_dense_transpose(value) and not accepts_transpose_input(node, submodules):
-                return "Dense 2D transpose inputs require add or out-of-place ReLU"
-        reason = gemm_precision_reason(node, self.placeholders)
-        if reason is not None:
-            return reason
-        dma = gemm_dma_inputs(node, self.placeholders)
-        if dma is not None:
-            return gemm_stride_reason(*dma)
-        return None
-
-    def is_node_supported(self, submodules, node: fx.Node) -> bool:
-        if self.input_reason(submodules, node) is not None:
-            return False
-        if transpose_view_input(node) is not None:
-            return True
-        name = str(node.target) if node.op == "call_method" else function_name(node.target)
-        if name in GEMM_NAMES and not has_default_matmul_output(node):
-            return False
-        alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
-        if name in ("add", "sub", "subtract") and alpha != 1:
-            return False
-        if (
-            node.op == "call_method"
-            and node.target in {"to", "float", "half", "bfloat16"}
-            and node.kwargs.get("memory_format") not in (None, torch.preserve_format)
-        ):
-            return False
-        if (
-            node.op == "call_method"
-            and node.target == "to"
-            and (
-                len(node.args) > 2
-                or node.kwargs.get("device") is not None
-                or node.kwargs.get("copy", False)
-                or node.kwargs.get("memory_format") not in (None, torch.preserve_format)
-            )
-        ):
-            return False
-        if node.op == "call_method":
-            if node.target == "addmm":
-                return addmm_partition_reason(node, self.placeholders) is None
-            if node.target in ("pow", "__pow__"):
-                return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
-            return node.target in _METHOD_NAMES
-        if node.op == "call_module":
-            module = submodules[node.target]
-            if type(module) is torch.nn.GELU:
-                return is_plain_module(module, torch.nn.GELU) and gelu_partition_reason(node, self.placeholders, module) is None
-            return is_plain_module(module, *_MODULE_TYPES) and not getattr(module, "inplace", False)
-        if node.op != "call_function":
-            return False
-        if _is_dtype_query(node):
-            return True
-        if node.kwargs.get("out") is not None or native_function_reason(node, self.placeholders) is not None:
-            return False
-        if name == "pow":
-            return len(node.args) == 2 and isinstance(node.args[1], int | float) and node.args[1] == 2
-        return name in FUNCTION_NAMES
 
 
 def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
@@ -230,7 +139,7 @@ class _CompiledPartition(torch.nn.Module):
         # or matmul mode. Only explicit capability rejections may use Torch.
         try:
             device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
-            mod = fx_to_relax(self.original, args, matrix_matmul_only=True)
+            mod = import_partition(self.original, args)
         except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
@@ -353,7 +262,7 @@ def _normalize_paired_indexing(gm: fx.GraphModule) -> None:
 
 def _module_options(module):
     """Only options baked into the partition, leaving live tensor reads alone."""
-    if not is_plain_module(module, *_MODULE_TYPES, torch.nn.GELU, torch.nn.RMSNorm):
+    if not is_plain_module(module, *MODULES, torch.nn.RMSNorm):
         return None
     if type(module) is torch.nn.ReLU:
         return (module.inplace,)
@@ -460,9 +369,8 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             if (is_plain_tensor(value) and value.device.type == "npu" and is_dense_transpose(value)
                     and accepts_transpose_input(node, submodules)):
                 placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
-        support = _SupportedOperators(placeholders)
         report = GraphReport()
-        planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)
+        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)
         if not planned:
             return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():

@@ -21,6 +21,11 @@ from torch_tilelang import GraphConfig, make_backend
 from torch_tilelang.fusion import _assert_outputs_close
 from torch_tilelang.compat.tilelang import resolve_graph_context, resolved_config
 
+if __package__:
+    from .verify_npu import validate_partitions
+else:
+    from verify_npu import validate_partitions
+
 
 def elementwise(x, bias, scale):
     return torch.relu(x + bias) * scale
@@ -119,15 +124,9 @@ def validate_memory_samples(samples):
 
 
 def validate_case(case, expected_backend):
-    partitions = [partition for report in case["reports"] for partition in report.partitions]
-    if not partitions or any(
-        not p.compiled or p.kernel_count <= 0 or p.compiled_calls <= 0 or p.fallback_calls or p.target_backend != expected_backend
-        for p in partitions
-    ):
-        raise AssertionError(f"{case['name']} did not consistently use {expected_backend} kernels")
-    if sum(p.compiled_calls for p in partitions) != case["calls"]:
-        raise AssertionError(f"{case['name']} has unexpected compiled call counts")
-    return {"name": case["name"], "calls_including_warmup": case["calls"], "partitions": [asdict(p) for p in partitions]}
+    partitions = [asdict(p) for report in case["reports"] for p in report.partitions]
+    validate_partitions(partitions, expected_backend, name=case["name"], calls=case["calls"])
+    return {"name": case["name"], "calls_including_warmup": case["calls"], "partitions": partitions}
 
 
 def run(args, result):

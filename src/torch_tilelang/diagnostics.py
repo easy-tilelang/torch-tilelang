@@ -44,8 +44,7 @@ def report_timing(baseline, selected, args):
     if trace is None:
         return
     samples = trace.timings
-    timing = dict(baseline_kernels=baseline.kernel_count, selected_kernels=selected.kernel_count)
-    trace.data["device"] = timing
+    counts = dict(baseline_kernels=baseline.kernel_count, selected_kernels=selected.kernel_count)
     if baseline not in samples or selected not in samples:
         # A partition with no viable candidate normally needs no timing.
         runners = (baseline,) if baseline is selected else (baseline, selected)
@@ -53,11 +52,13 @@ def report_timing(baseline, selected, args):
             with torch.no_grad():
                 values = measure_kernel_plans(runners, args, compute_device(args), MEASUREMENT_ROUNDS)
         except MeasurementUnavailableError as error:
-            timing["reason"] = str(error)
+            trace.data["device"] = dict(counts, reason=str(error))
             return
         trace.samples(runners, values)
-    timing.update(baseline_device_ms=samples[baseline], selected_device_ms=samples[selected],
-                  speedup=median(samples[baseline]) / median(samples[selected]))
+    trace.data["device"] = dict(
+        counts, baseline_device_ms=samples[baseline], selected_device_ms=samples[selected],
+        speedup=median(samples[baseline]) / median(samples[selected]),
+    )
 
 
 def _device_summary(partitions):

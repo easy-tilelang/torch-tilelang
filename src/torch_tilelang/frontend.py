@@ -13,6 +13,8 @@ from tilelang import tvm
 from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
+from .capabilities.concat import cat_args, concat_reason
+from .capabilities.registry import require_supported
 from .diagnostics import record
 from .config import _ScheduleConfig
 from .errors import UnsupportedGraphError
@@ -150,6 +152,16 @@ class _AscendFXImporter(TorchFXImporter):
         self.requires_ascend_scalar_rounding = False
         self.requires_fp32_matmul = False
 
+    def check_partition(self):
+        # Wrap inherited converters too. ATen aliases below reuse these entries.
+        def checked(convert):
+            def lower(node):
+                require_supported(node, self.named_modules, self.env)
+                return convert(node)
+            return lower
+
+        self.convert_map = {key: checked(convert) for key, convert in self.convert_map.items()}
+
     def check_results(self, inputs, *, npu_autocast) -> str | None:
         # A partition can be re-specialized with new shapes after capture.
         check_shapes = True
@@ -282,10 +294,12 @@ class _AscendFXImporter(TorchFXImporter):
         )
 
     def _cat(self, node):
-        # Torch accepts axis as an alias for dim. TVM's default converter ignores it.
-        tensors = node.args[0] if node.args else node.kwargs["tensors"]
-        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", node.kwargs.get("axis", 0))
-        return self.block_builder.emit(relax.op.concat(self._retrieve_args(tensors), axis=dim))
+        tensors, dim = cat_args(node)
+        values = self._retrieve_args(tensors)
+        reason = concat_reason([value.struct_info for value in values], dim)
+        if reason:
+            raise UnsupportedGraphError(reason)
+        return self.block_builder.emit(relax.op.concat(values, axis=dim))
 
     def _getitem(self, node):
         index = node.args[1] if len(node.args) > 1 else None
@@ -794,6 +808,20 @@ def fx_to_relax(
     Backend partitions restrict generic matmul to matrices. Standalone IR
     conversion also accepts Torch matmul's vector and batch broadcasting forms.
     """
+    return _import_fx(gm, example_inputs, matrix_matmul_only=matrix_matmul_only, for_partition=False,
+                      fuse_bags=fuse_bags, fuse_gather=fuse_gather, fuse_normalization=fuse_normalization,
+                      horizontal_capacity=horizontal_capacity)
+
+
+def import_partition(gm, example_inputs, **options):
+    """Import a baseline or rewrite with the Ascend scheduling contract enabled."""
+    return _import_fx(gm, example_inputs, matrix_matmul_only=True, for_partition=True, **options)
+
+
+def _import_fx(
+    gm, example_inputs, *, matrix_matmul_only, for_partition, fuse_bags=False, fuse_gather=False, fuse_normalization=False,
+    horizontal_capacity=_ScheduleConfig.num_cores,
+):
     transpose_views = any(transpose_view_input(node) is not None for node in gm.graph.nodes)
     device = validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views)
     amp_dtype = autocast_dtype(device)
@@ -810,6 +838,8 @@ def fx_to_relax(
         materialize_embedding_bag_outputs(gm)
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only, horizontal_capacity=horizontal_capacity)
+    if for_partition:
+        importer.check_partition()
     importer.fuse_bags = fuse_bags
     importer.fuse_gather = fuse_gather
     # TVM indexes its FX converters by __name__, which omits the dispatcher

@@ -9,11 +9,13 @@ from .matching import FLOAT_DTYPES, INDEX_DTYPES, match_buffers, matches_te
 
 
 def validate_pair(data, first, second):
-    """Check TensorStructInfo before lowering x[:, i, j]. Values remain dynamic."""
-    if data.ndim != 3 or str(data.dtype) not in FLOAT_DTYPES:
+    """Check known roles at planning and all three tensor specs at import."""
+    if data is not None and (data.ndim != 3 or str(data.dtype) not in FLOAT_DTYPES):
         raise UnsupportedGraphError("Paired indexing requires a rank-3 floating point tensor")
-    if any(v.ndim != 1 or str(v.dtype) not in INDEX_DTYPES for v in (first, second)):
+    if any(v.ndim != 1 or str(v.dtype) not in INDEX_DTYPES for v in (first, second) if v is not None):
         raise UnsupportedGraphError("Paired indexing requires int32 or int64 vectors")
+    if first is None or second is None:
+        return
     if int(first.shape[0]) != int(second.shape[0]) or int(first.shape[0]) <= 0:
         raise UnsupportedGraphError("Paired indexing requires nonempty index vectors of equal length")
 

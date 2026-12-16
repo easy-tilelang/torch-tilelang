@@ -25,6 +25,14 @@ ROOT = Path(__file__).resolve().parents[1]
 _CALLS = {}
 
 
+def _worker_config(config_type, target):
+    # Older revisions need ordered partitioning to populate the FX targets checked before timing.
+    if hasattr(config_type, "partition_policy"):
+        policy = {"partition_policy": "ordered", "strict": True, "fusion": "off"}
+        return config_type(target=target, **policy), policy
+    return config_type(target=target), {"partition_policy": "ordered", "fusion": "auto"}
+
+
 def prepare(source, target, workload_name, revision):
     # Import the selected backend before Torch/Dynamo discovers installed plugins.
     sys.path.insert(0, str(source))
@@ -36,7 +44,7 @@ def prepare(source, target, workload_name, revision):
         raise RuntimeError("The worker did not load the requested source")
     torch.npu.set_device(0)
     torch.set_grad_enabled(False)
-    config = torch_tilelang.GraphConfig(target=target)
+    config, policy = _worker_config(torch_tilelang.GraphConfig, target)
     workload = make_workload(workload_name, device="npu:0", dtype=torch.bfloat16, seed=0)
     native_gelu = workload_name == "ffn" and revision == "before"
     reports = {}
@@ -53,7 +61,7 @@ def prepare(source, target, workload_name, revision):
         workload_name + "_inputs": [list(value.shape) for value in workload.inputs],
         workload.probe_name + "_input": list(workload.probe_inputs[0].shape),
     }
-    return torch.npu.get_device_name(0), shapes, reports, software_versions()
+    return torch.npu.get_device_name(0), shapes, reports, software_versions(), policy
 
 
 def measure(scope, method):
@@ -67,11 +75,13 @@ def compare(target, sources, rounds, workload_name, *, versions):
 
     cases = {}
     reports = {}
+    policies = {}
     with ExitStack() as stack:
         for name, source in sources.items():
             print(f"{target}: validating {name} {workload_name}", flush=True)
             worker = stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")))
-            device_name, shapes, reports[name], loaded = worker.submit(prepare, source, target, workload_name, name).result()
+            prepared = worker.submit(prepare, source, target, workload_name, name).result()
+            device_name, shapes, reports[name], loaded, policies[name] = prepared
             # The report has one environment for both revisions and both backends.
             if not versions:
                 versions.update(loaded)
@@ -90,7 +100,7 @@ def compare(target, sources, rounds, workload_name, *, versions):
         variants = scope["variants"]
         del scope["eager_over_compiled"]
         scope["before_over_after"] = {method: _paired_ratio(variants["before"], variants["after"], method) for method in ("event", "wall")}
-    return device_name, shapes, {"graphs": reports, "timing": timing}
+    return device_name, shapes, {"policies": policies, "graphs": reports, "timing": timing}
 
 
 def source_hash(source):

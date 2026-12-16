@@ -196,14 +196,14 @@ def test_partition_returns_shared_transpose_and_fresh_relu(target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
     backend_module = importlib.import_module("torch_tilelang.backend")
-    convert = backend_module.fx_to_relax
+    convert = backend_module.import_partition
     partition_targets = []
 
     def inspect_partition(gm, *args, **kwargs):
         partition_targets.append([node.target for node in gm.graph.nodes if node.op in ("call_method", "call_function")])
         return convert(gm, *args, **kwargs)
 
-    monkeypatch.setattr(backend_module, "fx_to_relax", inspect_partition)
+    monkeypatch.setattr(backend_module, "import_partition", inspect_partition)
     backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     stream = torch.npu.Stream()
@@ -1232,10 +1232,10 @@ def test_linear_rounds_before_float_on_reuse(dtype, with_bias):
     (part,) = report.partitions
     assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
     if not with_bias:
-        # The two calls are the NT projection and its downstream FP32 cast.
-        assert part.kernel_count == 2
-        assert any(kernel.name.startswith("linear_nt") for kernel in part.kernels)
-        assert not any("transpose" in kernel.name for kernel in part.kernels)
+        prefixes = ("fused_linear_nt_cast",) if part.fusion_decision.accepted else ("linear_nt", "cast")
+        assert part.kernel_count == len(prefixes)
+        for kernel, prefix in zip(part.kernels, prefixes, strict=True):
+            assert kernel.name.startswith(prefix) and "transpose" not in kernel.name
 
 
 @tilelang.testing.requires_ascend
@@ -1505,13 +1505,16 @@ def test_hf32_does_not_invalidate_low_precision_matmul(monkeypatch, matmul_setti
         compiled = backend(torch.fx.symbolic_trace(lambda a, b: a.mm(b)), (x, w))
     else:
         compiled = torch.compile(torch.mm, backend=backend, fullgraph=True, dynamic=False)
-    for enabled in (False, True):
-        matmul_settings.allow_hf32 = enabled
-        torch.testing.assert_close(compiled(x, w), x.mm(w))
+    matmul_settings.allow_hf32 = False
+    torch.testing.assert_close(compiled(x, w), x.mm(w))
+    # The first call can compile both baseline and fusion candidates.
+    first_compile_count = len(kernels)
+    matmul_settings.allow_hf32 = True
+    torch.testing.assert_close(compiled(x, w), x.mm(w))
     (report,) = reports
     (part,) = report.partitions
-    # The result cast may be a separate kernel. Only one plan was compiled.
-    assert part.compiled_calls == 2 and len(kernels) == part.kernel_count > 0
+    assert part.compiled_calls == 2 and part.kernel_count > 0
+    assert len(kernels) == first_compile_count > 0
 
 
 @tilelang.testing.requires_ascend
