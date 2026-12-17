@@ -187,7 +187,7 @@ def test_native_kernel_compiler_passes_only_target_and_output_policy(monkeypatch
     gm = torch.fx.symbolic_trace(lambda x, y: x + y)
     mod = fx_to_relax(gm, (torch.randn(2, 4), torch.randn(2, 4)))
     func = mod["add"].with_attr("global_symbol", "add")
-    monkeypatch.setattr(schedule, "schedule_primfunc", lambda function, _config: function)
+    monkeypatch.setattr(schedule, "schedule_primfunc", lambda function, _config, **kwargs: function)
     seen = []
 
     def compile_kernel(function, *, target, out_idx):
@@ -1631,7 +1631,7 @@ def test_entirely_unsupported_graph_runs_in_torch():
     assert "no supported Ascend partitions" in run.graph_report.fallback_reason
 
 
-@pytest.mark.parametrize("options", [{"target": ""}, {"debug": " "}, {"debug": 1}, {"debug": None}])
+@pytest.mark.parametrize("options", [{"target": ""}, {"debug": " "}, {"debug": 1}, {"debug": None}, {"compare_native": 1}, {"compare_native": "no"}])
 def test_invalid_graph_options_fail_early(options):
     with pytest.raises(ValueError):
         GraphConfig(**options)
@@ -1862,9 +1862,10 @@ def _assert_ordered_calls(report, count, num_partitions=2):
         assert part.node_names and part.targets
 
 
-def test_public_options_only_expose_target_and_debug():
+def test_public_options_keep_scheduling_internal():
     from dataclasses import fields
-    assert [f.name for f in fields(GraphConfig)] == ["target", "debug"]
+    assert [f.name for f in fields(GraphConfig)] == ["target", "debug", "compare_native"]
+    assert GraphConfig().compare_native is True
     assert GraphConfig().debug is False
     with pytest.raises(TypeError, match="fusion"):
         GraphConfig(fusion="profile")

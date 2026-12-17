@@ -297,10 +297,11 @@ python -m pip install --no-deps -e .
 
 在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。若采集器已被占用、设备记录不完整或无法确认内核顺序，框架保留已校验的方案。排查时先关闭同一进程中的其他采集任务。内核执行和设备同步错误会直接抛出。
 
-用当前环境分别验证两种目标的融合选择和 profiler 异常适配。
+用当前环境验证两种目标的融合选择、[原生比较](ascend-walkthrough.zh.md#native-comparison)和采集异常处理。
 
 ```bash
 python -m pytest -q tests/ascend/test_backend.py::test_profiled_torch_compile_records_fusion_decision
+python -m pytest -q tests/ascend/test_native_selection.py
 python -m pytest -q -rs tests/unit/test_compat.py
 ```
 

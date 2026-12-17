@@ -59,7 +59,10 @@ def _paired_trace():
 def test_kernel_time_uses_hardware_duration_not_stream_gaps():
     events = _paired_trace()
     events += [dict(events[1], pid=2), dict(events[1], args={"Task Type": "EVENT RECORD"})]
-    base, fused = profiler._kernel_samples(events[::-1], (2, 1), 3, 2)
+    capture = profiler._kernel_samples(events[::-1], (2, 1), 3, 2)
+    base, fused = capture.samples
+    assert capture.launch_samples[0] == ((0.005,) * 3, (0.003,) * 3)
+    assert capture.launch_samples[1] == ((0.006,) * 3,)
     assert base == pytest.approx([0.008] * 3)
     assert fused == pytest.approx([0.006] * 3)
 
@@ -150,7 +153,7 @@ def test_mspti_missing_data_or_monitor_unavailable(fake_capture, monkeypatch, st
         with pytest.raises(MeasurementUnavailableError, match="another profiler"):
             profiler.measure_kernel_plans(*fake_capture)
     else:
-        assert profiler.measure_kernel_plans(*fake_capture) == "fallback"
+        assert profiler.capture_kernel_plans(*fake_capture) == "fallback"
     assert monitor.stopped == (status == 0)
 
 
@@ -161,10 +164,12 @@ def test_short_capture_requires_clear_win(fake_capture, monkeypatch, clear, expe
     def capture(run, counts, repeats, batches):
         calls.append(batches)
         run()
-        return batches
+        names = tuple(("launch",) * count for count in counts)
+        return profiler.KernelCapture(names, ((float(batches),) * repeats,) * len(counts))
 
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
-    assert profiler.measure_kernel_plans(*fake_capture, accept_short=lambda _: clear) == expected[-1]
+    samples = profiler.measure_kernel_plans(*fake_capture, accept_short=lambda _: clear)
+    assert samples == ((expected[-1],) * 3,) * 2
     assert calls == expected
 
 
@@ -174,4 +179,32 @@ def test_missing_mspti_uses_npu_trace(fake_capture, monkeypatch):
 
     monkeypatch.setattr(profiler, "_monitor", unavailable)
     monkeypatch.setattr(profiler, "_measure_trace", lambda *a: "trace")
-    assert profiler.measure_kernel_plans(*fake_capture) == "trace"
+    assert profiler.capture_kernel_plans(*fake_capture) == "trace"
+
+
+@pytest.mark.parametrize("counts", [(2, None), (None, 1)])
+def test_infer_one_plan_count_from_repeated_hardware_sequence(counts):
+    capture = profiler._kernel_samples(_paired_trace(), counts, 3, 2)
+    assert capture.names == (("mm", "relu"), ("fused",))
+    assert capture.counts == (2, 1)
+    assert capture.samples == ((0.008,) * 3, (0.006,) * 3)
+
+
+@pytest.mark.parametrize("failure", ["ambiguous", "partial", "empty", "unnamed", "reordered", "stream"])
+def test_unknown_launch_count_still_requires_a_complete_repeatable_trace(failure):
+    events, counts = _paired_trace(), (None, 1)
+    if failure == "ambiguous":
+        counts = (None, None)
+    elif failure == "partial":
+        events.pop()
+    elif failure == "empty":
+        counts = (None, 3)
+    elif failure == "unnamed":
+        for event in events[1:]:
+            event["name"] = ""
+    elif failure == "reordered":
+        events[1]["name"], events[2]["name"] = events[2]["name"], events[1]["name"]
+    else:
+        events[1]["tid"] = 3
+    with pytest.raises(MeasurementUnavailableError):
+        profiler._kernel_samples(events, counts, 3, 2)

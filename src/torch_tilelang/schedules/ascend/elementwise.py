@@ -459,6 +459,57 @@ def _vector_width(expression, coordinates, shape, tile_size, threads, config):
     return 4 if contiguous else 1
 
 
+def _arithmetic_ops(expression):
+    """Identify long floating-point computations after producer inlining."""
+    operations = 0
+
+    def count(node):
+        nonlocal operations
+        if isinstance(node, (tirx.Add, tirx.Sub, tirx.Mul, tirx.Div, tirx.Call)) and str(node.dtype) in _FLOAT_DTYPES:
+            operations += 1
+
+    tirx.stmt_functor.post_order_visit(expression, count)
+    return operations
+
+
+def _launch_options(expression, size, config):
+    """Return the default launch and at most one competing resource allocation."""
+    tile, threads, cores = schedule_limits(config)
+    if any(hasattr(config, key) for key in ("tile_size", "threads", "num_cores", "vector_width")):
+        return (tile, threads, cores), None
+
+    cores = getattr(config, "vector_cores", cores)
+    full_threads = tile // 4
+    if size > tile:
+        threads = full_threads
+    default = tile, threads, cores
+    if size <= cores * tile:
+        # A full vector tile serializes four values per thread. Smaller tiles
+        # can spread that work across idle cores even beyond the first wave.
+        ops = _arithmetic_ops(expression)
+        if ops >= 8:
+            scalar_threads = 64
+            while scalar_threads < full_threads and scalar_threads * cores < size:
+                scalar_threads *= 2
+            scalar = scalar_threads, scalar_threads, cores
+            waves = (size + cores * full_threads - 1) // (cores * full_threads)
+            if waves == 1:
+                return scalar, None
+            # Prefer vector transfers for shorter expressions as more waves
+            # are needed. Measure both when neither cost dominates.
+            return (scalar, default) if ops >= 8 * waves else (default, scalar)
+    elif size % tile == 0:
+        tiles = size // tile
+        trips = (tiles + cores - 1) // cores
+        if tiles % trips == 0:
+            # Exact coverage removes the tail without adding a serial trip.
+            return (tile, threads, tiles // trips), None
+        if tiles % (trips + 1) == 0:
+            # Never trade away a wave of parallelism on divisibility alone.
+            return default, (tile, threads, tiles // (trips + 1))
+    return default, None
+
+
 @tirx.functor.mutator
 class _ReplaceInputLoads(tirx.PyStmtExprMutator):
     def __init__(self, buffers, index):
@@ -502,7 +553,7 @@ def _vector_memory_stages(value, output, decoded, vector_lane, width):
     return tirx.SeqStmt(stages), [*locals_.values(), result]
 
 
-def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
+def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:
     """Schedule one pure injective function, including inlined producer chains."""
     if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         raise ElementwiseScheduleError("Expected tensor inputs and one tensor output")
@@ -520,11 +571,14 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     inlined = preserve_product_rounding(inlined, expression)
     expression = legalize_scalar_arithmetic(expression)
 
-    tile_size, threads, num_cores = schedule_limits(config)
+    size = math.prod(shape)
+    (tile_size, threads, num_cores), other = _launch_options(expression, size, config)
+    if other is not None and alternatives is not None:
+        tile, group, cores = other
+        alternatives.append(_ScheduleConfig(target=config.target, tile_size=tile, threads=group, num_cores=cores))
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
     if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:
         vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))
-    size = math.prod(shape)
     num_tiles = (size + tile_size - 1) // tile_size
     grid = min(num_cores, num_tiles)
     tiles_per_core = (num_tiles + grid - 1) // grid

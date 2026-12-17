@@ -48,14 +48,15 @@ with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果并实测可用的融合方案。FX 图缺少中间张量信息时，后端会尝试[推导形状、类型和布局](docs/ascend-walkthrough.zh.md#planning-facts)，让已知不支持的调用留在 Torch，相邻算子仍可编译。相同输入规格可复用选中的执行计划。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
+首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果，按内核选择逐元素调度，实测融合收益，并与同一分区的 Torch 原生实现比较。FX 图缺少中间张量信息时，后端会尝试[推导形状、类型和布局](docs/ascend-walkthrough.zh.md#planning-facts)，让已知不支持的调用留在 Torch，相邻算子仍可编译。交替使用多种输入规格时，每个分区最多复用 8 个[执行计划](docs/ascend-walkthrough.zh.md#partition-plans)。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
 
-后端仅接受两个可选参数，均通过 `options` 传入。
+通过 `options` 可设置以下参数。
 
 | 参数 | 默认值 | 用法 |
 | --- | --- | --- |
 | `target` | `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | `"pto"` 选择 PTO，`"ascendc"` 选择 AscendC。[编译目标](docs/install.zh.md#5-后端选择) |
 | `debug` | `False` | `True` 写入 `./torch_tilelang_debug`，也可给出目录字符串。[编译报告](docs/ascend-walkthrough.zh.md#一键查看编译诊断) |
+| `compare_native` | `True` | 对可安全重复执行的分区，以 Torch 为基线。有可靠计时且 TileLang 未达到收益阈值时使用原生实现。单独评测 TileLang 内核时可设为 `False`。[比较规则](docs/ascend-walkthrough.zh.md#native-comparison) |
 
 ## torch-tilelang 架构设计
 
@@ -65,11 +66,15 @@ flowchart TD
     B --> C["补充中间张量规格，检查算子与读写依赖，按序分区"]
     C --> D["可编译分区"]
     C --> E["保留原生调用"]
-    D --> F["按实际操作数复核准入，转换为 TVM Relax 和 TIR"]
+    D --> L{"输入签名和运行条件匹配已有计划？"}
+    L -->|是| I
+    L -->|否| F["按实际操作数复核准入，转换为 TVM Relax 和 TIR"]
     F -->|明确超出支持范围| J["用 Torch 执行该分区的原始 FX"]
     F --> G["应用昇腾调度，通过 TileLang 编译内核"]
-    G --> H["校验数值，实测融合候选"]
-    H --> I["按图中依赖执行，分区间传递 PyTorch 张量"]
+    G --> H["校验数值，实测调度与融合候选"]
+    H --> K["符合重放条件时，对比整个分区的 TileLang 与 Torch 耗时"]
+    K -->|选中 Torch| J
+    K -->|保留 TileLang| I["按图中依赖执行，分区间传递 PyTorch 张量"]
     E --> I
     J --> I
 ```

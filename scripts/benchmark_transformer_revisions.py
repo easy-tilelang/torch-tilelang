@@ -30,7 +30,9 @@ def _worker_config(config_type, target):
     if hasattr(config_type, "partition_policy"):
         policy = {"partition_policy": "ordered", "strict": True, "fusion": "off"}
         return config_type(target=target, **policy), policy
-    return config_type(target=target), {"partition_policy": "ordered", "fusion": "auto"}
+    # Both workers must exercise compiled kernels for attribution.
+    options = {"compare_native": False} if hasattr(config_type, "compare_native") else {}
+    return config_type(target=target, **options), {"partition_policy": "ordered", "fusion": "auto", **options}
 
 
 def prepare(source, target, workload_name, revision):

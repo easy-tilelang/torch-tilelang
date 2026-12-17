@@ -642,7 +642,7 @@ y = call_tir(mul,  (b, bias))</code></pre>
     </article>
     <article id="flow-validate" class="flow-panel">
       <h3>先与 eager 对验，再决定是否融合</h3>
-      <p>后端用相同输入运行 TileLang 基线与原始 Torch 分区，对照输出。基线至少有两个内核时，后端自动尝试整分区融合。FX 改写按各自的规则匹配。通过校验的候选按分区的 NPU 计算内核累计耗时选优。</p>
+      <p>后端用相同输入运行 TileLang 基线与原始 Torch 分区，对照输出。基线至少有两个内核时，后端自动尝试整分区融合。FX 改写按各自的规则匹配。基线和普通融合图可按内核组合逐元素调度，重新校验后按整图实测。通过校验的方案按分区的 NPU 计算内核累计耗时选优，默认还会与可安全重放的 Torch 原始分区比较。</p>
       <details class="flow-example">
         <summary>示例 · 手算第一行的三列，再和编译结果对照</summary>
         <p>仓库测试使用随机张量。为方便手算，假设第一行前三个值是 <code>[-3, 1, 4]</code>，对应的偏置是 <code>[2, 3, -2]</code>。</p>
@@ -656,8 +656,8 @@ y = call_tir(mul,  (b, bias))</code></pre>
         </table>
         <p>PyTorch eager 的参考输出以 <code>[0, 12, -4]</code> 开头。后端按容差对照整个 <code>[7, 65]</code> 输出。若融合候选把第三列算成 <code>4</code>，它就会在数值校验时被淘汰，继续使用已通过校验的三个内核。</p>
       </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>基线 runner、原始分区和同一组输入</dd></div><div><dt>输出</dt><dd>经过验证的基线，或实测通过的融合 runner</dd></div></dl>
-      <p class="flow-edge">基线结果不符或设备执行失败时直接报错。候选编译失败、校验不符、测速不可用或收益不足时，保留已经验证的 TileLang 方案。</p>
+      <dl class="flow-io"><div><dt>输入</dt><dd>基线 runner、原始分区和同一组输入</dd></div><div><dt>输出</dt><dd>通过校验和选优的分区执行计划</dd></div></dl>
+      <p class="flow-edge">基线结果不符或设备执行失败时直接报错。可选候选编译失败、校验不符或测速不可用时，保留已验证的方案。若与 Torch 的比较有效且编译方案未达到收益门槛，则执行 Torch 原始分区。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner / select_fusion</a></div>
     </article>
     <article id="flow-launch" class="flow-panel">
@@ -672,7 +672,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
+      <p class="flow-edge">每个分区按最近访问顺序保留最多 8 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。设备测速不可用时暂用已校验方案，后续同规格调用限频重试。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，两类输入各自准备一次即可复用。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>
@@ -977,7 +977,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>复用与可观察的降级</h3>
-          <p>每个分区保留最近一次输入签名和 runner，签名和运行条件仍匹配时复用执行计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
+          <p>每个分区可复用多个输入规格的执行计划，复用前检查签名和运行条件。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
           <a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a>
         </article>
       </div>
@@ -1094,7 +1094,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 415,
+    "start": 465,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)",
@@ -1111,7 +1111,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 277,
+    "start": 325,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1124,13 +1124,14 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "                self._publish_plan(plan)",
       "            if self.report.compiled:",
       "                self.report.compiled_calls += 1",
+      "            elif self.report.fallback_reason is None:",
+      "                self.report.native_calls += 1",
       "            else:",
       "                self.report.fallback_calls += 1",
       "        if cached:",
       "            run_with_storage_formats = getattr(plan.runner, \"_run_with_storage_formats\", None)",
       "            if run_with_storage_formats is not None:",
-      "                return run_with_storage_formats(args, linear_storage_by_id)",
-      "        return plan.runner(*args)"
+      "                return run_with_storage_formats(args, linear_storage_by_id)"
     ]
   },
   "import": {
@@ -1146,7 +1147,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 377,
+    "start": 410,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1167,7 +1168,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 556,
+    "start": 589,
     "lines": [
       "                    if value.device == device:",
       "                        value.record_stream(stream)",
@@ -1183,7 +1184,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 567,
+    "start": 600,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1199,7 +1200,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    can execute on NPU when the layout contracts agree. Graphs with",
       "    Ascend-specific mixed scalar rounding require NPU inputs at execution.",
       "    \"\"\"",
-      "    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, kernel_pool=kernel_pool)"
+      "    native_compiler = kernel_pool.compile if kernel_pool is not None else None"
     ]
   },
   "validate": {
@@ -1234,7 +1235,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 304,
+    "start": 400,
     "lines": [
       "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
       "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
@@ -1245,7 +1246,9 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    try:",
       "        samples = _measure_plans([baseline, candidate], example_inputs, profiler.measure_kernel_plans)",
       "    except MeasurementUnavailableError as error:",
-      "        return SelectedRunner(baseline, FusionDecision(False, f\"measurement unavailable: {error}\"))",
+      "        selected = SelectedRunner(baseline, FusionDecision(False, f\"measurement unavailable: {error}\"))",
+      "        selected.measurement_pending = True",
+      "        return selected",
       "    decision = _kernel_decision(*samples)",
       "    return SelectedRunner(candidate if decision.accepted else baseline, decision)"
     ]
@@ -1278,10 +1281,12 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "",
       "    The target defaults to TILELANG_DEFAULT_TARGET or AscendC on dav-3510.",
       "    Set debug to True or an output directory to save an offline report.",
+      "    Disable compare_native for benchmarks that require TileLang execution.",
       "    \"\"\"",
       "",
       "    target: str = field(default_factory=lambda: os.environ.get(\"TILELANG_DEFAULT_TARGET\", DEFAULT_ASCEND_TARGET))",
-      "    debug: bool | str = field(default=False, compare=False)"
+      "    debug: bool | str = field(default=False, compare=False)",
+      "    compare_native: bool = field(default=True, compare=False, kw_only=True)"
     ]
   },
   "schedule": {
@@ -1320,13 +1325,15 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 523,
+    "start": 575,
     "lines": [
-      "    tile_size, threads, num_cores = schedule_limits(config)",
+      "    (tile_size, threads, num_cores), other = _launch_options(expression, size, config)",
+      "    if other is not None and alternatives is not None:",
+      "        tile, group, cores = other",
+      "        alternatives.append(_ScheduleConfig(target=config.target, tile_size=tile, threads=group, num_cores=cores))",
       "    vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)",
       "    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:",
       "        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))",
-      "    size = math.prod(shape)",
       "    num_tiles = (size + tile_size - 1) // tile_size",
       "    grid = min(num_cores, num_tiles)",
       "    tiles_per_core = (num_tiles + grid - 1) // grid",
@@ -1350,10 +1357,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   },
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
-    "symbol": "measure_kernel_plans",
-    "start": 133,
+    "symbol": "capture_kernel_plans",
+    "start": 163,
     "lines": [
-      "def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None):",
+      "def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None) -> KernelCapture:",
       "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
       "    import torch",
       "",
@@ -1376,7 +1383,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "        try:",
       "            if accept_short is not None:",
       "                pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)",
-      "                if accept_short(pilot):",
+      "                if accept_short(pilot.samples):",
       "                    return pilot",
       "            return _measure_mspti(lambda: run(64), counts, repeats, 64)",
       "        except _MonitorBusy:",
@@ -1411,7 +1418,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "test": {
     "file": "../tests/ascend/test_backend.py",
     "symbol": "test_torch_compile_uses_ascend_kernels",
-    "start": 67,
+    "start": 70,
     "lines": [
       "    actual = compiled(x, bias)",
       "    torch.testing.assert_close(actual, _model(x, bias))",

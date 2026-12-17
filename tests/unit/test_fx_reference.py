@@ -156,6 +156,24 @@ def test_original_tuple_projections_survive_reordered_bag_operands(monkeypatch, 
     assert run.graph_report.partitions[0].fallback_calls == 2
 
 
+def test_native_profile_rejects_user_dispatch_but_supports_default_device():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch_tilelang.fx_reference import can_profile_reference, requires_native_dispatch
+
+    x = torch.nn.Parameter(torch.ones(3), requires_grad=False)
+    x.tag = "metadata"
+    assert not requires_native_dispatch((x,))
+    with torch.device("cpu"):
+        assert can_profile_reference((x,))
+        with torch.overrides.TorchFunctionMode():
+            assert not can_profile_reference((x,))
+    with TorchDispatchMode():
+        assert not can_profile_reference((x,))
+    x.relu = lambda: x
+    assert requires_native_dispatch((x,))
+    assert not can_profile_reference((x,))
+
+
 def test_tensor_override_bypasses_cached_plan_and_candidate_validation(monkeypatch):
     x = torch.arange(-2., 3.)
     gm = torch.fx.symbolic_trace(lambda x: x.relu() + 1)

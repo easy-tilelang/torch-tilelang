@@ -46,16 +46,24 @@ def _version(v, nodes):
         if msg:
             yield f'<p class="warn">{_e(msg)}</p>'
     if v["launches"]:
-        yield '<table><tr><th>启动</th><th>FX 来源 / 模块</th><th>Kernel · 调度后 TIR</th></tr>'
+        native = "native_kernels" in v
+        scope = ""
+        if native:
+            scope = " ".join(f'{n} {nodes[n]["module"]}' for n in v["fx"] if n in nodes)
+            yield f'<p>所属分区的 FX 节点 · {_e(", ".join(v["fx"]))}。采集结果只提供分区内的启动顺序。</p>'
+        yield f'<table data-scope="{_e(scope)}"><tr><th>启动</th><th>FX 来源 / 模块</th><th>Kernel · 调度后 TIR</th></tr>'
         for launch in v["launches"]:
             k = launch["kernel"] or {}
             label = k.get("name", launch["primitive"])
-            fx = "<br>".join(f'{_e(n)} · {_e(nodes[n]["target"])} {_e(nodes[n]["module"])}' for n in launch["fx"] if n in nodes)
-            badge = "融合 / 折叠" if len(launch["fx"]) > 1 else "单节点" if fx else "未解析"
+            if native:
+                badge, fx = "Torch", _link("#" + v["directory"], "所属分区")
+            else:
+                fx = "<br>".join(f'{_e(n)} · {_e(nodes[n]["target"])} {_e(nodes[n]["module"])}' for n in launch["fx"] if n in nodes)
+                badge = "融合 / 折叠" if len(launch["fx"]) > 1 else "单节点" if fx else "未解析"
             anchor = f'{v["directory"]}-{launch["position"]}'
             yield (f'<tr id="{_e(anchor)}" class="item"><td>#{launch["position"]}<br>{badge}</td><td>{fx}</td>'
                    f'<td><b>{_e(label)}</b> {_e(launch.get("schedule", ""))}')
-            if k:
+            if k and not native:
                 yield _details("缓冲区形状与类型", k)
             if "tir" in launch:
                 yield _link(launch["tir"], "完整 TIR 文件")
@@ -84,7 +92,7 @@ def _version(v, nodes):
 def _device_summary(summary):
     if not summary["partitions"]:
         return
-    yield '<h2>设备计算耗时</h2><p>各分区最新规格的 NPU 计算内核累计耗时中位数。合计仅包含 TileLang 分区，缺少样本时不计算合计。</p>'
+    yield '<h2>设备计算耗时</h2><p>各分区最新规格的 NPU 计算内核累计耗时中位数。合计包括实测选用 Torch 的分区，排除分区外调用，缺少样本时不计算合计。</p>'
     yield ('<table><tr><th>分区</th><th>基线 Kernel 数</th><th>最终 Kernel 数</th>'
            '<th>原始基线 μs</th><th>最终方案 μs</th><th>加速比</th></tr>')
     rows = list(summary["partitions"].items())
@@ -110,6 +118,9 @@ def _sections(data):
     reverse = {}
     for part in parts.values():
         for version in part["versions"]:
+            if "native_kernels" in version:
+                for source in version["fx"]:
+                    reverse.setdefault(source, []).append(_link("#" + version["directory"], version["strategy"]))
             for launch in version["launches"]:
                 for source in launch["fx"]:
                     url = f'#{version["directory"]}-{launch["position"]}'
@@ -139,7 +150,7 @@ def _sections(data):
         if not p["versions"]:
             yield "<p>等待首次执行</p>"
         for i, v in enumerate(p["versions"]):
-            yield f'<h3>规格 {i+1} · {len(v["launches"])} 次 Kernel 启动</h3>'
+            yield f'<h3 id="{_e(v["directory"])}">规格 {i+1} · {len(v["launches"])} 次 Kernel 启动</h3>'
             yield from _version(v, nodes)
         yield "</section>"
     yield '<h2 id="fx">Dynamo FX 与分区断点</h2>'
@@ -183,6 +194,10 @@ document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => {
 });
 filter.oninput = event => {
  const q = event.target.value.toLowerCase().trim();
- for(const row of document.querySelectorAll('.item')) row.hidden = !row.textContent.toLowerCase().includes(q);
+ for(const row of document.querySelectorAll('.item')) {
+   const scope = row.closest('table')?.dataset.scope || '';
+   const partition = row.closest('section')?.id || '';
+   row.hidden = !(partition+' '+scope+' '+row.textContent).toLowerCase().includes(q);
+ }
 };
 </script></body></html>"""

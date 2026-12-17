@@ -1,0 +1,106 @@
+"""Revisit measured and guarded plans through the normal Ascend backend."""
+
+import pytest
+import torch
+
+import tilelang.testing
+from tests.ascend._targets import runtime_targets
+from torch_tilelang import GraphConfig, make_backend
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_alternating_slice_alignments_reuse_two_measured_plans(target):
+    torch._dynamo.reset()
+    reports = []
+    backend = make_backend(GraphConfig(target=target))
+
+    def capture(gm, inputs):
+        run = backend(gm, inputs)
+        reports.append(run.graph_report)
+        return run
+
+    compiled = torch.compile(lambda x: x.relu(), backend=capture, fullgraph=True, dynamic=False)
+    source = torch.arange(-68., 68., device="npu")
+    decisions = {}
+    for offset in (4, 1, 8, 5, 4, 1):
+        x = source[offset:offset + 128]
+        torch.testing.assert_close(compiled(x), x.relu(), check_stride=True)
+        report, = reports
+        part, = report.partitions
+        assert not part.fallback_calls and part.backend_decision is not None
+        assert decisions.setdefault(offset % 4, part.backend_decision) is part.backend_decision
+        assert part.compiled == (part.execution_backend != "torch")
+    assert decisions[0] is not decisions[1]
+    assert part.compiled_calls + part.native_calls == 6
+
+
+@tilelang.testing.requires_ascend
+def test_restored_gather_plan_rechecks_mutated_indices():
+    gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
+    x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
+    i = torch.tensor([0, 1], device="npu")
+    run = make_backend()(gm, (x, i))
+    torch.testing.assert_close(run(x, i), gm(x, i))
+    part, = run.graph_report.partitions
+    first = part.fusion_decision
+    assert first is not None and part.backend_decision is None
+    j = torch.tensor([1], device="npu")
+    torch.testing.assert_close(run(x, j), gm(x, j))
+    assert part.fusion_decision is not first
+    i.fill_(3)
+    with pytest.raises(IndexError, match="dimension 1"):
+        run(x, i)
+    assert part.compiled and part.fusion_decision is first
+    i.fill_(-1)
+    torch.testing.assert_close(run(x, i), gm(x, i))
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("switch", [False, True])
+def test_unmeasured_plan_recovers_and_then_stays_cached(monkeypatch, switch):
+    from torch_tilelang.compat import profiler
+    from torch_tilelang.errors import MeasurementUnavailableError
+
+    calls = []
+    capture = profiler.capture_kernel_plans
+
+    def busy_once(plans, args, *rest, **kwargs):
+        calls.append(args[0].numel())
+        if len(calls) == 1:
+            raise MeasurementUnavailableError("another profiler is active")
+        return capture(plans, args, *rest, **kwargs)
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", busy_once)
+    x = torch.arange(-4., 4., device="npu")
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    run = make_backend()(gm, (x,))
+    part, = run.graph_report.partitions
+    torch.testing.assert_close(run(x), x.relu())
+    assert not part.backend_decision.candidate_device_ms
+    if switch:
+        torch.testing.assert_close(run(x[:4]), x[:4].relu())
+    for value in (-x, x):
+        torch.testing.assert_close(run(value), value.relu())
+        assert part.backend_decision.candidate_device_ms
+    assert calls == ([8, 4, 8] if switch else [8, 8])
+
+
+@tilelang.testing.requires_ascend
+def test_persistent_capture_failure_is_rate_limited(monkeypatch):
+    from torch_tilelang.compat import profiler
+    from torch_tilelang.errors import MeasurementUnavailableError
+
+    attempts = []
+
+    def busy(*args, **kwargs):
+        attempts.append(step)
+        raise MeasurementUnavailableError("another profiler is active")
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", busy)
+    x = torch.arange(-4., 4., device="npu")
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    run = make_backend()(gm, (x,))
+    for step in range(1, 10):
+        torch.testing.assert_close(run(x), x.relu())
+    assert attempts == [1, 2, 4, 8]

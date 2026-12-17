@@ -26,15 +26,15 @@ def test_indirect_method_override_is_never_profiled(fn):
 
     x.softmax = activate
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert len(calls) == part.fallback_calls == 1
+    assert len(calls) == part.fallback_calls == 1 and part.backend_decision is None
 
     del x.softmax
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert part.compiled and part.fallback_reason is None
+    assert part.backend_decision is not None and part.fallback_reason is None
 
     x.softmax = activate
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert len(calls) == part.fallback_calls == 2
+    assert len(calls) == part.fallback_calls == 2 and part.backend_decision is None
 
 
 @tilelang.testing.requires_ascend
@@ -79,11 +79,12 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
     gm = torch.fx.symbolic_trace(lambda x, y, i, j: y[:, i, j].to(x.reshape(-1)))
     x = torch.randn(2, 3, device="npu")
     y = torch.arange(24., device="npu").reshape(2, 3, 4)
-    i = torch.tensor([0, 1])
+    i, j = torch.tensor([0, 1]), torch.tensor([0, 1, 2])
     run = make_backend()(gm, (x, y, i, i))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
     first = part.fusion_decision
+    torch.testing.assert_close(run(x, y, j, j), gm(x, y, j, j))
     torch.testing.assert_close(run(x, y, i.as_subclass(CustomIndex), i), y[:, i.flip(0), i])
     x.reshape = reshape
     torch.testing.assert_close(run(x, y, i, i), y[:, i, i].half())

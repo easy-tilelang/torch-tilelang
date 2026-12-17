@@ -33,7 +33,7 @@ def test_three_way_trace_uses_variable_kernel_counts_and_rotates_start():
                 for i in range(counts[index]):
                     events.append(dict(pid=4, tid=1, ph="X", name=f"k{index}.{i}", ts=len(events)*20,
                                        dur=index + 2, args={"Task Type": "KERNEL_AIV"}))
-    assert _kernel_samples(events, counts, 3, 2) == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
+    assert _kernel_samples(events, counts, 3, 2).samples == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
     with pytest.raises(MeasurementUnavailableError):
         _kernel_samples(events[:-1], counts, 3, 2)
 
@@ -204,7 +204,7 @@ def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
     ((7, 7, 7), True), ((7, 7.5, 7), False), ((9.4, 9.4, 9.4), False), ((11, 11, 11), False),
 ])
 def test_only_stable_clear_cache_wins_can_stop_sampling(times, clear):
-    assert at._clear_cache_win([(12,)*3, (10,)*3, times]) is clear
+    assert at._clear_win([(12,)*3, (10,)*3, times]) is clear
 
 
 def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatch, tmp_path):

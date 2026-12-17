@@ -147,8 +147,8 @@ def capture_group(call, part, width):
 def run(device, target, bags, shared, rounds):
     torch._dynamo.reset()
     torch.manual_seed(0)
-    config = GraphConfig(target=target)
-    fixed = _ScheduleConfig(target=target, vector_width=4)
+    config = GraphConfig(target=target, compare_native=False)
+    fixed = _ScheduleConfig(target=target, vector_width=4, compare_native=False)
     inputs = make_inputs(device, bags, shared)
     eager = partial(sums, *inputs)
     plans = {name: prepare(inputs, fixed, width) for name, width in _WIDTHS.items()}

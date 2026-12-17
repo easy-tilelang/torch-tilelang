@@ -14,13 +14,15 @@ def summarize(data):
     rows = []
     for name, part in data["partitions"].items():
         for version in part["versions"]:
+            native = "native_kernels" in version
             for launch in version["launches"]:
                 kernel = launch["kernel"] or {}
-                fx = launch["fx"]
+                fx = version["fx"] if native else launch["fx"]
                 paths = dict.fromkeys(modules[n] for n in fx if modules.get(n))
                 rows.append(dict(partition=name, anchor=f'{version["directory"]}-{launch["position"]}',
                                  kernel=kernel.get("name") or launch["primitive"], kernel_id=kernel.get("kernel_id") or "",
-                                 fx=", ".join(fx), modules=", ".join(paths), tir=launch.get("tir", ""),
+                                 fx=("所属分区 · " if native else "") + ", ".join(fx),
+                                 modules=", ".join(paths), tir=launch.get("tir", ""),
                                  strategy=version.get("strategy", "")))
     return dict(graph_hash=data["graph_hash"], graph_digest=data["graph_digest"],
                 created_at=data["created_at"], model=data["model"], rows=rows)

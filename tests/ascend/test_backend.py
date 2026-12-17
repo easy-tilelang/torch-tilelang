@@ -1,5 +1,7 @@
 """Exercise real Dynamo capture, Ascend kernels, and Torch-owned output lifetime."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -19,8 +21,8 @@ def _capture_kernels(monkeypatch):
     compile_kernel = runtime._compile_kernel
     kernels = []
 
-    def capture(func, config):
-        kernel = compile_kernel(func, config)
+    def capture(func, config, **kwargs):
+        kernel = compile_kernel(func, config, **kwargs)
         kernels.append(kernel)
         return kernel
 
@@ -43,7 +45,8 @@ def _model(x, bias):
 
 def _capture_backend(config):
     reports = []
-    backend = make_backend(config)
+    # These tests exercise actual compiled kernels, independent of the timing winner.
+    backend = make_backend(replace(config, compare_native=False))
 
     def capture(gm, inputs):
         runner = backend(gm, inputs)

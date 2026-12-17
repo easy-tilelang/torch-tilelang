@@ -197,3 +197,60 @@ def test_kernel_decision_uses_paired_improvements(ratios, accepted):
     decision = _kernel_decision(base, candidate)
     assert decision.accepted is accepted
     assert decision.candidate_device_ms == candidate
+
+
+@pytest.mark.parametrize("native,accepted", [
+    ((0.6, 0.65, 0.64), False),
+    ((1.3, 1.2, 1.3), True),
+    ((0.8, 1.1, 0.8), False),
+    ((1.02, 1.02, 1.02), False),
+])
+def test_native_candidate_competes_with_the_selected_partition(monkeypatch, native, accepted):
+    from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native
+
+    gm = torch.fx.symbolic_trace(lambda x: (x + 1).relu())
+
+    def fused(x):
+        return torch.relu(x + 1)
+
+    fused.reshape_inputs = (0,)
+    fused.kernel_count = 1
+    selected = SelectedRunner(fused, FusionDecision(True, "fused"))
+    x = torch.arange(-3., 3.)
+
+    def capture(plans, inputs, device, repeats, *, accept_short):
+        assert plans[0] is fused and plans[1].kernel_count is None
+        assert not torch.is_grad_enabled()
+        torch.testing.assert_close(plans[1](*inputs), plans[0](*inputs))
+        return profiler.KernelCapture((("fused",), ("add", "relu")), ((1.0,) * repeats, native))
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    compare_native(selected, gm, (x,), x.device)
+    assert selected.fusion_decision.accepted and selected.backend_decision.accepted == accepted
+    assert selected.backend_decision.baseline_device_ms == native
+    assert selected.reshape_inputs == (0,) and selected.kernel_count == (1 if accepted else 2)
+    assert (selected.runner is fused) == accepted
+    if not accepted:
+        assert selected.kernel_names == ("add", "relu")
+    torch.testing.assert_close(selected(-x), gm(-x))
+
+
+def test_native_timing_unavailable_keeps_plan_and_device_failures_propagate(monkeypatch):
+    from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native
+
+    gm = torch.fx.symbolic_trace(torch.nn.ReLU())
+    gm.reshape_inputs = ()
+    selected = SelectedRunner(gm, FusionDecision(False, "single kernel"))
+    x = torch.ones(2)
+
+    def capture(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    error = MeasurementUnavailableError("another profiler is active")
+    compare_native(selected, gm, (x,), x.device)
+    assert selected.runner is gm and not selected.backend_decision.accepted
+    assert "another profiler" in selected.backend_decision.reason
+    error = RuntimeError("device synchronization failed")
+    with pytest.raises(RuntimeError, match="device synchronization failed"):
+        compare_native(selected, gm, (x,), x.device)

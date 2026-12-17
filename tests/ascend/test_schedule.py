@@ -11,6 +11,7 @@ from tilelang.ascend.analysis import VFChecker
 from torch_tilelang.schedules.ascend.elementwise import ElementwiseScheduleError, legalize_scalar_arithmetic, schedule_elementwise
 from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
+from torch_tilelang.config import _DeviceConfig, _ScheduleConfig
 from tvm import te, tirx
 
 from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
@@ -33,6 +34,71 @@ def _collect(body, cls):
     nodes = []
     tirx.stmt_functor.post_order_visit(body, lambda node: nodes.append(node) if isinstance(node, cls) else None)
     return nodes
+
+
+def _launch(scheduled):
+    extents = {node.node.thread_tag: int(node.value) for node in _collect(scheduled.body, tirx.AttrStmt)
+               if node.attr_key == "thread_extent"}
+    return extents["blockIdx.x"], extents["threadIdx.x"], int(scheduled.attrs["tl.graph_vector_width"])
+
+
+@pytest.mark.parametrize("size,expected", [
+    (196, (4, 64, 1)),  # One thread per element, with a partial last group.
+    (512, (8, 64, 1)),
+    (516, (5, 128, 1)),
+    (1032, (5, 256, 1)),
+    (2052, (3, 256, 4)),  # More arithmetic than a single device pass can cover.
+])
+def test_small_arithmetic_chains_use_independent_threads(size, expected):
+    source = te.placeholder((size,), "float32", name="source")
+    value = source
+    for index in range(4):
+        value = te.compute((size,), lambda i: value[i] * 0.75 + 1, name=f"stage_{index}")
+    func = te.create_prim_func([source, value])
+    config = _DeviceConfig(vector_cores=8)
+    alternatives = []
+    assert _launch(schedule_elementwise(func, config, alternatives=alternatives)) == expected
+    if size > 8 * 256:
+        alternate, = alternatives
+        assert _launch(schedule_elementwise(func, alternate)) == (8, 256, 1)
+    else:
+        assert not alternatives
+    # Explicit launch choices still take priority in controlled comparisons.
+    fixed = _ScheduleConfig(tile_size=512, threads=128, num_cores=3)
+    assert _launch(schedule_elementwise(func, fixed)) == (min(3, (size + 511) // 512), 128, 4)
+
+
+def test_elementwise_schedule_respects_device_capacity_and_balances_full_tiles():
+    config = _DeviceConfig(vector_cores=12)
+    for rows, grid in ((2, 1), (64, 8), (176, 11), (223, 12), (256, 12), (272, 12)):
+        # For 32 full tiles, eight groups would take four trips instead of three.
+        alternatives = []
+        func = _injective((rows, 128), "bfloat16", broadcast=True)
+        program = schedule_elementwise(func, config, alternatives=alternatives)
+        assert _launch(program) == (grid, 128 if rows == 2 else 256, 4)
+        if rows == 256:
+            balanced, = alternatives
+            assert _launch(schedule_elementwise(func, balanced)) == (8, 256, 4)
+        else:
+            assert not alternatives
+
+
+@pytest.mark.parametrize("cores", [8, 16, 32])
+@pytest.mark.parametrize("tail", [1, 4, 256])
+def test_heavy_expression_keeps_scalar_coverage_across_waves(cores, tail):
+    n = cores * 256 + tail
+    x = te.placeholder((n,), "float32")
+    value = x
+    for index in range(8):
+        value = te.compute((n,), lambda i: value[i] * 0.75 + 1, name=f"stage_{index}")
+    func = te.create_prim_func([x, value])
+    alternatives = []
+    main = schedule_elementwise(func, _DeviceConfig(vector_cores=cores), alternatives=alternatives)
+    assert _launch(main) == (cores, 256, 1)
+    other, = alternatives
+    extra = []
+    assert _launch(schedule_elementwise(func, other, alternatives=extra)) == (cores // 4 + 1, 256, 4 if n % 4 == 0 else 1)
+    assert not extra
 
 
 def test_injective_producer_chain_has_no_gm_intermediate():

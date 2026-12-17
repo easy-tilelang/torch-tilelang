@@ -24,6 +24,19 @@ class _Kernel(NamedTuple):
     duration_ns: int | float
 
 
+class KernelCapture(NamedTuple):
+    """One verified launch sequence per plan, including repeated symbols."""
+
+    names: tuple[tuple[str, ...], ...]
+    samples: tuple[tuple[float, ...], ...]
+    # Plan, launch position, round. Names alone cannot distinguish repeats.
+    launch_samples: tuple[tuple[tuple[float, ...], ...], ...] = ()
+
+    @property
+    def counts(self) -> tuple[int, ...]:
+        return tuple(map(len, self.names))
+
+
 def _kernel_samples(events, counts, repeats, batches):
     """Normalize Chrome trace microseconds to the same units as MSPTI."""
     hardware = {
@@ -40,33 +53,46 @@ def _kernel_samples(events, counts, repeats, batches):
 
 def _samples(kernels, counts, repeats, batches):
     """Sum individual kernel durations, excluding all inter-launch gaps."""
+    # A Torch FX region has no static launch count. Each plan runs the same
+    # number of times, so one unknown can be recovered from this capture.
+    # Check every invocation's sequence below before trusting that split.
+    if None in counts:
+        total, remainder = divmod(len(kernels), repeats * batches)
+        if counts.count(None) != 1 or remainder:
+            raise MeasurementUnavailableError("ambiguous NPU kernel count")
+        observed = total - sum(c for c in counts if c is not None)
+        counts = tuple(observed if c is None else c for c in counts)
     if min(counts) <= 0 or len(kernels) != sum(counts) * repeats * batches:
         raise MeasurementUnavailableError("missing or extra NPU kernels")
     if len({e.stream for e in kernels}) != 1:
         raise MeasurementUnavailableError("ambiguous multi-stream NPU trace")
     kernels.sort(key=lambda e: e.start)
-    samples = [[] for _ in counts]
+    launches = [[[] for _ in range(count)] for count in counts]
     names = [None] * len(counts)
     cursor = 0
     for index in range(repeats):
         for version in _round_order(len(counts), index):
             count = counts[version]
-            total = 0.0
+            totals = [0.] * count
             for _ in range(batches):
                 group = kernels[cursor:cursor + count]
                 cursor += count
                 sequence = tuple(e.name for e in group)
                 if names[version] is None:
+                    if any(not isinstance(name, str) or not name for name in sequence):
+                        raise MeasurementUnavailableError("missing NPU kernel name")
                     names[version] = sequence
                 elif sequence != names[version]:
                     raise MeasurementUnavailableError("inconsistent NPU kernel sequence")
-                for event in group:
+                for position, event in enumerate(group):
                     duration = event.duration_ns
                     if not math.isfinite(duration) or duration <= 0:
                         raise MeasurementUnavailableError("invalid NPU kernel duration")
-                    total += duration
-            samples[version].append(total / (1_000_000 * batches))
-    return tuple(map(tuple, samples))
+                    totals[position] += duration
+            for series, total in zip(launches[version], totals):
+                series.append(total / (1_000_000 * batches))
+    samples = tuple(tuple(map(sum, zip(*plan))) for plan in launches)
+    return KernelCapture(tuple(names), samples, tuple(tuple(map(tuple, plan)) for plan in launches))
 
 
 class _MonitorBusy(MeasurementUnavailableError):
@@ -131,6 +157,10 @@ def _measure_trace(run, counts, repeats, batches):
 
 
 def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None):
+    return capture_kernel_plans(runners, inputs, device, repeats, accept_short=accept_short).samples
+
+
+def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None) -> KernelCapture:
     """Collect comparable device times for all plans in one hardware capture."""
     import torch
 
@@ -153,7 +183,7 @@ def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
         try:
             if accept_short is not None:
                 pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)
-                if accept_short(pilot):
+                if accept_short(pilot.samples):
                     return pilot
             return _measure_mspti(lambda: run(64), counts, repeats, 64)
         except _MonitorBusy:
