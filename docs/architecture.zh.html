@@ -1147,7 +1147,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 410,
+    "start": 441,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1168,10 +1168,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 589,
+    "start": 611,
     "lines": [
-      "                    if value.device == device:",
-      "                        value.record_stream(stream)",
+      "        with context:",
+      "            _record_input_stream(args, device)",
       "            if self._input_guards:",
       "                check_guards(self._input_guards, values)",
       "            for destination, execute, releases in self._execution_plan:",
@@ -1184,7 +1184,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 600,
+    "start": 622,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",

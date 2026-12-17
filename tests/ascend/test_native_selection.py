@@ -32,13 +32,12 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
     x = torch.randn(shape, device="npu")
     config = GraphConfig(target=target, debug=str(tmp_path))
     run = make_backend(config)(torch.fx.symbolic_trace(fn), (x,))
-    for arg in (x, -x):
-        torch.testing.assert_close(run(arg), fn(arg), check_stride=True)
+    torch.testing.assert_close(run(x), fn(x), check_stride=True)
     part, = run.graph_report.partitions
     decision = part.backend_decision
     assert decision is not None and part.fusion_decision is not None
     assert not part.fallback_calls and not part.fallback_reason
-    assert part.compiled_calls + part.native_calls == 2
+    assert part.compiled_calls + part.native_calls == 1
     report, = tmp_path.glob("graph-*/report.json")
     region, = json.loads(report.read_text())["partitions"].values()
     version, = region["versions"]
@@ -56,15 +55,19 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
     assert len(rows) == len(version["launches"]) == part.kernel_count
     assert f"最终调用 · {part.kernel_count}" in (tmp_path / "graphs.html").read_text()
     if not decision.accepted:
-        assert part.native_calls == 2 and part.execution_backend == "torch" and not part.kernels
+        assert part.native_calls == 1 and part.execution_backend == "torch" and not part.kernels
         assert version["native_kernels"] == part.kernel_count
         assert tuple(row["kernel"] for row in rows) == sequence
         assert not any(row["tir"] for row in rows)
         assert all(node in rows[0]["fx"] for node in version["fx"])
         assert version["device"]["selected_device_ms"] == list(decision.baseline_device_ms)
     else:
-        assert part.compiled_calls == 2 and len(part.kernels) == part.kernel_count
+        assert part.compiled_calls == 1 and len(part.kernels) == part.kernel_count
         assert [row["kernel"] for row in rows] == [k.name for k in part.kernels]
+
+    # A retry after an unavailable fusion measurement can publish a new version.
+    torch.testing.assert_close(run(-x), fn(-x), check_stride=True)
+    assert part.compiled_calls + part.native_calls == 2
 
 
 @tilelang.testing.requires_ascend
@@ -88,6 +91,27 @@ def test_native_winner_reuses_only_matching_signature(monkeypatch):
     assert calls == [8, 4]
     assert part.native_calls == part.compiled_calls == 2 and part.fallback_calls == 0
     assert part.compiled and part.backend_decision.accepted and len(part.kernels) == 1
+
+    # Both cached plans must protect new inputs on the consuming stream.
+    # Observe the allocator registration instead of racing address reuse.
+    registered = []
+    record_stream = torch.Tensor.record_stream
+
+    def observe(value, stream):
+        registered.append((value.data_ptr(), stream))
+        return record_stream(value, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", observe)
+    inputs = (x.clone(), x[:4].clone())
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        outputs = [run(value) for value in inputs]
+    torch.npu.current_stream().wait_stream(stream)
+    assert registered == [(value.data_ptr(), stream) for value in inputs]
+    assert calls == [8, 4] and part.native_calls == part.compiled_calls == 3
+    for value, result in zip(inputs, outputs):
+        torch.testing.assert_close(result, gm(value))
 
 
 @tilelang.testing.requires_ascend

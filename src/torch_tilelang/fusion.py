@@ -413,29 +413,11 @@ def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> Sel
     return SelectedRunner(candidate if decision.accepted else baseline, decision)
 
 
-class NativeRunner:
-    """Replay the pure, pre-rewrite FX region with the same partition ABI."""
-
-    execution_backend = "torch"
-    uses_native = True
-    kernel_names: tuple[str, ...] = ()
-
-    def __init__(self, reference, reshape_inputs):
-        self.forward = reference.forward
-        self.reshape_inputs = reshape_inputs
-
-    @property
-    def kernel_count(self):
-        # Unknown until the same capture as the competing plan succeeds.
-        return len(self.kernel_names) or None
-
-    def __call__(self, *args):
-        return self.forward(*args)
-
-
 def compare_native(selected, reference, inputs, device, *, pool=None):
     """Time a lone launch's schedules alongside Torch in one capture."""
-    native = NativeRunner(reference, selected.reshape_inputs)
+    from .runtime import NativeRunner
+
+    native = NativeRunner(reference, selected.reshape_inputs, device)
     plans = [selected.runner]
     if pool is not None:
         alternative = _validated_schedule(pool, selected.runner, reference, inputs)

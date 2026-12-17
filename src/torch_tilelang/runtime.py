@@ -191,6 +191,37 @@ class KernelPool:
         return TorchGraphRunner(runner.mod, runner.config, native_compiler=compile_variant)
 
 
+def _record_input_stream(inputs, device):
+    """Keep inputs alive on the consuming stream for either execution plan."""
+    if device.type == "npu":
+        stream = torch.npu.current_stream(device)
+        for value in inputs:
+            if value.device == device:
+                value.record_stream(stream)
+
+
+class NativeRunner:
+    """Replay the pure, pre-rewrite FX region with the same partition ABI."""
+
+    execution_backend = "torch"
+    uses_native = True
+    kernel_names: tuple[str, ...] = ()
+
+    def __init__(self, reference, reshape_inputs, device):
+        self.device = device
+        self.forward = reference.forward
+        self.reshape_inputs = reshape_inputs
+
+    @property
+    def kernel_count(self):
+        # Unknown until the same capture as the competing plan succeeds.
+        return len(self.kernel_names) or None
+
+    def __call__(self, *args):
+        _record_input_stream(args, self.device)
+        return self.forward(*args)
+
+
 class TorchGraphRunner:
     """Execute precompiled kernels and explicit Torch storage-sharing views.
 
@@ -578,16 +609,7 @@ class TorchGraphRunner:
         # them in TVM tensors, which would bypass that exchange hook.
         context = torch.npu.device(device) if device.type == "npu" else torch.device(device)
         with context:
-            if device.type == "npu":
-                stream = torch.npu.current_stream(device)
-                for value in args:
-                    # A custom FFI launch bypasses Torch's dispatcher. Record
-                    # consumption on this stream so an external input can be
-                    # freed after graph return without premature allocator reuse.
-                    # Producer/consumer stream ordering still follows Torch's
-                    # usual explicit wait_stream/event protocol.
-                    if value.device == device:
-                        value.record_stream(stream)
+            _record_input_stream(args, device)
             if self._input_guards:
                 check_guards(self._input_guards, values)
             for destination, execute, releases in self._execution_plan:

@@ -497,7 +497,7 @@ python -m pytest -q tests/ascend/test_partition_matrix.py tests/ascend/test_elem
 
 ### 4.6 阶段 5：执行
 
-更新 `PartitionReport` 中的内核数、编译状态、代码生成模块、执行适配器和融合决策后，执行所选运行器。选中原生分区时直接运行其原始 FX。TileLang 计划缓存命中时进入 `_run_with_storage_formats`，复用本次调用的物理格式查询。[执行入口](../src/torch_tilelang/runtime.py)
+更新 `PartitionReport` 中的内核数、编译状态、代码生成模块、执行适配器和融合决策后，执行所选运行器。原生 Torch 计划在当前流登记输入后执行原始 FX。TileLang 计划缓存命中时进入 `_run_with_storage_formats`，复用本次调用的物理格式查询，具体步骤如下。[执行入口](../src/torch_tilelang/runtime.py)
 
 1. 校验参数数量、类型、设备、形状、dtype、步幅、梯度和本执行计划允许的偏移与地址对齐条件。
 2. `torch.npu.device(device)` 上下文；
@@ -559,8 +559,8 @@ TileLang 自动选择执行适配器，实际选择见[分区报告](#partition-
 
 - 计算内核的新输出和中间缓冲区由 Torch 分配，返回的视图可以与输入或中间张量共享存储。
 - 执行计划按 last-use 释放槽位；
-- 输入通过 `record_stream` 与当前 NPU stream 建立消费关系；
-- 支持在另一 stream 上调用并保留旧输出（有对应测试）。
+- 无论选中 Torch 还是 TileLang，每次执行计划都用 `record_stream` 登记当前流使用的设备输入。调用返回后即使释放输入，分配器也会等读取结束后再复用这块存储。[跨流复用测试](../tests/ascend/test_native_selection.py)
+- 跨流调用时，调用方仍需用 `wait_stream` 或事件保证数据写完后再读取。登记输入只保护存储的生命周期。[执行流测试](../tests/ascend/test_backend.py)
 
 ### 6.4 降级策略
 
