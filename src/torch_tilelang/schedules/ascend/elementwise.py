@@ -12,7 +12,7 @@ import math
 from tilelang import tvm
 from tvm import s_tir, tirx
 
-from ...config import _ScheduleConfig, schedule_limits
+from ...config import GraphConfig, _ScheduleConfig, schedule_limits
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
@@ -575,7 +575,8 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None)
     (tile_size, threads, num_cores), other = _launch_options(expression, size, config)
     if other is not None and alternatives is not None:
         tile, group, cores = other
-        alternatives.append(_ScheduleConfig(target=config.target, tile_size=tile, threads=group, num_cores=cores))
+        target = (config or GraphConfig()).target
+        alternatives.append(_ScheduleConfig(target=target, tile_size=tile, threads=group, num_cores=cores))
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
     if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:
         vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))

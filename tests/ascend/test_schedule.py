@@ -8,6 +8,7 @@ import torch
 import tilelang.testing
 from tilelang import tvm
 from tilelang.ascend.analysis import VFChecker
+from torch_tilelang.schedules.ascend import schedule_primfunc
 from torch_tilelang.schedules.ascend.elementwise import ElementwiseScheduleError, legalize_scalar_arithmetic, schedule_elementwise
 from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
@@ -81,6 +82,16 @@ def test_elementwise_schedule_respects_device_capacity_and_balances_full_tiles()
             assert _launch(schedule_elementwise(func, balanced)) == (8, 256, 4)
         else:
             assert not alternatives
+
+
+def test_offline_schedule_alternative_uses_default_target(monkeypatch):
+    monkeypatch.setenv("TILELANG_DEFAULT_TARGET", "pto")
+    func = _injective((33, 1024))
+    alternatives = []
+    schedule_primfunc(func, alternatives=alternatives)
+    alternate, = alternatives
+    assert alternate.target == "pto"
+    assert _launch(schedule_primfunc(func, alternate)) == (11, 256, 4)
 
 
 @pytest.mark.parametrize("cores", [8, 16, 32])
