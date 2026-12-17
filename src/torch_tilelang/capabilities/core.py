@@ -51,10 +51,6 @@ class Call:
     inputs: dict[fx.Node, TensorSpec | None]
     output: TensorSpec | None = None
 
-    def first(self):
-        arg = self.node.args[0] if self.node.args else self.node.kwargs.get("input", self.node.kwargs.get("self"))
-        return self.inputs.get(arg)
-
     def check_floating(self):
         for spec in (*self.inputs.values(), self.output):
             if spec is not None and spec.dtype not in FLOAT_DTYPES:

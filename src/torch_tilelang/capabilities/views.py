@@ -4,13 +4,11 @@ import math
 
 import torch
 
-from ..fx_ops import reshape_contiguous, softmax_args, transpose_view_input
+from ..errors import UnsupportedGraphError
+from ..fx_ops import CAST_METHODS, cast_args, reshape_contiguous, softmax_args, transpose_view_input
 from ..fx_views import resolve_view_shape
 from ..ops.matching import FLOAT_DTYPES
 from .core import Call
-
-
-CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
 
 
 def is_dtype_query(node):
@@ -19,8 +17,8 @@ def is_dtype_query(node):
 
 def dtype_operand(node, name):
     """Only these argument positions can consume a local dtype instead of a tensor."""
-    if name == "to":
-        return node.args[1] if len(node.args) > 1 else node.kwargs.get("dtype")
+    if name == "to" and "tensor" not in node.kwargs:
+        return cast_args(node).target
     if name == "softmax":
         return softmax_args(node).dtype
     return None
@@ -61,17 +59,20 @@ def standalone_reason(node):
     return None
 
 
+def supported_cast_args(node):
+    """Only a floating dtype change can be lowered to a Relax cast."""
+    args = cast_args(node)
+    if args.device is not None or args.copy is not False or args.memory_format not in (None, torch.preserve_format):
+        raise UnsupportedGraphError("Graph casts require conversion without device, copy, or layout changes")
+    if type(args.non_blocking) is not bool:
+        raise UnsupportedGraphError("Graph casts require a static non_blocking flag")
+    if isinstance(args.target, torch.dtype) and str(args.target).removeprefix("torch.") not in FLOAT_DTYPES:
+        raise UnsupportedGraphError("to requires a supported floating point output dtype")
+    return args
+
+
 def cast(call: Call):
-    node = call.node
-    if node.kwargs.get("memory_format") not in (None, torch.preserve_format):
-        return "dtype conversion requires the original memory format"
-    if call.name == "to" and (len(node.args) > 2 or node.kwargs.get("device") is not None or node.kwargs.get("copy", False)):
-        return "to requires a single dtype without device or copy changes"
-    if call.name == "to":
-        dtype = dtype_operand(node, call.name)
-        if isinstance(dtype, torch.dtype) and str(dtype).removeprefix("torch.") not in FLOAT_DTYPES:
-            return "to requires a supported floating point output dtype"
-    x = call.first()
+    x = call.inputs[supported_cast_args(call.node).input]
     if x and call.output and x.dtype == call.output.dtype:
         return "same-dtype conversion may return the input"
     return call.check_floating()

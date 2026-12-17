@@ -184,7 +184,7 @@ class _Trace:
 
     def finish(self, runner):
         runner = getattr(runner, "runner", runner)
-        if runner not in self.calls:
+        if runner not in self.plans:
             return
         self.data["selected_plan"] = self.plans.get(runner)
         main = runner.main
@@ -199,7 +199,7 @@ class _Trace:
             self.data["views"] = sorted(views)
         except Exception as exc:
             self.data["warnings"].append(f"FX provenance unavailable: {exc}")
-        for i, (call, kernel) in enumerate(zip(self.calls[runner], runner._launches, strict=True), 1):
+        for i, (call, kernel) in enumerate(zip(self.calls.get(runner, ()), runner._launches, strict=True), 1):
             name = call.args[0].name_hint
             report = describe_kernel(kernel)
             func = getattr(kernel, "prim_func", None)

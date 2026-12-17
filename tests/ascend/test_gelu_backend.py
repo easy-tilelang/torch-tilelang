@@ -16,10 +16,11 @@ from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _
     "model",
     [
         lambda x: torch.nn.functional.gelu(x, approximate="none"),
+        lambda x: torch.nn.functional.gelu(x=x, approximate="none"),
         torch.nn.GELU(),
         lambda x: torch.ops.aten.gelu.default(x),
     ],
-    ids=["functional", "module", "aten"],
+    ids=["functional", "keyword-alias", "module", "aten"],
 )
 def test_exact_bf16_gelu_is_one_kernel(model, target, monkeypatch):
     torch._dynamo.reset()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import operator
 from dataclasses import dataclass
 
@@ -10,6 +9,7 @@ import torch
 from torch import fx
 
 from .errors import UnsupportedGraphError
+from .fx_args import bind_signature
 from .fx_reference import record_collapse
 from .ops.matching import FLOAT_DTYPES, INDEX_DTYPES
 
@@ -30,24 +30,23 @@ def embedding_bag_sum(indices, weight, offsets, include_last_offset=False, *,
     )[0]
 
 
-def _schema_signature(target):
-    return inspect.Signature([
-        inspect.Parameter(
-            arg.name, inspect.Parameter.KEYWORD_ONLY if arg.kwarg_only else inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            default=arg.default_value if arg.has_default_value() else inspect.Parameter.empty,
-        )
-        for arg in target._schema.arguments
-    ])
-
-
 BAG_SUM_TARGETS = (torch.nn.functional.embedding_bag, embedding_bag_sum)
 _INTERNAL_BAGS = (torch.ops.aten._embedding_bag.default, torch.ops.aten._embedding_bag_forward_only.default)
 ATEN_BAGS = (torch.ops.aten.embedding_bag.default, torch.ops.aten.embedding_bag.padding_idx, *_INTERNAL_BAGS)
-_SIGNATURES = {
-    **{target: inspect.signature(target) for target in BAG_SUM_TARGETS},
-    **{target: _schema_signature(target) for target in ATEN_BAGS},
-}
-BAG_NAMES = frozenset(target.__name__.split(".", 1)[0] for target in _SIGNATURES)
+_BAG_TARGETS = BAG_SUM_TARGETS + ATEN_BAGS
+BAG_NAMES = frozenset(target.__name__.split(".", 1)[0] for target in _BAG_TARGETS)
+
+
+def embedding_bag_args(node: fx.Node):
+    """Bind the original overload before restricting the operation to a sum."""
+    if node.target not in _BAG_TARGETS:
+        raise UnsupportedGraphError("unsupported embedding_bag target")
+    args = bind_signature(node)
+    if node.target is torch.nn.functional.embedding_bag:
+        args["indices"] = args.pop("input")
+    if node.target is embedding_bag_sum and args["source"] is not None and not any(args["source"] is op for op in ATEN_BAGS):
+        raise UnsupportedGraphError("unsupported embedding_bag marker source")
+    return args
 
 
 @dataclass(frozen=True)
@@ -64,16 +63,8 @@ class EmbeddingBagSpec:
     @classmethod
     def bind(cls, node: fx.Node) -> EmbeddingBagSpec:
         target = node.target
-        try:
-            bound = _SIGNATURES[target].bind(*node.args, **node.kwargs)
-        except (KeyError, TypeError) as error:
-            raise UnsupportedGraphError("unsupported embedding_bag target or arguments") from error
-        bound.apply_defaults()
-        args = bound.arguments
-        if target is embedding_bag_sum:
-            if args["source"] is not None and not any(args["source"] is op for op in ATEN_BAGS):
-                raise UnsupportedGraphError("unsupported embedding_bag marker source")
-        else:
+        args = embedding_bag_args(node)
+        if target is not embedding_bag_sum:
             expected = "sum" if target is torch.nn.functional.embedding_bag else 0
             if type(args["mode"]) is not type(expected) or args["mode"] != expected:
                 raise UnsupportedGraphError("embedding_bag requires sum mode")
@@ -87,8 +78,7 @@ class EmbeddingBagSpec:
                     raise UnsupportedGraphError("internal embedding_bag requires padding_idx=-1")
             elif padding is not None:
                 raise UnsupportedGraphError("embedding_bag does not support padding_idx")
-        indices = args["input"] if target is torch.nn.functional.embedding_bag else args["indices"]
-        operands = (indices, args["weight"], args["offsets"])
+        operands = (args["indices"], args["weight"], args["offsets"])
         flags = (args["include_last_offset"], args["scale_grad_by_freq"], args["sparse"])
         if not all(isinstance(arg, fx.Node) for arg in operands) or not all(type(flag) is bool for flag in flags):
             raise UnsupportedGraphError("embedding_bag requires three tensor operands and static boolean flags")

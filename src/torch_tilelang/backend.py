@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PartitionReport:
-    """Observable compilation status; eager fallback is never counted as a kernel."""
+    """Compiled calls use a validated plan, which may have no kernel launches."""
 
     name: str
     compiled: bool = False
@@ -151,15 +151,18 @@ class _CompiledPartition(torch.nn.Module):
             baseline._check_reshape_inputs(args)
         except UnsupportedGraphError as error:
             return self.reference.forward, str(error), None
-        if not baseline.kernel_count:
-            raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         validate_runner(baseline, self.reference, args)
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
+        mode = "FP32" if baseline.requires_fp32_matmul else None
+        if not baseline.kernel_count:
+            # DCE can leave only aliases, views and input guards. Run those
+            # instructions on every call, with no fusion or timing to do.
+            return baseline, None, mode
         runner = self._optimize(mod, baseline, args, pool)
         if self.diagnostics:
             from .diagnostics import report_timing
             report_timing(baseline, getattr(runner, "runner", runner), args)
-        return runner, None, "FP32" if baseline.requires_fp32_matmul else None
+        return runner, None, mode
 
     def _optimize(self, mod, baseline, args, pool):
         from .candidates import profile_rewrites
@@ -210,7 +213,7 @@ class _CompiledPartition(torch.nn.Module):
                         record("event", "final", fallback=fallback_reason, decision=getattr(runner, "fusion_decision", None))
                         record("finish", runner)
                 self.report.kernel_count = getattr(runner, "kernel_count", 0)
-                self.report.compiled = self.report.kernel_count > 0
+                self.report.compiled = fallback_reason is None
                 self.report.kernels = getattr(runner, "kernel_reports", ())
                 self.report.fallback_reason = fallback_reason
                 self.report.fusion_decision = getattr(runner, "fusion_decision", None)

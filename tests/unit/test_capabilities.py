@@ -105,20 +105,22 @@ def test_integer_arithmetic_stays_native_even_with_float_result(monkeypatch, dty
     torch.testing.assert_close(run(i), gm(i))
 
 
-def test_plain_fx_computed_index_keeps_gather(monkeypatch):
+@pytest.mark.parametrize("convert", [lambda i: i, lambda i: i.to(torch.int64), lambda i: i.long()],
+                         ids=["identity", "to", "long"])
+def test_plain_fx_computed_index_keeps_gather(monkeypatch, convert):
     def compile_gather(func, config):
         assert schedule_primfunc(func, config).attrs["tl.graph_schedule"] == "getitem"
         return lambda x, rows, cols, out: out.copy_(x[:, rows, cols])
 
     x = torch.arange(40.0).reshape(2, 4, 5)
-    i = torch.tensor([0, 2, 1])
-    gm = torch.fx.symbolic_trace(lambda x, i: x[:, i + 1, i])
+    i = torch.tensor([0, 2, 1], dtype=torch.int32)
+    gm = torch.fx.symbolic_trace(lambda x, i: x[:, convert(i) + 1, i])
     run = _cpu_backend(monkeypatch, compiler=compile_gather)(gm, (x, i))
     for index in (i, i - 1):
         torch.testing.assert_close(run(x, index), gm(x, index))
-    native, = run.graph_report.native_nodes
-    assert native.target.endswith(".add")
+    assert run.graph_report.native_nodes[-1].target.endswith(".add")
     part, = run.graph_report.partitions
+    assert len(part.targets) == 1 and part.targets[0].endswith(".paired_index")
     assert part.compiled_calls == 2 and not part.fallback_calls
 
 
@@ -153,6 +155,130 @@ def test_local_dtype_query_in_compute_partition_tracks_runtime_dtype(monkeypatch
         torch.testing.assert_close(run(x, other), gm(x, other))
     part, = run.graph_report.partitions
     assert not run.graph_report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@pytest.mark.parametrize("convert", [
+    lambda x, y: x.to(tensor=y),
+    lambda x, y: x.type_as(other=y),
+    lambda x, y: x.type_as(x2=y),
+], ids=["to-tensor", "type-as", "type-as-alias"])
+def test_tensor_cast_rounding_survives_partition_reuse(monkeypatch, convert):
+    def residual(x, y):
+        return (x - convert(x.clone(), y).float()).relu()
+
+    x, y = torch.ones(3, 4), torch.ones(1, dtype=torch.float16)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(residual), (x, y))
+    for value in (x, torch.full_like(x, 2049)):
+        torch.testing.assert_close(run(value, y), residual(value, y), rtol=0, atol=0)
+    part, = run.graph_report.partitions
+    assert [n.target for n in run.graph_report.native_nodes] == ["clone"]
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@pytest.mark.parametrize("fn,shapes", [
+    (lambda a, b: torch.mm(mat2=b, x=a), [(3, 4), (4, 5)]),
+    (lambda a, b: torch.bmm(a=a, mat2=b), [(2, 3, 4), (2, 4, 5)]),
+    (lambda a, b: torch.matmul(x2=b, x1=a), [(3, 4), (4, 5)]),
+    (lambda a, b: a.matmul(x2=b), [(3, 4), (4, 5)]),
+    (lambda a: torch.softmax(x=a, axis=-1), [(3, 4)]),
+    (lambda a, w, b: torch.nn.functional.linear(x=a, weight=w, bias=b), [(3, 4), (5, 4), (5,)]),
+], ids=["mm", "bmm", "matmul", "method", "softmax", "linear"])
+def test_keyword_aliases_bind_in_logical_order(monkeypatch, fn, shapes):
+    args = tuple(torch.randn(shape) for shape in shapes)
+    gm = torch.fx.symbolic_trace(fn)
+    report = _cpu_backend(monkeypatch)(gm, args).graph_report
+    assert len(report.partitions) == 1 and not report.native_nodes
+    expected = fn(*args)
+    for convert in (import_partition, fx_to_relax):
+        info = convert(gm, args)["main"].ret_struct_info
+        assert tuple(map(int, info.shape.values)) == tuple(expected.shape)
+        assert info.dtype == str(expected.dtype).removeprefix("torch.")
+
+
+@pytest.mark.parametrize("target,kwargs", [
+    (torch.mm, lambda x: dict(input=x, a=x, mat2=x)),
+    (torch.ops.aten.mm.default, lambda x: dict(x=x, mat2=x)),
+    (torch.nn.functional.linear, lambda x: dict(weight=x)),
+    (torch.softmax, lambda x: dict(input=x, axis=0, dim=-1)),
+], ids=["repeated", "aten-alias", "missing", "duplicate-axis"])
+def test_invalid_bindings_are_rejected_before_lowering(target, kwargs):
+    graph = torch.fx.Graph()
+    source = graph.placeholder("x")
+    call = graph.call_function(target, kwargs=kwargs(source))
+    graph.output(call)
+    gm = torch.fx.GraphModule({}, graph)
+    x = torch.ones(3, 3)
+    result = check_node(call, {}, {source: x}, partial(validate_inputs, require_npu=False))
+    assert result.status is SupportStatus.UNSUPPORTED
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x,))
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: torch.add(input=x, other=x),
+    lambda x: x.mul(other=x),
+    lambda x: torch.relu(x=x),
+], ids=["binary", "method", "unary"])
+def test_positional_only_converters_report_unsupported_keywords(monkeypatch, fn):
+    gm = torch.fx.symbolic_trace(fn)
+    x = torch.randn(2, 3)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    assert not run.graph_report.partitions
+    with pytest.raises(UnsupportedGraphError, match="positionally"):
+        fx_to_relax(gm, (x,))
+
+
+@pytest.mark.parametrize("convert", [
+    lambda x: x.to("cpu"),
+    lambda x: x.to(torch.device("cpu")),
+    lambda x: x.to("cpu", dtype=torch.float16),
+    lambda x: x.to(device="cpu", dtype=torch.float16),
+], ids=["string", "device", "positional-with-dtype", "keyword-with-dtype"])
+def test_device_overloads_keep_compilable_neighbor(monkeypatch, convert):
+    gm = torch.fx.symbolic_trace(lambda x: convert(x.relu()))
+    x = torch.randn(2, 5)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1
+    native, = run.graph_report.native_nodes
+    assert native.target == "to" and "device" in native.reason
+    with pytest.raises(UnsupportedGraphError, match="device"):
+        fx_to_relax(gm, (x,))
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x, y: x.to((y + 1).dtype),
+    lambda x, y: x.to(y.sum(-1)),
+    lambda x, y: x.type_as(y.square()),
+    lambda x, y: x.reshape(-1).to(y.exp().dtype),
+    lambda x, y: x.to(dtype=y.softmax(-1).dtype).view(-1),
+], ids=["add", "sum", "square", "view-before", "view-after"])
+def test_metadata_only_computation_can_disappear_on_respecialization(monkeypatch, fn):
+    x, y = torch.randn(3, 4), torch.randn(2, 4).half()
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), (x, y))
+    part, = run.graph_report.partitions
+    for other in (y, y.float(), y.float(), y):
+        expected, actual = fn(x, other), run(x, other)
+        torch.testing.assert_close(actual, expected, check_stride=True)
+        assert (actual is x) == (expected is x)
+        assert (actual.data_ptr() == x.data_ptr()) == (other.dtype == x.dtype)
+        assert part.kernel_count == int(other.dtype != x.dtype)
+    assert part.compiled_calls == 4 and not part.fallback_calls
+
+
+def test_eliminated_index_still_checks_bounds_on_reuse(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x, t, i, j: x.to(t[:, i, j].dtype))
+    x, t = torch.randn(3, 4), torch.randn(2, 3, 4)
+    i, j = torch.tensor([0, 1]), torch.tensor([1, 2])
+    run = _cpu_backend(monkeypatch)(gm, (x, t, i, j))
+    assert run(x, t, i, j) is x
+    part, = run.graph_report.partitions
+    assert part.compiled and not part.kernel_count and not part.fallback_calls
+    with pytest.raises(IndexError, match="index 3 is out of bounds for dimension 1"):
+        run(x, t, i + 2, j)
+    assert run(x, t, i - 2, j) is x
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -198,6 +324,99 @@ def test_plain_fx_inferred_intermediate_preserves_producer(monkeypatch, fn, shap
     assert native.target.rsplit(".", 1)[-1] == native_op
     part, = run.graph_report.partitions
     assert part.compiled_calls == 1 and not part.fallback_calls
+
+
+@pytest.mark.parametrize("fn,native", [
+    (lambda x: x.to(torch.int64).float().relu(), ["to", "float"]),
+    (lambda x: x.to(dtype=torch.float32, copy=True).sum(0).relu(), ["to", "sum"]),
+    (lambda x: x.to(torch.float16, False, True).sum(0).relu(), ["to", "sum"]),
+    (lambda x: x.to("cpu", torch.float16).sum(0).relu(), ["to", "sum"]),
+    (lambda x: x.to(x.device, dtype=torch.float16).sum(0).relu(), ["getattr", "to", "sum"]),
+    (lambda x: x.to(tensor=x, copy=True).sum(0).relu(), ["to", "sum"]),
+    (lambda x: x.to(x.dtype, copy=True).sum(0).relu(), ["getattr", "to", "sum"]),
+    (lambda x: x.half(memory_format=torch.contiguous_format).sum(0).relu(), ["half", "sum"]),
+    (lambda x: x.clone().sum(0).relu(), ["clone", "sum"]),
+    (lambda x: torch.add(input=x, other=x).sum(0).relu(), ["add", "sum"]),
+    (lambda x: torch.addmm(x, x, x, alpha=2).sum(0).relu(), ["addmm", "sum"]),
+    (lambda x: torch.nn.functional.rms_norm(x, (4, 4)).sum(0).relu(), ["rms_norm", "sum"]),
+], ids=["integer", "copy", "positional-copy", "device", "device-query", "tensor", "dtype-query", "layout",
+        "clone", "keyword", "scaled-matrix", "multi-axis-norm"])
+def test_native_calls_preserve_plain_fx_consumer_partition(monkeypatch, fn, native):
+    x = torch.arange(-8.0, 8.0).reshape(4, 4)
+    gm = torch.fx.symbolic_trace(fn)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), fn(value), check_stride=True)
+    assert [n.target.rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == native
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 2 and not part.fallback_calls
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x,))
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: torch.ops.aten._to_copy.default(x, dtype=torch.int64).float().relu(),
+    lambda x: torch.ops.aten.to.dtype(self=x, dtype=torch.int64).float().relu(),
+    lambda x: torch.ops.aten.clone.default(x).sum(0).relu(),
+], ids=["explicit-copy", "explicit-dtype", "explicit-clone"])
+def test_native_aten_overloads_convey_specs_without_becoming_lowerable(monkeypatch, fn):
+    x = torch.arange(-6.0, 6.0).reshape(3, 4)
+    gm = torch.fx.symbolic_trace(fn)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
+    with pytest.raises(UnsupportedGraphError):
+        fx_to_relax(gm, (x,))
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: x[0].sum(0).relu(),
+    lambda x: x.sum(-1, dtype=x.dtype).sum(0).relu(),
+], ids=["native-selection", "native-dtype-consumer"])
+def test_native_rank_change_preserves_consumers(monkeypatch, fn):
+    x = torch.arange(-12.0, 12.0).reshape(2, 3, 4)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), (x,))
+    torch.testing.assert_close(run(x), fn(x))
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
+
+
+@pytest.mark.parametrize("fn,options", [
+    (lambda x, d: x.to(dtype=d, copy=True).sum(0).relu(), (torch.float32, torch.float16)),
+    (lambda x, d: x.to(d, dtype=torch.float16).sum(0).relu(), ("cpu", torch.device("cpu"))),
+    (lambda x, d: x.to(d, copy=True).sum(0).relu(), (torch.device("cpu"), torch.float16, None)),
+    (lambda x, c: x.to(torch.float32, copy=c).sum(0).relu(), (True, False)),
+], ids=["dtype", "device", "positional", "copy"])
+def test_native_cast_with_graph_options_preserves_consumer(monkeypatch, fn, options):
+    x = torch.arange(-6.0, 6.0).reshape(3, 4)
+    gm = torch.fx.symbolic_trace(fn)
+    run = _cpu_backend(monkeypatch)(gm, (x, options[0]))
+    for option in options:
+        torch.testing.assert_close(run(x, option), fn(x, option))
+    assert [n.target for n in run.graph_report.native_nodes] == ["to", "sum"]
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == len(options) and not part.fallback_calls
+
+
+def test_unknown_target_dtype_does_not_inherit_source_dtype(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.nn.functional.gelu(x.to(tensor=y.abs(), copy=True)))
+    x, y = torch.ones(4, dtype=torch.bfloat16), torch.ones(1)
+    run = _cpu_backend(monkeypatch)(gm, (x, y))
+    torch.testing.assert_close(run(x, y), gm(x, y))
+    assert not run.graph_report.partitions
+    assert "known bfloat16" in run.graph_report.native_nodes[-1].reason
+
+
+def test_input_layout_rejection_does_not_hide_logical_result(monkeypatch):
+    x = torch.arange(-8.0, 8.0).reshape(4, 4)[1:]
+    gm = torch.fx.symbolic_trace(lambda x: x.half().sum(0).relu())
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    cast, reduce = run.graph_report.native_nodes
+    assert "offset" in cast.reason and reduce.target == "sum"
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
 
 
 @pytest.mark.parametrize("fn", [

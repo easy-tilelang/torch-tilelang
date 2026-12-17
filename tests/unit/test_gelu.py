@@ -22,12 +22,14 @@ def _model(entry, mode):
                 return self.activation(input=x)
             if entry == "aten":
                 return torch.ops.aten.gelu.default(self=x, approximate=mode)
+            if entry == "alias":
+                return F.gelu(x=x, approximate=mode)
             return F.gelu(input=x, approximate=mode)
 
     return torch.fx.symbolic_trace(Model())
 
 
-@pytest.mark.parametrize("entry", ["functional", "module", "aten"])
+@pytest.mark.parametrize("entry", ["functional", "alias", "module", "aten"])
 def test_gelu_binds_supported_entry_points(entry):
     x = torch.empty(17, device="meta", dtype=torch.bfloat16)
     mod = fx_to_relax(_model(entry, "none"), (x,))

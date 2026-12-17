@@ -25,7 +25,7 @@ def reduction(call: Call):
         dim = dim[0]
     if dim is not None and type(dim) is not int:
         return "expected a single static reduction axis"
-    x = call.inputs.get(args.input)
+    x = call.inputs[args.input]
     if x is None:
         return None
     if dim is None and x.ndim == 1 and call.name != "softmax":

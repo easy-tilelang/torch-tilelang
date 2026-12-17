@@ -5,22 +5,22 @@ from __future__ import annotations
 import torch
 
 from ..errors import UnsupportedGraphError
-from ..fx_embedding_bag import BAG_NAMES, BAG_SUM_TARGETS
+from ..fx_embedding_bag import BAG_NAMES
 from ..fx_ops import (
-    FUNCTION_NAMES, GEMM_NAMES, example_value, function_name, gemm_precision_reason, is_plain_module,
-    native_function_reason, tensor_effect_reason, transpose_view_input,
+    CAST_METHODS, FUNCTION_NAMES, GEMM_NAMES, example_value, function_name, function_target_reason,
+    gemm_precision_reason, is_plain_module, tensor_mutation_reason, transpose_view_input,
 )
 from ..layout import input_layout_reason
 from .common import input_reason, output_reason
 from .concat import concat
 from .core import Call, CapabilityResult, SupportStatus, TensorSpec
-from .elementwise import BINARY, activation, arithmetic
+from .elementwise import BINARY, POSITIONAL_UNARY, activation, arithmetic, require_positional_operands
 from .indexing import embedding_bag, paired_index
-from .inference import NATIVE_UNARY, record_result
+from .inference import NATIVE_OVERLOADS, NATIVE_UNARY, record_result
 from .matrix import addmm, linear, matmul
 from .normalization import rms_norm
 from .reduction import reduction
-from .views import CAST_METHODS, cast, dtype_operand, dtype_query, is_dtype_query, view
+from .views import cast, dtype_operand, dtype_query, is_dtype_query, view
 
 
 REDUCTIONS = {"sum", "mean", "amax", "softmax"}
@@ -28,7 +28,7 @@ MODULES = {torch.nn.ReLU: "relu", torch.nn.Softmax: "softmax", torch.nn.GELU: "g
 _METHODS = {name for name in FUNCTION_NAMES if hasattr(torch.Tensor, name)} | CAST_METHODS | {"__pow__"}
 RULES = {
     **dict.fromkeys(BINARY, arithmetic),
-    **dict.fromkeys(("relu", "silu", "gelu", "sigmoid", "sqrt", "rsqrt", "exp", "square", "pow", "__pow__"), activation),
+    **dict.fromkeys(POSITIONAL_UNARY | {"silu", "gelu"}, activation),
     **dict.fromkeys(GEMM_NAMES, matmul),
     **dict.fromkeys(REDUCTIONS, reduction),
     **dict.fromkeys(BAG_NAMES, embedding_bag),
@@ -47,16 +47,19 @@ RULES = {
 
 
 def _resolve(node, submodules):
-    """Never dispatch a custom operator by its unqualified name."""
+    """Identify trusted calls before inferring signatures or checking backend support."""
     module = None
     if node.op == "call_module":
         module = submodules[node.target]
         if not is_plain_module(module, *MODULES) or getattr(module, "inplace", False):
             raise UnsupportedGraphError("native opaque or in-place module")
         name = MODULES[type(module)]
+    elif node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload) and node.target in NATIVE_OVERLOADS:
+        # Keep the overload name distinct from any lowerable method of the same name.
+        name = node.target.__name__
     elif node.op in ("call_function", "call_method"):
         method = node.op == "call_method"
-        reason = tensor_effect_reason(node) if method else native_function_reason(node)
+        reason = tensor_mutation_reason(node) if method else function_target_reason(node)
         if reason:
             raise UnsupportedGraphError(reason)
         if transpose_view_input(node) is not None:
@@ -69,23 +72,20 @@ def _resolve(node, submodules):
                 raise UnsupportedGraphError("native operator outside the TileLang capability set")
     else:
         raise UnsupportedGraphError("not an operator call")
-    if (not node.args and node.target not in BAG_SUM_TARGETS
-            and name not in REDUCTIONS | GEMM_NAMES | {"silu", "gelu", "rms_norm", "addmm", "linear", "cat", "transpose_view"}):
-        raise UnsupportedGraphError("TileLang requires tensor operands passed positionally")
     return name, module
 
 
-def _operands(node, name):
-    for arg in node.all_input_nodes:
-        if not is_dtype_query(arg):
-            yield arg
-        elif dtype_operand(node, name) is not arg:
-            raise UnsupportedGraphError("operator does not consume a local dtype query")
+def _tensor_operands(node):
+    return (arg for arg in node.all_input_nodes if not is_dtype_query(arg))
 
 
 def _check(call):
     if call.name not in RULES:
         raise UnsupportedGraphError("native operator outside the TileLang capability set")
+    require_positional_operands(call.node, call.name)
+    for arg in call.node.all_input_nodes:
+        if is_dtype_query(arg) and dtype_operand(call.node, call.name) is not arg:
+            raise UnsupportedGraphError("operator does not consume a local dtype query")
     reason = call.check_shapes() or RULES[call.name](call)
     if reason:
         raise UnsupportedGraphError(reason)
@@ -97,17 +97,15 @@ def check_node(node, submodules, placeholders, validate_inputs, *, inferred=None
         name, module = _resolve(node, submodules)
         if not node.users:
             raise UnsupportedGraphError("unused result retained in original order")
-        reason = input_reason(node, submodules, placeholders) or gemm_precision_reason(node, placeholders)
-        if reason:
-            raise UnsupportedGraphError(reason)
-        specs, tensors = {}, []
-        for arg in _operands(node, name):
+        specs, tensors, options = {}, [], {}
+        for arg in _tensor_operands(node):
             value = example_value(arg, placeholders)
             if isinstance(value, torch.Tensor):
                 specs[arg] = TensorSpec.from_tensor(value)
                 tensors.append(value)
             elif arg in placeholders or "val" in arg.meta or "example_value" in arg.meta:
-                raise UnsupportedGraphError("non-tensor operand")
+                # A native option such as a dtype or device may be a graph input.
+                options[arg] = value
             else:
                 specs[arg] = inferred.get(arg) if inferred is not None else None
         if not specs:
@@ -115,8 +113,15 @@ def check_node(node, submodules, placeholders, validate_inputs, *, inferred=None
         output = example_value(node, placeholders)
         result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None
         call = Call(node, name, module, specs, result)
+        # A native boundary can still provide logical facts to its consumers.
+        # Keep them separate from the actual result and physical layout checks.
         if inferred is not None:
-            record_result(call, tensors, inferred)
+            record_result(call, tensors, inferred, options)
+        if options:
+            raise UnsupportedGraphError("non-tensor operand")
+        reason = input_reason(node, submodules, placeholders) or gemm_precision_reason(node, placeholders)
+        if reason:
+            raise UnsupportedGraphError(reason)
         _check(call)
         if result is None and name != "dtype" and ("example_value" in node.meta or "val" in node.meta):
             raise UnsupportedGraphError("non-tensor result")
@@ -146,7 +151,7 @@ def require_supported(node, submodules, env):
     try:
         name, module = _resolve(node, submodules)
         inputs = {}
-        for arg in _operands(node, name):
+        for arg in _tensor_operands(node):
             info = getattr(env.get(arg), "struct_info", None)
             if not isinstance(info, relax.TensorStructInfo) or not isinstance(info.shape, relax.ShapeExpr) or not all(
                 isinstance(d, tirx.IntImm) for d in info.shape.values

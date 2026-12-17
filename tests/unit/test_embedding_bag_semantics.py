@@ -153,6 +153,22 @@ def test_backend_preserves_aten_keyword_mean(monkeypatch):
         args[0].add_(1)
 
 
+@pytest.mark.parametrize("flat", [True, False], ids=["offsets", "fixed-width"])
+def test_native_bag_mean_conveys_output_rank_to_plain_fx(monkeypatch, flat):
+    def reduce_bags(w, i, o):
+        bags = torch.nn.functional.embedding_bag(i, w, offsets=o if flat else None, mode="mean")
+        return bags.sum(0).relu()
+
+    w, i, o = _inputs()
+    args = (w, i if flat else i.view(1, -1), o)
+    gm = torch.fx.symbolic_trace(reduce_bags)
+    run = _cpu_backend(monkeypatch)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    assert [n.target.rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == ["embedding_bag", "sum"]
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
+
+
 def test_backend_renormalizes_weights_once_per_call(monkeypatch):
     def model(w, i, o):
         return torch.nn.functional.embedding_bag(i, w, o, max_norm=1.0, mode="sum")
@@ -219,7 +235,7 @@ def test_bag_length_must_fit_the_scheduled_int32_loop():
 
 @pytest.mark.parametrize("length", [2**31 - 1, 2**31])
 def test_unknown_table_does_not_hide_index_length_limit(monkeypatch, length):
-    gm = torch.fx.symbolic_trace(lambda w, i, o: torch.nn.functional.embedding_bag(i, w.clone(), o, mode="sum").relu())
+    gm = torch.fx.symbolic_trace(lambda w, i, o: torch.nn.functional.embedding_bag(i, w.abs(), o, mode="sum").relu())
     args = (
         torch.empty(4, 8, device="meta"),
         torch.empty(length, dtype=torch.int64, device="meta"),
