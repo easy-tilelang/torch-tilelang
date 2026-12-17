@@ -3,6 +3,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils._pytree import tree_map_only
 
 import tilelang.testing
 from torch_tilelang import make_backend
@@ -69,8 +70,19 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
             if func is torch.Tensor.__getitem__:
                 calls.append("index")
                 data, (sl, i, j) = args
-                return data[sl, i.as_subclass(torch.Tensor).flip(0), j]
+                return data[sl, i.as_subclass(torch.Tensor) - 1, j]
             return super().__torch_function__(func, types, args, kwargs or {})
+
+    class WrappedIndex(torch.Tensor):
+        def __new__(cls, value):
+            result = torch.Tensor._make_wrapper_subclass(cls, value.shape, dtype=value.dtype, device=value.device)
+            result.inner = value
+            return result
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            args, kwargs = tree_map_only(cls, lambda index: index.inner, (args, kwargs or {}))
+            return func(*args, **kwargs)
 
     def reshape(*shape):
         calls.append("reshape")
@@ -79,15 +91,24 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
     gm = torch.fx.symbolic_trace(lambda x, y, i, j: y[:, i, j].to(x.reshape(-1)))
     x = torch.randn(2, 3, device="npu")
     y = torch.arange(24., device="npu").reshape(2, 3, 4)
-    i = torch.tensor([0, 1])
+    i = torch.tensor([0, 2])
     run = make_backend()(gm, (x, y, i, i))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
     first = part.fusion_decision
-    torch.testing.assert_close(run(x, y, i.as_subclass(CustomIndex), i), y[:, i.flip(0), i])
+    reversed_rows = i.flip(0)
+    expected = y[:, reversed_rows, i]
+    torch.testing.assert_close(run(x, y, (reversed_rows + 1).as_subclass(CustomIndex), i), expected)
+    torch.testing.assert_close(run(x, y, WrappedIndex(reversed_rows), i), expected)
+    # Storage-backed subclasses that delegate to Torch still require bounds checks.
+    class OrdinaryIndex(torch.Tensor):
+        pass
+
+    with pytest.raises(IndexError, match="dimension 1"):
+        run(x, y, (i + 1).as_subclass(OrdinaryIndex), i)
     x.reshape = reshape
     torch.testing.assert_close(run(x, y, i, i), y[:, i, i].half())
-    assert calls == ["index", "reshape"] and part.fallback_calls == 2
+    assert calls == ["index", "reshape"] and part.fallback_calls == 4
     del x.reshape
     torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
     assert part.compiled and part.fusion_decision is first

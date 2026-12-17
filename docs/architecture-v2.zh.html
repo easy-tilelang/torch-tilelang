@@ -308,7 +308,7 @@
         </div>
         <div>
           <dt>浮点类型转换</dt>
-          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code> 和 <code>x.to(dtype)</code> 支持三种浮点类型之间的转换。用同设备张量指定目标类型时，<code>x.to(y)</code>、<code>x.to(tensor=y)</code>、<code>x.type_as(y)</code> 和 <code>x.type_as(other=y)</code> 保留相同的舍入语义。显式指定设备、要求复制或改变布局的调用由 Torch 执行，包括 <code>x.to("cpu", dtype=torch.float16)</code>。</dd>
+          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code> 和 <code>x.to(dtype)</code> 支持三种浮点类型之间的转换。用同设备张量指定目标类型时，<code>x.to(y)</code>、<code>x.to(tensor=y)</code>、<code>x.type_as(y)</code> 和 <code>x.type_as(other=y)</code> 保留相同的舍入语义。已知源张量与目标张量跨设备时，转换单独交给 Torch，下游按目标规格继续分区。显式指定设备、要求复制或改变布局的调用由 Torch 执行，包括 <code>x.to("cpu", dtype=torch.float16)</code>。</dd>
           <dd>显式转为整数、分区时已知的同类型转换和独立的纯转换片段留给 Torch。<code>x.to(x.dtype)</code> 保留输入别名。若导入后计算被消除，运行器仍执行<a href="ascend-walkthrough.zh.md#zero-kernel-plan">零内核计划</a>。</dd>
           <dd><code>y.dtype</code> 可供同一分区内的 <code>x.to(y.dtype)</code> 和 <code>x.softmax(-1, dtype=y.dtype)</code> 使用。若图直接返回查询结果，或任一使用它的调用在分区外，查询和使用它的所有调用都留在 Torch。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/capabilities/views.py">类型查询与分区边界</a></dd>
@@ -359,7 +359,7 @@
         <thead><tr><th scope="col">检查结果</th><th scope="col">处理方式</th></tr></thead>
         <tbody>
           <tr><th scope="row"><code>SUPPORTED</code></th><td>符合当前约束，可继续分区或转换。调度器仍需匹配最终的 TIR。</td></tr>
-          <tr><th scope="row"><code>UNSUPPORTED</code></th><td>分区时将节点留在 Torch，记录原生原因。若导入基线时才确认不支持，按原始 FX 执行该分区并记录回退原因。</td></tr>
+          <tr><th scope="row"><code>UNSUPPORTED</code></th><td>分区时恢复原始调用，由 Torch 执行并记录原生原因。若导入基线时才确认不支持，按原始 FX 执行该分区并记录回退原因。</td></tr>
           <tr><th scope="row"><code>UNKNOWN</code></th><td>已通过现有检查，仍有约束需在导入时确认。节点可暂时进入分区。若导入基线时仍无法确定操作数的静态规格，整个分区回退到 Torch，运行时不再拆分。</td></tr>
         </tbody>
       </table>

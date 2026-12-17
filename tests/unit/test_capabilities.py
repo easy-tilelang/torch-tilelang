@@ -175,6 +175,25 @@ def test_tensor_cast_rounding_survives_partition_reuse(monkeypatch, convert):
     assert part.compiled_calls == 2 and not part.fallback_calls
 
 
+@pytest.mark.parametrize("convert,op", [
+    (lambda x, y: x.to(y), "to"),
+    (lambda x, y: x.to(tensor=y), "to"),
+    (lambda x, y: x.type_as(other=y), "type_as"),
+], ids=["to", "to-tensor", "type-as"])
+def test_plain_fx_cast_uses_inferred_operand_devices(monkeypatch, convert, op):
+    def activate(x, y):
+        return convert(x.clone(), y.clone()).relu()
+
+    # Both clones are inferred on Meta, even when the real operands differ.
+    backend = _cpu_backend(monkeypatch)
+    x = torch.ones(3, 4)
+    for device, targets in (("cpu", (op, "relu")), ("meta", ("relu",))):
+        peer = torch.empty(1, device=device, dtype=torch.float16)
+        report = backend(torch.fx.symbolic_trace(activate), (x, peer)).graph_report
+        part, = report.partitions
+        assert part.targets == targets
+
+
 @pytest.mark.parametrize("fn,shapes", [
     (lambda a, b: torch.mm(mat2=b, x=a), [(3, 4), (4, 5)]),
     (lambda a, b: torch.bmm(a=a, mat2=b), [(2, 3, 4), (2, 4, 5)]),

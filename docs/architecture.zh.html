@@ -1094,10 +1094,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 415,
+    "start": 423,
     "lines": [
       "        report = GraphReport()",
-      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)",
+      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
       "        if not planned:",
       "            return publish(_fallback(original, \"Graph has no supported Ascend partitions\", report))",
       "        for name, (node_names, targets) in planned.items():",
@@ -1111,7 +1111,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 277,
+    "start": 285,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1474,24 +1474,29 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 32,
+    "start": 33,
     "lines": [
-      "def partition_in_order(gm, placeholders, validate_inputs, report):",
+      "def partition_in_order(gm, placeholders, validate_inputs, report, sources):",
       "    submodules = dict(gm.named_modules())",
       "    boundaries = {}",
       "    inferred = {}",
       "    for node in gm.graph.nodes:",
       "        if node.op == \"get_attr\":",
+      "            # Read only registered tensors. Never invoke an arbitrary property",
+      "            # to learn the shape or device of a module attribute.",
       "            parent, _, attr = str(node.target).rpartition(\".\")",
-      "            if attr == \"weight\" and type(submodules.get(parent)) is torch.nn.RMSNorm:",
-      "                placeholders[node] = submodules[parent].weight",
+      "            owner = submodules.get(parent)",
+      "            if owner is not None:",
+      "                value = owner._parameters.get(attr, owner._buffers.get(attr))",
+      "                if is_plain_tensor(value):",
+      "                    placeholders[node] = value",
       "        if node.op in (\"call_function\", \"call_method\", \"call_module\"):",
       "            result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)",
       "            boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None",
       "        else:",
       "            # A get_attr may be a fresh read of live state. Never combine across it.",
       "            boundaries[node] = node.op",
-      "    keep_metadata_local(boundaries)"
+      "    keep_views_local(boundaries)"
     ]
   },
   "softmax": {
@@ -1527,9 +1532,9 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
     "start": 121,
     "lines": [
       "        output = planning_output(node, name, placeholders, operands)",
-      "        result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None",
+      "        result = TensorSpec.from_tensor(output, output.device) if isinstance(output, torch.Tensor) else None",
       "        call = Call(node, name, module, specs, result)",
-      "        amp_dtype = implicit_cast(call, submodules, operands, options)",
+      "        amp_dtype = implicit_cast(call, submodules, options)",
       "        if inferred is not None:",
       "            record_result(call, operands, inferred, options, amp_dtype, placeholders)",
       "            output = example_value(node, placeholders)",

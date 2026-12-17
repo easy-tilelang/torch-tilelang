@@ -40,12 +40,11 @@ class PlanningTensor(NamedTuple):
     """A concrete operand or a temporary Meta result and its originating device."""
 
     value: torch.Tensor
-    device: torch.device | None
     spec: TensorSpec
 
     @classmethod
     def from_tensor(cls, value, device):
-        return cls(value, device, TensorSpec.from_tensor(value))
+        return cls(value, TensorSpec.from_tensor(value, device))
 
     def meta(self):
         value = self.value
@@ -94,8 +93,8 @@ def planning_output(node, name, placeholders, operands):
     value = example_value(node, placeholders)
     if name == "device":
         owner = operands.get(node.args[0])
-        if owner is not None and owner.device is not None and is_plain_tensor(owner.value):
-            value = placeholders[node] = owner.device
+        if owner is not None and owner.spec.device is not None and is_plain_tensor(owner.value):
+            value = placeholders[node] = owner.spec.device
     elif name == "transpose_view":
         matrix = example_value(transpose_view_input(node), placeholders)
         if is_plain_tensor(matrix) and matrix.layout == torch.strided and matrix.ndim == 2:
@@ -108,9 +107,9 @@ def planning_output(node, name, placeholders, operands):
     return value
 
 
-def implicit_cast(call, submodules, operands, options):
+def implicit_cast(call, submodules, options):
     """Return the dtype Torch must implicitly cast to, if the inputs require it."""
-    floats = [arg for arg in operands.values() if arg.spec.dtype in FLOAT_DTYPES]
+    floats = [spec for spec in call.inputs.values() if spec and spec.dtype in FLOAT_DTYPES]
     if not floats or not all(arg.device is not None and arg.device.type == "npu" for arg in floats):
         return None
     policy = npu_autocast_policy(call.node, submodules, options=options)
@@ -125,7 +124,7 @@ def implicit_cast(call, submodules, operands, options):
         if amp is None:
             return None
         dtype = amp if policy == "lower_precision_fp" else torch.float32
-    return dtype if any(getattr(torch, arg.spec.dtype) != dtype for arg in floats) else None
+    return dtype if any(getattr(torch, arg.dtype) != dtype for arg in floats) else None
 
 
 def _conversion(call, operands, inferred, options):
@@ -133,11 +132,11 @@ def _conversion(call, operands, inferred, options):
     source = operands.get(args.input)
     if source is None:
         return None
-    device = source.device
+    device = source.spec.device
     target = options.get(args.target, args.target)
     if isinstance(target, fx.Node):
         if other := operands.get(target):
-            target, device = other.value.dtype, other.device
+            target, device = other.value.dtype, other.spec.device
         else:
             target = inferred.get(target)
             if not isinstance(target, torch.dtype):
@@ -145,11 +144,6 @@ def _conversion(call, operands, inferred, options):
     requested = options.get(args.device, args.device)
     if requested is not None:
         device = torch.device(requested) if type(requested) in (torch.device, str) else None
-    # An unknown device or an unspecified index does not prove that a copy
-    # occurs. Preserve the source layout until a transfer is certain.
-    transfer = device is not None and source.device is not None and (
-        device.type != source.device.type or device.index is not None and source.device.index is not None and device != source.device
-    )
     copy = options.get(args.copy, args.copy)
     memory_format = options.get(args.memory_format, args.memory_format)
     if type(copy) is not bool or (memory_format is not None and not isinstance(memory_format, torch.memory_format)):
@@ -160,7 +154,7 @@ def _conversion(call, operands, inferred, options):
     if (target == torch.float64 and device is not None and device.type == "npu"
             and source.value.dtype != torch.float64 and _dtype_only(args, options)):
         target, copy = torch.float32, True
-    result = source.meta().to(dtype=target, copy=copy or transfer, memory_format=memory_format)
+    result = source.meta().to(dtype=target, copy=copy or source.spec.requires_transfer(device), memory_format=memory_format)
     return PlanningTensor.from_tensor(result, device)
 
 
@@ -225,7 +219,7 @@ def _infer_tensor(call, operands, inferred, options, amp_dtype):
     if _is_cast(call.node):
         return _conversion(call, operands, inferred, options)
     first = next(iter(operands.values()))
-    device = next((t.device for t in operands.values() if t.value.is_floating_point()), first.device)
+    device = next((t.spec.device for t in operands.values() if t.value.is_floating_point()), first.spec.device)
     result = _meta_result(call, operands, inferred, options, amp_dtype)
     if not isinstance(result, torch.Tensor) or result.device.type != "meta":
         return None
@@ -263,7 +257,7 @@ def record_result(call: Call, operands, inferred, options, amp_dtype, placeholde
                 return
             if traced is None:
                 inferred[node] = result
-            elif (result.spec == call.output and result.device == traced.device
+            elif (result.spec == call.output
                     and (result.value.stride() != traced.stride() or result.value.storage_offset() != traced.storage_offset())):
                 layout = result.value.requires_grad_(traced.requires_grad)
                 placeholders[node] = FakeTensor(traced.fake_mode, layout, traced.device)

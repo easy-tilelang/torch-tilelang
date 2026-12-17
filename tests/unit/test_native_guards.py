@@ -2,6 +2,8 @@
 
 import pytest
 import torch
+from torch.nn.functional import embedding_bag
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.unit.test_runtime import _cpu_backend
 
@@ -59,3 +61,85 @@ def test_native_checks_do_not_invoke_index_methods(monkeypatch):
     index[-1] = 3
     with pytest.raises(IndexError, match="dimension 1"):
         run(x, index)
+
+
+@pytest.mark.parametrize("override", ["reshape", "getitem", "instance"])
+def test_native_index_dispatch_can_change_the_index_range(monkeypatch, override):
+    calls = []
+
+    def zero_based(rows):
+        calls.append(1)
+        return rows.as_subclass(torch.Tensor) - 1
+
+    class OneBased(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if override == "reshape" and func is torch.Tensor.reshape:
+                return zero_based(args[0]).reshape(*args[1:])
+            if override == "getitem" and func is torch.Tensor.__getitem__:
+                data, (sl, rows, cols) = args
+                return data[sl, zero_based(rows), cols]
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    gm = torch.fx.symbolic_trace(lambda x, i, j: x[:, i.reshape(-1), j])
+    x = torch.arange(24.).reshape(2, 3, 4)
+    rows, cols = torch.tensor([0, 2]), torch.tensor([1, 0])
+    run = _cpu_backend(monkeypatch)(gm, (x, rows, cols))
+    custom = rows + 1
+    if override == "instance":
+        custom.reshape = lambda *shape: zero_based(custom).reshape(*shape)
+    else:
+        custom = custom.as_subclass(OneBased)
+    torch.testing.assert_close(run(x, custom, cols), gm(x, rows, cols))
+    part, = run.graph_report.partitions
+    assert len(calls) == part.fallback_calls == 1
+
+
+def test_native_bounds_follow_user_modes_and_restore_them_on_error(monkeypatch):
+    calls = []
+
+    class OneBased(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.index.Tensor:
+                calls.append("index")
+                x, (sl, i, j) = args
+                return func(x, [sl, i - 1, j])
+            return func(*args, **(kwargs or {}))
+
+    class ShiftColumn(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.__getitem__:
+                calls.append("getitem")
+                x, (sl, i, j) = args
+                return x[sl, i, j - 1]
+            return func(*args, **(kwargs or {}))
+
+    gm = torch.fx.symbolic_trace(lambda x, i, j: x[:, i, j])
+    x = torch.arange(24.).reshape(2, 3, 4)
+    i, j = torch.tensor([1, 3]), torch.tensor([4, 1])
+    expected = gm(x, i - 1, j - 1)
+    run = _cpu_backend(monkeypatch)(gm, (x, i, j))
+    with ShiftColumn(), OneBased():
+        with pytest.raises(IndexError, match="index 3.*dimension 1"):
+            run(x, i + 1, j)
+        torch.testing.assert_close(run(x, i, j), expected)
+    assert calls == ["getitem", "index"] * 2
+
+
+def test_native_bag_checks_transformed_rows_and_offsets(monkeypatch):
+    class OneBased(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is embedding_bag:
+                i, w = args
+                return func(i - 1, w, **{**kwargs, "offsets": kwargs["offsets"] - 1})
+            return func(*args, **(kwargs or {}))
+
+    gm = torch.fx.symbolic_trace(lambda i, w, o: embedding_bag(i, w, o, mode="sum"))
+    i, w, o = torch.tensor([1, 3]), torch.arange(12.).reshape(3, 4), torch.tensor([1, 2])
+    run = _cpu_backend(monkeypatch)(gm, (i, w, o))
+    with OneBased():
+        torch.testing.assert_close(run(i, w, o), w[[0, 2]])
+        with pytest.raises(RuntimeError, match="index 3 outside"):
+            run(i + 1, w, o)
+        with pytest.raises(RuntimeError, match="offsets must start"):
+            run(i, w, o + 1)

@@ -5,7 +5,7 @@ import math
 import torch
 
 from ..errors import UnsupportedGraphError
-from ..fx_ops import CAST_METHODS, cast_args, reshape_contiguous, softmax_args, transpose_view_input
+from ..fx_ops import CAST_METHODS, cast_args, reshape_contiguous, softmax_args, transpose_contiguous, transpose_view_input
 from ..fx_views import resolve_view_shape
 from ..ops.matching import FLOAT_DTYPES
 from .core import Call
@@ -24,10 +24,10 @@ def dtype_operand(node, name):
     return None
 
 
-def keep_metadata_local(boundaries):
-    """A dtype is not a tensor. Both ends of a cross-region use must stay native."""
-    uses = [(query, user) for query in boundaries if is_dtype_query(query)
-            for user in query.users if user.op.startswith("call_")]
+def keep_views_local(boundaries):
+    """Neither a dtype nor a copy replacing a view can be a partition output."""
+    uses = [(node, user) for node in boundaries if is_dtype_query(node) or node.target is transpose_contiguous
+            for user in node.users if user.op.startswith("call_")]
     while uses:
         # A new native call can itself separate another query from a consumer.
         regions = {}
@@ -38,12 +38,13 @@ def keep_metadata_local(boundaries):
             else:
                 regions[node] = start
         pending = []
-        for query, user in uses:
-            if query in regions and user in regions and regions[query] == regions[user]:
-                pending.append((query, user))
+        for source, user in uses:
+            if source in regions and user in regions and regions[source] == regions[user]:
+                pending.append((source, user))
                 continue
-            for node in (query, user):
-                boundaries[node] = boundaries[node] or "dtype queries cannot cross partition boundaries"
+            kind = "dtype queries" if is_dtype_query(source) else "materialized transpose views"
+            for node in (source, user):
+                boundaries[node] = boundaries[node] or f"{kind} cannot cross partition boundaries"
         if len(pending) == len(uses):
             break
         uses = pending
@@ -72,7 +73,10 @@ def supported_cast_args(node):
 
 
 def cast(call: Call):
-    x = call.inputs[supported_cast_args(call.node).input]
+    args = supported_cast_args(call.node)
+    x, target = call.inputs[args.input], call.inputs.get(args.target)
+    if x and target and x.requires_transfer(target.device):
+        return "Cross-device conversions require native Torch"
     if x and call.output and x.dtype == call.output.dtype:
         return "same-dtype conversion may return the input"
     return call.check_floating()
