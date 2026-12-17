@@ -14,15 +14,17 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .capabilities.concat import cat_args, concat_reason
-from .capabilities.registry import require_supported
+from .capabilities.elementwise import require_positional_operands
+from .capabilities.registry import MODULES, require_supported
+from .capabilities.views import supported_cast_args
 from .diagnostics import record
 from .config import _ScheduleConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
-    AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
-    autocast_dtype, example_value, function_name, gelu_argument_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
-    check_fp32_matmul, has_default_matmul_output, has_global_forward_hooks, has_known_dense_result, is_matrix_op,
+    CAST_METHODS, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
+    autocast_dtype, example_value, function_name, gelu_input, gelu_input_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
+    check_fp32_matmul, has_global_forward_hooks, has_known_dense_result, is_matrix_op,
     is_plain_module, is_plain_tensor, matmul_args,
     batched_linear_reason, linear_args, linear_uses_nt, matmul_uses_multiply, native_function_reason, npu_autocast_constraint, rms_norm_args,
     reduction_args, rms_norm_argument_reason, softmax_args, tensor_effect_reason, transpose_view_input,
@@ -152,15 +154,18 @@ class _AscendFXImporter(TorchFXImporter):
         self.requires_ascend_scalar_rounding = False
         self.requires_fp32_matmul = False
 
-    def check_partition(self):
+    def check_calls(self, *, for_partition):
         # Wrap inherited converters too. ATen aliases below reuse these entries.
-        def checked(convert):
+        def checked(key, convert):
             def lower(node):
-                require_supported(node, self.named_modules, self.env)
+                if for_partition:
+                    require_supported(node, self.named_modules, self.env)
+                else:
+                    require_positional_operands(node, MODULES.get(key, key))
                 return convert(node)
             return lower
 
-        self.convert_map = {key: checked(convert) for key, convert in self.convert_map.items()}
+        self.convert_map = {key: checked(key, convert) for key, convert in self.convert_map.items()}
 
     def check_results(self, inputs, *, npu_autocast) -> str | None:
         # A partition can be re-specialized with new shapes after capture.
@@ -218,7 +223,7 @@ class _AscendFXImporter(TorchFXImporter):
                 torch.nn.SiLU: self._silu,
                 "dropout": self._dropout,
                 torch.nn.Dropout: self._dropout,
-                "bfloat16": self._bfloat16,
+                **dict.fromkeys(CAST_METHODS, self._cast_tensor),
                 "add": self._add,
                 "sub": self._sub,
                 "subtract": self._sub,
@@ -230,7 +235,6 @@ class _AscendFXImporter(TorchFXImporter):
                 "true_divide": self._div,
                 "pow": self._square_power,
                 "__pow__": self._square_power,
-                "to": self._to,
                 "t": self._matrix_transpose,
                 "transpose": self._matrix_transpose,
                 "transpose_contiguous": self._transpose_contiguous,
@@ -440,9 +444,9 @@ class _AscendFXImporter(TorchFXImporter):
 
     def _gelu(self, node):
         module = self.named_modules[node.target] if node.op == "call_module" else None
-        value = self._tensor_input(node)
+        value = self.env[gelu_input(node, module)]
         shape = tuple(map(int, value.struct_info.shape.values))
-        reason = gelu_argument_reason(node, bf16=value.struct_info.dtype == "bfloat16", shape=shape, module=module)
+        reason = gelu_input_reason(value.struct_info.dtype, shape)
         if reason is not None:
             raise UnsupportedGraphError(reason)
         return self.block_builder.emit_te(gelu_exact_bf16, value, primfunc_name_hint="gelu")
@@ -496,8 +500,6 @@ class _AscendFXImporter(TorchFXImporter):
         return self.block_builder.emit(relax.op.add(bias, product)) if spec.use_bias else product
 
     def _matmul(self, node):
-        if not has_default_matmul_output(node):
-            raise UnsupportedGraphError("GEMM requires the default output dtype and a fresh output")
         lhs_arg, rhs_arg = matmul_args(node)
         lhs, rhs = self.env[lhs_arg], self.env[rhs_arg]
         if lhs.struct_info.dtype != rhs.struct_info.dtype:
@@ -591,46 +593,14 @@ class _AscendFXImporter(TorchFXImporter):
             return value
         return self.block_builder.emit(relax.op.astype(value, dtype))
 
-    def _dtype_method(self, node, dtype):
-        if node.kwargs.get("memory_format") not in (None, torch.preserve_format):
-            raise UnsupportedGraphError("Graph casts support dtype conversion without layout changes")
-        return self._cast_value(self.retrieve_args(node)[0], dtype)
-
-    def _float(self, node):
-        return self._dtype_method(node, "float32")
-
-    def _half(self, node):
-        return self._dtype_method(node, "float16")
-
-    def _bfloat16(self, node):
-        return self._dtype_method(node, "bfloat16")
-
-    def _type_as(self, node):
-        value, other = self.retrieve_args(node)
-        return self._cast_value(value, other.struct_info.dtype)
-
-    def _to(self, node):
-        args = self.retrieve_args(node)
-        value = args[0]
-        if len(args) > 2:
-            raise UnsupportedGraphError("Graph to() supports a single dtype argument")
-        if (
-            node.kwargs.get("device") is not None
-            or node.kwargs.get("copy", False)
-            or node.kwargs.get("memory_format") not in (None, torch.preserve_format)
-        ):
-            raise UnsupportedGraphError("Graph to() supports dtype conversion without device, copy, or layout changes")
-        dtype = node.kwargs.get("dtype")
-        if isinstance(dtype, torch.fx.Node):
-            dtype = self.env[dtype]
-        if dtype is None and len(args) > 1:
-            other = args[1]
-            dtype = other.struct_info.dtype if isinstance(other, relax.Expr) else other
-        if dtype is None:
+    def _cast_tensor(self, node):
+        args = supported_cast_args(node)
+        value, target = self.env[args.input], self._retrieve_args(args.target)
+        if target is None:
             return value
-        dtype = self._convert_data_type(dtype)
+        dtype = target.struct_info.dtype if isinstance(target, relax.Expr) else self._convert_data_type(target)
         if dtype not in ("float16", "bfloat16", "float32"):
-            raise UnsupportedGraphError("Graph to() supports float16, bfloat16, and float32")
+            raise UnsupportedGraphError("Graph casts support float16, bfloat16, and float32")
         return self._cast_value(value, dtype)
 
     def _add(self, node):
@@ -838,8 +808,7 @@ def _import_fx(
         materialize_embedding_bag_outputs(gm)
     input_info = [(tuple(value.shape), str(value.dtype)) for value in example_inputs]
     importer = _AscendFXImporter(matrix_matmul_only=matrix_matmul_only, horizontal_capacity=horizontal_capacity)
-    if for_partition:
-        importer.check_partition()
+    importer.check_calls(for_partition=for_partition)
     importer.fuse_bags = fuse_bags
     importer.fuse_gather = fuse_gather
     # TVM indexes its FX converters by __name__, which omits the dispatcher

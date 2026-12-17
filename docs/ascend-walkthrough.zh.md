@@ -81,7 +81,8 @@ Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信�
 | 后端注册 | [pyproject.toml](../pyproject.toml) | 注册 `tilelang`、`torch_tilelang_ascend` 两个后端名 |
 | 后端入口 | `backend.py` | 配置解析、安全判定、有序分区、分区编译、降级、报告 |
 | 有序分区 | [ordered.py](../src/torch_tilelang/ordered.py) | 按 FX 顺序组合相邻节点，记录原生边界 |
-| 算子准入 | [capabilities/registry.py](../src/torch_tilelang/capabilities/registry.py)、[fx_ops.py](../src/torch_tilelang/fx_ops.py) | 分区和导入共用算子约束，复用 FX 参数绑定与重载检查 |
+| FX 参数解析 | [fx_args.py](../src/torch_tilelang/fx_args.py)、[fx_ops.py](../src/torch_tilelang/fx_ops.py) | 识别调用目标，按重载绑定位置参数、关键字和别名 |
+| 规格推导与算子准入 | [inference.py](../src/torch_tilelang/capabilities/inference.py)、[registry.py](../src/torch_tilelang/capabilities/registry.py) | 为下游推导逻辑形状和类型，分区和导入共用编译约束 |
 | 前端 | `frontend.py` | FX→Relax 转换、数值语义修正、输入契约校验 |
 | 调度 | `schedules/ascend/` | 调度族选择、SIMT/VF、归约、GEMM+epilogue |
 | 运行时 | `runtime.py` | IR 校验、kernel 编译、执行计划、Torch 张量生命周期 |
@@ -206,9 +207,18 @@ y
 
 后端检查前向 hook，并将符合条件的标准 RMSNorm 模块展开为带权重输入的函数调用。[有序分区器](../src/torch_tilelang/ordered.py) 按 FX 顺序调用 [`check_node`](../src/torch_tilelang/capabilities/registry.py)，根据调用身份、参数、已知输入及输出信息检查[算子支持范围](architecture-v2.zh.html#operators)。
 
-普通 `symbolic_trace` 图常缺少中间张量的元数据。分区器会[推导形状和类型](../src/torch_tilelang/capabilities/inference.py)，并检查已知输入的布局。例如，二维输入的 `x.relu().sum(0)` 中，分区器能推知 ReLU 的输出仍是二维，因此可以编译 ReLU，只把 `sum(0)` 留给 Torch。
+<a id="planning-facts"></a>
 
-检查通过的相邻节点可以组成分区。原生调用、写入和只含视图或类型转换的区域留在原位置执行。若到导入时才发现实际操作数超出支持范围，运行器会用 Torch 执行整个分区，保留原有分区边界。详见[准入与复核](architecture-v2.zh.html#operator-registry)。
+普通 `symbolic_trace` 图常缺少中间张量的元数据。分区器先为可信、无写入的调用[推导形状、类型和布局](../src/torch_tilelang/capabilities/inference.py)，再检查编译条件。即使调用留给 Torch，下游也能使用已知的输出规格。
+
+例如，二维输入的 `x.to(torch.float32, copy=True).sum(0).relu()` 要求保留复制语义。分区器知道复制后仍是二维，因此能提前识别不支持的第 0 轴求和。Torch 负责复制和求和，ReLU 单独编译。分区器用临时 Meta 张量模拟这些操作，不复制或移动用户数据。
+
+- **布局跟着实际读取位置走。** 对连续二维输入，`x[::2].relu() + bias` 中的隔行切片通常不连续。Torch 执行切片和 ReLU，加法可以读取 ReLU 新分配的连续结果。`x[1:]` 可以连续且带有偏移，调用 `.contiguous()` 后仍可能保留偏移。符合条件的逐元素算子可以直接读取它，求和则交给 Torch。复制是否消除间隔取决于原布局，默认 `clone()` 会保留稠密转置的步幅。若 NPU 上的实际结果与追踪得到的步幅不同，后端会在图副本上更新布局，沿受影响的视图和复制操作重新推导步幅、偏移。例如 `x.t().sin().permute(1, 0)` 中，NPU 上的 `sin` 返回行连续张量，后续换轴得到转置布局。
+- **类型取决于执行环境。** 分区器优先读取 Dynamo 在算子所在混合精度上下文中记录的输出类型。普通 FX 缺少记录时，分区器和导入器共用 NPU autocast 规则。以 BF16 autocast 为例，未指定输出类型的 BF16 Softmax 会提升到 FP32，FP32 线性投影会降到 BF16。对 Softmax 和求和，作为 FX 输入传入的 `dtype=None` 与省略该参数遵循相同的混合精度规则。需要隐式转换的运算留在 Torch，后续 GELU 按转换后的类型判断能否编译。
+- **设备转换仍由 Torch 执行。** 对 `x[::2].to(peer.device)`，分区器从已知操作数解析目标设备。同设备且未要求复制时保留原视图，确定发生跨设备传输时按复制结果推导布局。分区器也会读取已注册参数和缓冲区的设备信息，实际值在每次执行时读取。用张量指定目标的 `x.to(peer, True)`、`x.to(tensor=peer)` 和 `x.type_as(peer)` 共用这条规则。例如 CPU 上的 `x` 转到 NPU 上的 `peer` 所在设备时，Torch 执行传输和类型转换，后续 ReLU 可单独编译。[真机回归](../tests/ascend/test_planning_inference.py)
+- **设备精度限制。** 部分 NPU 环境会把 `x.double()` 或 `x.to(torch.float64)` 的结果转为 FP32，FakeTensor 却记录为 FP64。后端在图副本中清除受影响的 FP64 提示，按可编译的 FP32 情况规划下游。显式指定设备、按另一张量转换或输入本身为 FP64 时不做这种类型替换。运行时若得到真正的 FP64 张量，分区输入校验仍会拒绝编译。[真机分区测试](../tests/ascend/test_capability_execution.py)
+
+检查通过的相邻节点可以组成分区。原生调用、写入和只含视图或类型转换的区域留在原位置执行。分区器会在这些位置恢复原始 FX 调用及其参数。例如混合精度下由 Torch 执行的 `a.bmm(b.transpose(-1, -2))` 仍调用 `a.bmm`，只有编译分区能使用转置折叠后的形式。转置需要物化为拷贝时，拷贝必须和读取它的矩阵乘法在同一分区，避免跨分区传递的视图失去共享存储关系。若到导入时才发现实际操作数超出支持范围，运行器会用 Torch 执行整个分区，保留原有分区边界。详见[准入与复核](architecture-v2.zh.html#operator-registry)。
 
 <a id="partition-report"></a>
 
@@ -252,9 +262,19 @@ print([(p.target_backend, p.execution_backend) for p in report.partitions if p.c
 
 1. `_signature` 记录梯度状态、计算设备上的 autocast 目标类型（关闭时为 `None`）以及各输入的形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、负视图标记与 `requires_grad`。只改变非零切片起点且对齐类别相同时，可以复用运行器。
 2. 每个分区只保存最近一次签名及对应的运行器或回退函数。首次调用、输入签名变化或计划依赖的矩阵精度模式变化时，在锁内进入 `_prepare`。交替传入两种对齐类别会重复准备分区，即使底层内核已在 TileLang 缓存中。命中缓存时，运行器复用本次签名检查得到的物理存储格式。下次调用会重新查询，即便输入是同一个张量对象。
-3. 复用执行计划前，框架会重新检查需要改变形状的分区输入，包括高维线性投影合并前导维度时读取的输入。如果张量覆盖了 `view` 或 `reshape`，该分区交给 Torch 执行。恢复标准分派后，下次调用可重新准备分区。
+3. 显式视图依赖按 FX 输入记录，即使视图只用于指定类型、在编译中被消除，也要检查该输入的自定义分派。隐式展平按运行器实际依赖的输入检查。其他输入上无关的视图方法不阻止命中。恢复标准分派后可复用普通计划。[分派用例](../tests/unit/test_dispatch_reuse.py)
+
+Torch 函数和模块可能间接调用用户代码。自定义张量子类（含主机索引）、自定义分派模式或普通 Tensor 和 Parameter 上相关的内置方法覆盖会使分区绕过普通计划，只执行一次原始分区并计为回退。普通附加元数据和内置默认设备上下文不影响复用。
+
+原生回退时，框架沿 FX 图追溯表、索引和偏移，按分区选择检查时机。分区内没有张量子类或自定义分派模式，且所有索引操作都不依赖被覆盖的 `view` 或 `reshape` 时，框架在执行用户方法前检查范围。只用于指定目标类型的视图不影响这项提前检查。
+
+其他情况下，整个分区按原始调用顺序执行。Torch 每次读取前，框架按当前表的尺寸检查实际使用的普通索引和偏移。例如自定义视图把三行的表扩到四行后，行号 `3` 合法。若缩到两行，行号 `2` 就会越界。同一分区内有多次读取时，排在越界读取之前的用户方法可能已经执行。若访问仍由包装张量自己的分派接管，框架不直接读取包装对象的存储。[分派回归](../tests/ascend/test_native_replay.py) · [索引测试](../tests/unit/test_native_guards.py)
 
 基线准备包括输入校验、FX 导入、执行计划构建、内核编译及对照 eager 的首轮校验。
+
+<a id="zero-kernel-plan"></a>
+
+**优化后没有计算内核时。** 普通 FX 图中的 `x.to(y.relu().dtype)` 只需要 ReLU 结果的类型。导入后可以消去 ReLU。若两个输入类型相同，转换也会消去，结果仍是 `x` 本身。这样的分区仍须通过首轮校验，之后按执行计划返回原张量或共享存储的视图，并在每次调用时执行保留下来的索引范围检查。后端跳过融合和计时，报告中 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。输入类型变化时，分区按新签名重新准备。[真机回归测试](../tests/ascend/test_capability_execution.py)
 
 <a id="input-contract"></a>
 
@@ -334,7 +354,7 @@ assert activated[2, 1].item() == 5
    - `sum/mean/amax` 采用 FP32 归约。分区和导入共用[参数绑定](../src/torch_tilelang/fx_ops.py)，Python 函数和张量方法接受 `axis`、`keepdims` 别名，空维度列表表示归约所有轴。ATen 按所选重载绑定。`torch.softmax` 和 `Tensor.softmax` 也可用 `axis` 指定归一化轴。
    - 在 Ascend 上，FP16 或 BF16 张量与零维 FP32 张量执行 `add/sub/mul/div` 时先用 FP32 计算，再舍入到 PyTorch 的结果类型。CPU eager 的舍入时机可能不同。对于需要上述收窄的图，CPU 注入的参考运行器会在执行内核前拒绝这类图，原生后端只执行 NPU 输入。CPU 样例仍可用于导入随后在 NPU 上运行的图。
    - `pow`：仅支持常数指数 2；
-   - `to/float/half/bfloat16/type_as`：仅 dtype 转换，不做布局/设备变更。
+   - `to/float/half/bfloat16/type_as` 只支持保持设备和布局的浮点转换。可用重载及关键字写法见[算子支持表](architecture-v2.zh.html#operators)。
 3. 核对函数身份和显式 ATen 重载，为受支持的重载登记转换器。直接调用 `fx_to_relax` 会拒绝与内置算子同名的外部函数、原位写入，以及无法保留复制或共享存储语义的 `clone`、`flatten`、`permute` 等调用。
    - 模块须使用标准 `forward`。依赖训练态随机采样的 Dropout 和会更新运行统计量的归一化模块不能直接导入。非原位 Dropout 在评估模式且概率为合法静态值时保留输入对象。
 4. `importer.from_fx(...)` 生成 Relax 图，专用算子可直接产生 `call_tir`。导入器逐个核对有 FX 元数据的张量运算与对应 Relax 结果的类型和静态形状。按新输入形状重新特化时跳过已过期的形状信息。若这些检查发现不支持的输入或输出规格，导入器抛出 `UnsupportedGraphError`，图后端将该分区交给 Torch 执行。

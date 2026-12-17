@@ -78,17 +78,18 @@ def test_gemm_dma_overflow_keeps_neighboring_region(monkeypatch):
     assert "row stride" in native.reason
 
 
+# abs is outside the inference set, so only the other operands have known signatures.
 @pytest.mark.parametrize("fn,shapes,reason", [
     pytest.param(lambda c, a, b: torch.addmm(c.relu(), a, b), ((1,), (1, 2**29), (2**29, 1)), "row stride", id="addmm-input"),
-    pytest.param(lambda c, a, b: torch.addmm(c.clone(), a, b).relu(), ((1,), (1, 1), (1, 2**29)), "row stride", id="addmm-bias"),
-    pytest.param(lambda c, a, b: torch.addmm(c, a.clone(), b).relu(), ((1,), (1, 2**29), (2**29, 1)), "row stride", id="implied-k"),
-    pytest.param(lambda c, a, b: torch.addmm(c.clone(), a, b).relu(), ((1,), (2**16, 1), (1, 2**15)), "element limit", id="product"),
-    pytest.param(lambda a, b: a.clone().mm(b).relu(), ((1, 2), (2, 2**29)), "row stride", id="right"),
-    pytest.param(lambda a, b: a.mm(b.clone()).relu(), ((1, 2**29), (2**29, 1)), "row stride", id="left"),
-    pytest.param(lambda a, b: a.bmm(b.clone()).relu(), ((2, 2**20, 2**10), (2, 2**10, 1)), "element limit", id="batch"),
-    pytest.param(lambda c, a, b: torch.nn.functional.linear(a, b, c.clone()).relu(),
+    pytest.param(lambda c, a, b: torch.addmm(c.abs(), a, b).relu(), ((1,), (1, 1), (1, 2**29)), "row stride", id="addmm-bias"),
+    pytest.param(lambda c, a, b: torch.addmm(c, a.abs(), b).relu(), ((1,), (1, 2**29), (2**29, 1)), "row stride", id="implied-k"),
+    pytest.param(lambda c, a, b: torch.addmm(c.abs(), a, b).relu(), ((1,), (2**16, 1), (1, 2**15)), "element limit", id="product"),
+    pytest.param(lambda a, b: a.abs().mm(b).relu(), ((1, 2), (2, 2**29)), "row stride", id="right"),
+    pytest.param(lambda a, b: a.mm(b.abs()).relu(), ((1, 2**29), (2**29, 1)), "row stride", id="left"),
+    pytest.param(lambda a, b: a.bmm(b.abs()).relu(), ((2, 2**20, 2**10), (2, 2**10, 1)), "element limit", id="batch"),
+    pytest.param(lambda c, a, b: torch.nn.functional.linear(a, b, c.abs()).relu(),
                  ((1,), (1, 2**29), (1, 2**29)), "row stride", id="linear-bias"),
-    pytest.param(lambda a, b: torch.nn.functional.linear(a, b.clone()).relu(),
+    pytest.param(lambda a, b: torch.nn.functional.linear(a, b.abs()).relu(),
                  ((1, 1, 2**29), (1, 2**29)), "row stride", id="linear-weight"),
 ])
 def test_partial_signatures_reject_known_matrix_limits(monkeypatch, fn, shapes, reason):
@@ -103,7 +104,7 @@ def test_partial_signatures_reject_known_matrix_limits(monkeypatch, fn, shapes, 
 def test_unknown_linear_bias_defers_only_possible_nt_layout(monkeypatch, dtype, may_compile):
     n = 2**31 // dtype.itemsize
     args = tuple(torch.empty(shape, device="meta", dtype=dtype) for shape in ((1, 1), (n, 1), (n,)))
-    gm = torch.fx.symbolic_trace(lambda a, w, b: torch.nn.functional.linear(a, w, b.clone()))
+    gm = torch.fx.symbolic_trace(lambda a, w, b: torch.nn.functional.linear(a, w, b.abs()))
     report = _cpu_backend(monkeypatch)(gm, args).graph_report
     assert bool(report.partitions) == may_compile
     if not may_compile:
@@ -149,7 +150,7 @@ def test_gemm_dma_singleton_k_matches_lowering(monkeypatch, dtype, batched):
     assert ("multiply" in names) == multiply
     assert bool(report.partitions) == multiply
     # The right operand alone proves the contraction is a single product.
-    partial = torch.fx.symbolic_trace(lambda a, b: fn(a.clone(), b))
+    partial = torch.fx.symbolic_trace(lambda a, b: fn(a.abs(), b))
     assert bool(_cpu_backend(monkeypatch)(partial, inputs).graph_report.partitions) == multiply
     if not multiply:
         (native,) = report.native_nodes

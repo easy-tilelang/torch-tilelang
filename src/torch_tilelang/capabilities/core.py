@@ -30,16 +30,24 @@ class TensorSpec:
 
     shape: tuple[int, ...]
     dtype: str
+    device: torch.device | None = None
 
     @property
     def ndim(self):
         return len(self.shape)
 
     @classmethod
-    def from_tensor(cls, value):
+    def from_tensor(cls, value, device):
         if any(type(dim) is not int for dim in value.shape):
             raise UnsupportedGraphError("symbolic tensor dimensions are outside the static capability set")
-        return cls(tuple(value.shape), str(value.dtype).removeprefix("torch."))
+        return cls(tuple(value.shape), str(value.dtype).removeprefix("torch."), device)
+
+    def requires_transfer(self, device):
+        # An unknown device or an unspecified index cannot prove a transfer.
+        source = self.device
+        return source is not None and device is not None and (
+            source.type != device.type or source.index is not None and device.index is not None and source.index != device.index
+        )
 
 
 @dataclass(frozen=True)
@@ -50,10 +58,6 @@ class Call:
     # Look up bound FX operands by identity. The same value can fill several roles.
     inputs: dict[fx.Node, TensorSpec | None]
     output: TensorSpec | None = None
-
-    def first(self):
-        arg = self.node.args[0] if self.node.args else self.node.kwargs.get("input", self.node.kwargs.get("self"))
-        return self.inputs.get(arg)
 
     def check_floating(self):
         for spec in (*self.inputs.values(), self.output):

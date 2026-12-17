@@ -1,16 +1,22 @@
 """Elementwise operators consume floating tensors and may accept numeric literals."""
 
-from ..fx_ops import gelu_argument_reason
+from ..errors import UnsupportedGraphError
+from ..fx_ops import gelu_input, gelu_input_reason
 from .core import Call
 
 
 BINARY = {"add", "sub", "subtract", "mul", "multiply", "div", "divide", "truediv", "true_divide"}
+POSITIONAL_UNARY = {"relu", "sigmoid", "sqrt", "rsqrt", "exp", "square", "pow", "__pow__"}
+
+
+def require_positional_operands(node, name):
+    """These converters consume positional operands, including inherited TVM converters."""
+    if (name in BINARY and len(node.args) < 2) or (name in POSITIONAL_UNARY and not node.args):
+        raise UnsupportedGraphError(f"{name} requires tensor operands passed positionally")
 
 
 def arithmetic(call: Call):
     node = call.node
-    if len(node.args) < 2:
-        return "TileLang requires tensor operands passed positionally"
     if call.name in ("add", "sub", "subtract"):
         alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
         if type(alpha) not in (int, float) or alpha != 1:
@@ -29,8 +35,8 @@ def activation(call: Call):
     if call.name == "relu" and len(node.args) > 1 and node.args[1] is not False:
         return "native in-place activation"
     if call.name == "gelu":
-        x = call.first()
+        x = call.inputs[gelu_input(node, call.module)]
         if x is None:
             return "GELU requires a known bfloat16 input"
-        return gelu_argument_reason(node, bf16=x.dtype == "bfloat16", shape=x.shape, module=call.module)
+        return gelu_input_reason(x.dtype, x.shape)
     return call.check_floating()

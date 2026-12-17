@@ -10,7 +10,8 @@ from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, 
 
 from .capabilities.core import SupportStatus
 from .capabilities.registry import check_node
-from .capabilities.views import keep_metadata_local, standalone_reason
+from .capabilities.views import keep_views_local, standalone_reason
+from .fx_ops import is_plain_tensor
 
 
 @dataclass(frozen=True)
@@ -29,22 +30,27 @@ def target_name(node: fx.Node) -> str:
     return f"{target.__module__}.{target.__qualname__}" if hasattr(target, "__qualname__") else str(target)
 
 
-def partition_in_order(gm, placeholders, validate_inputs, report):
+def partition_in_order(gm, placeholders, validate_inputs, report, sources):
     submodules = dict(gm.named_modules())
     boundaries = {}
     inferred = {}
     for node in gm.graph.nodes:
         if node.op == "get_attr":
+            # Read only registered tensors. Never invoke an arbitrary property
+            # to learn the shape or device of a module attribute.
             parent, _, attr = str(node.target).rpartition(".")
-            if attr == "weight" and type(submodules.get(parent)) is torch.nn.RMSNorm:
-                placeholders[node] = submodules[parent].weight
+            owner = submodules.get(parent)
+            if owner is not None:
+                value = owner._parameters.get(attr, owner._buffers.get(attr))
+                if is_plain_tensor(value):
+                    placeholders[node] = value
         if node.op in ("call_function", "call_method", "call_module"):
             result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)
             boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None
         else:
             # A get_attr may be a fresh read of live state. Never combine across it.
             boundaries[node] = node.op
-    keep_metadata_local(boundaries)
+    keep_views_local(boundaries)
 
     regions = []
     region = []
@@ -64,6 +70,9 @@ def partition_in_order(gm, placeholders, validate_inputs, report):
             region = []
         if node.op.startswith("call_"):
             report.native_nodes.append(NativeNodeReport(node.name, target_name(node), reason))
+
+    if regions and report.native_nodes:
+        sources.restore_native(gm.graph, regions)
 
     planned = {}
     index = 0

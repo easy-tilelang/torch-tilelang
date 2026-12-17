@@ -25,6 +25,19 @@ def _load(run):
     return path.parent, json.loads(path.with_name("report.json").read_text())
 
 
+def test_zero_kernel_plan_records_selected_ir_without_timing(tmp_path, monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x: x.to(x.relu().dtype))
+    x = torch.randn(2, 3)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)))(gm, (x,))
+    assert run(x) is x
+    root, data = _load(run)
+    part, = data["partitions"].values()
+    version, = part["versions"]
+    assert version["selected_plan"] == version["plans"][0]["id"]
+    assert (root / version["files"]["selected"]).is_file()
+    assert not version["launches"] and not version["warnings"] and "device" not in version
+
+
 def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
     config = GraphConfig(debug=str(tmp_path))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))))

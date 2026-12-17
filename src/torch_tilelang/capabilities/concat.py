@@ -3,12 +3,13 @@
 from torch import fx
 
 from ..errors import UnsupportedGraphError
+from ..fx_args import bind_args
 from .core import Call
 
 
 def cat_args(node):
-    tensors = node.args[0] if node.args else node.kwargs.get("tensors")
-    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", node.kwargs.get("axis", 0))
+    args = bind_args(node, ("tensors", "dim"), keyword_only=("out",) if node.kwargs.get("out") is None else ())
+    tensors, dim = args.get("tensors"), args.get("dim", 0)
     if not isinstance(tensors, (tuple, list)) or not tensors or not all(isinstance(x, fx.Node) for x in tensors):
         raise UnsupportedGraphError("cat requires a nonempty sequence of tensors")
     if type(dim) is not int:

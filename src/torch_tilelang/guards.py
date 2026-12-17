@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import NamedTuple
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode, _pop_mode, _pop_mode_temporarily, _push_mode
 from tvm import relax
 
 from .errors import UnsupportedGraphError
+from .fx_embedding_bag import ATEN_BAGS
 from .layout import RESHAPE_VIEW_SYMBOL, storage_op
 from .ops.embedding_bag import match_embedding_bag, match_grouped_bags
 from .ops.indexing import index_bounds
@@ -43,7 +46,9 @@ def check_guards(guards, values):
         ordered = guard.kind == "offsets"
         key = (guard.slot, ordered)
         if key not in ranges:
-            vector = values[guard.slot].cpu().reshape(-1)
+            # A host index may override cpu or reshape on the instance.
+            # Inspect its storage without invoking user methods.
+            vector = torch.flatten(torch.Tensor.cpu(values[guard.slot]))
             if ordered:
                 if torch.any(vector[1:] < vector[:-1]):
                     raise RuntimeError("embedding_bag offsets must be nondecreasing")
@@ -69,6 +74,74 @@ def _kernel_guards(func):
     return tuple(guards)
 
 
+def _input_accesses(mod):
+    """Trace bounds to inputs through views that preserve flattened index order."""
+    main = mod["main"]
+    slots = {param: i for i, param in enumerate(main.params)}
+    for binding in (b for block in main.body.blocks for b in block.bindings):
+        expr = binding.value
+        if storage_op(expr) == RESHAPE_VIEW_SYMBOL:
+            slots[binding.var] = slots.get(expr.args[1])
+        elif isinstance(expr, relax.Call) and getattr(expr.op, "name", None) == "relax.call_tir":
+            for bound in _kernel_guards(mod[expr.args[0]]):
+                slot = slots.get(expr.args[1].fields[bound.slot])
+                yield binding.var, bound._replace(slot=slot) if slot is not None else None
+
+
+def _retained_guards(main):
+    if main.attrs is not None and _INPUT_GUARDS in main.attrs:
+        for slot, extent, kind, axis in main.attrs[_INPUT_GUARDS]:
+            guard = IndexGuard(int(slot), int(extent), str(kind), int(axis))
+            if not 0 <= guard.slot < len(main.params) or guard.extent <= 0 or guard.kind not in ("paired", "rows", "offsets"):
+                raise UnsupportedGraphError("Invalid dynamic index guard metadata")
+            yield guard
+
+
+def check_native_guards(mod, args):
+    """Check an imported FX partition without compiling or launching its kernels."""
+    checks = list(_retained_guards(mod["main"]))
+    for _, guard in _input_accesses(mod):
+        if guard is None:
+            # Integer arithmetic stays in Torch before the partition boundary.
+            raise UnsupportedGraphError("Native dispatch requires input-backed indices")
+        checks.append(guard)
+    check_guards(checks, args)
+
+
+class _NativeAccessChecks(TorchDispatchMode):
+    """Check concrete indices after user transformations, before the Torch kernel."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        # Never inspect a wrapper's storage. Its own dispatch owns the access.
+        if not types:
+            with torch._C.DisableTorchFunction():
+                if func is torch.ops.aten.index.Tensor:
+                    table, indices = args
+                    if table.ndim == len(indices) == 3 and indices[0] is None and all(
+                        isinstance(v, torch.Tensor) and v.dtype in (torch.int32, torch.int64) and v.ndim == 1 and v.numel()
+                        for v in indices[1:]
+                    ):
+                        check_guards((IndexGuard(i, table.shape[i], "paired", i) for i in (1, 2)), indices)
+                elif func in ATEN_BAGS:
+                    table, rows, offsets = args[:3]
+                    if rows.numel() and offsets.numel():
+                        check_guards((IndexGuard(1, table.shape[0], "rows"), IndexGuard(2, rows.numel(), "offsets")), args)
+        return func(*args, **(kwargs or {}))
+
+
+def guard_native_accesses(reference):
+    def run(*args):
+        # Place checks below user modes without calling their enter/exit hooks.
+        with ExitStack() as stack:
+            modes = [stack.enter_context(_pop_mode_temporarily()) for _ in range(torch._C._len_torch_dispatch_stack())]
+            stack.enter_context(_NativeAccessChecks())
+            for mode in reversed(modes):
+                _push_mode(mode)
+                stack.callback(_pop_mode)
+            return reference(*args)
+    return run
+
+
 def eliminate_dead_code(mod):
     """Retain observable index errors when Relax drops a value-only computation."""
     before = relax.analysis.get_var2val(mod["main"])
@@ -77,25 +150,17 @@ def eliminate_dead_code(mod):
     if len(before) == len(after):
         return result
 
-    slots = {param: i for i, param in enumerate(mod["main"].params)}
     checks = []
     removed = False
     # Include surviving input checks in binding order so that a later dead
     # operation cannot mask an earlier live operation's error (or vice versa).
-    for binding in (b for block in mod["main"].body.blocks for b in block.bindings):
-        expr = binding.value
-        if not isinstance(expr, relax.Call) or getattr(expr.op, "name", None) != "relax.call_tir":
-            continue
-        for guard in _kernel_guards(mod[expr.args[0]]):
-            source = expr.args[1].fields[guard.slot]
-            if binding.var not in after:
-                removed = True
-                while storage_op(before.get(source)) == RESHAPE_VIEW_SYMBOL:
-                    source = before[source].args[1]
-                if source not in slots:
-                    raise UnsupportedGraphError("Cannot preserve an eliminated index check for a computed operand")
-            if source in slots:
-                checks.append(tuple(guard._replace(slot=slots[source])))
+    for value, guard in _input_accesses(mod):
+        if value not in after:
+            removed = True
+            if guard is None:
+                raise UnsupportedGraphError("Cannot preserve an eliminated index check for a computed operand")
+        if guard is not None:
+            checks.append(tuple(guard))
     if removed:
         result["main"] = result["main"].with_attr(_INPUT_GUARDS, checks)
     return result
@@ -108,12 +173,8 @@ class GuardPlan:
         self._bounds = {name: _kernel_guards(func) for name, func in functions.items()}
         self._num_inputs = len(main.params)
         self._inputs = {}
-        if main.attrs is not None and _INPUT_GUARDS in main.attrs:
-            for slot, extent, kind, axis in main.attrs[_INPUT_GUARDS]:
-                guard = IndexGuard(int(slot), int(extent), str(kind), int(axis))
-                if not 0 <= guard.slot < self._num_inputs or guard.extent <= 0 or guard.kind not in ("paired", "rows", "offsets"):
-                    raise UnsupportedGraphError("Invalid dynamic index guard metadata")
-                self._add_input(guard)
+        for guard in _retained_guards(main):
+            self._add_input(guard)
 
     def _add_input(self, guard):
         self._inputs.setdefault((guard.slot, guard.kind, guard.extent), guard)

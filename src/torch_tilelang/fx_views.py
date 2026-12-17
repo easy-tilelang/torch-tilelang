@@ -7,8 +7,9 @@ import math
 import torch
 from torch import fx
 
+from .fx_args import bind_exact_args
 from .fx_ops import (
-    bind_exact_args, bmm_nt, bmm_read_operands, example_value, function_name, has_known_dense_result,
+    bmm_nt, bmm_read_operands, example_value, function_name, has_known_dense_result,
     is_plain_reshape_source, is_plain_tensor, reshape_contiguous, transpose_contiguous, transpose_view_input,
 )
 from .fx_reference import record_collapse

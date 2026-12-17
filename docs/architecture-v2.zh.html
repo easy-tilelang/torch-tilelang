@@ -308,7 +308,8 @@
         </div>
         <div>
           <dt>浮点类型转换</dt>
-          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code>、<code>x.to(dtype)</code>、<code>x.type_as(y)</code>。仅支持三种浮点类型之间的转换，设备和布局须保持一致。显式转为整数、已知的同类型转换和独立的纯转换片段留给 Torch。<code>x.to(x.dtype)</code> 保留输入别名。</dd>
+          <dd><code>x.float()</code>、<code>x.half()</code>、<code>x.bfloat16()</code> 和 <code>x.to(dtype)</code> 支持三种浮点类型之间的转换。用同设备张量指定目标类型时，<code>x.to(y)</code>、<code>x.to(tensor=y)</code>、<code>x.type_as(y)</code> 和 <code>x.type_as(other=y)</code> 保留相同的舍入语义。已知源张量与目标张量跨设备时，转换单独交给 Torch，下游按目标规格继续分区。显式指定设备、要求复制或改变布局的调用由 Torch 执行，包括 <code>x.to("cpu", dtype=torch.float16)</code>。</dd>
+          <dd>显式转为整数、分区时已知的同类型转换和独立的纯转换片段留给 Torch。<code>x.to(x.dtype)</code> 保留输入别名。若导入后计算被消除，运行器仍执行<a href="ascend-walkthrough.zh.md#zero-kernel-plan">零内核计划</a>。</dd>
           <dd><code>y.dtype</code> 可供同一分区内的 <code>x.to(y.dtype)</code> 和 <code>x.softmax(-1, dtype=y.dtype)</code> 使用。若图直接返回查询结果，或任一使用它的调用在分区外，查询和使用它的所有调用都留在 Torch。</dd>
           <dd class="refs"><a href="../src/torch_tilelang/frontend.py">类型转换</a><a href="../src/torch_tilelang/capabilities/views.py">类型查询与分区边界</a></dd>
         </div>
@@ -348,13 +349,17 @@
       <h2 id="add-operator-title">新增一个算子要改哪些代码？</h2>
       <h3 id="operator-registry">算子列表怎么维护？</h3>
       <p><a href="../src/torch_tilelang/capabilities/registry.py">内部注册表 <code>RULES</code></a> 按算子族组织约束。分区时 <code>check_node</code> 逐一检查已知操作数，导入时 <code>require_supported</code> 按实际分区输入和已导入的中间结果复核。两阶段共用 <a href="../src/torch_tilelang/capabilities/core.py"><code>TensorSpec</code> 和 <code>Call</code></a> 表示操作数及调用。即使部分输入未知，也会检查能确定的类型、秩、矩阵行宽、元素数和已知布局。</p>
-      <p>FX 图缺少中间规格时，分区器会用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导静态形状和类型</a>，范围限于已识别且无副作用的调用。例如 <code>sin</code> 留在 Torch，后续算子仍可使用其输出规格。推导过程不调用用户模块的 <code>forward</code>，不推断设备、步幅或存储偏移。结果只存于本次分区的临时表，不写回 FX 元数据，也不作为运行时输入限制。</p>
+      <p>矩阵运算、归约、拼接、GELU 和类型转换共用<a href="../src/torch_tilelang/fx_args.py">参数绑定规则</a>。支持关键字的 PyTorch 内置接口按参数角色解析别名，例如 <code>torch.matmul(x1=a, x2=b)</code>、<code>torch.mm(x=a, mat2=b)</code> 和 <code>torch.softmax(a=x, axis=-1)</code>。显式 ATen 重载按自身签名绑定。必需操作数缺失、参数重复或重载不支持时，分区器将调用留给 Torch。已绑定张量的规格未知时才延后检查相关约束。</p>
+      <p>仅接受位置参数的转换器会明确拒绝关键字形式。例如 <code>torch.relu(input=x)</code> 在后端由 Torch 执行，独立调用 <code>fx_to_relax</code> 时会收到 <code>UnsupportedGraphError</code>。使用 <code>torch.relu(x)</code> 可进入编译分区。</p>
+      <p>FX 图缺少中间规格时，分区器在检查编译条件前，按已知语义或用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导静态形状、类型和布局</a>。例如 <code>t[:, i.to(torch.int64) + 1, j]</code> 中，整数转换和加法由 Torch 执行。只要张量和索引满足约束，后面的索引操作仍可编译。显式设备、复制和布局选项由 Torch 在执行时处理。</p>
+      <p>推导只处理已识别且无写入的调用，跳过外部函数和未知操作数，不执行用户模块的 <code>forward</code>。分区器结合已知设备跟踪视图的步幅和存储偏移，按直接使用者的读取限制划分边界。设备查询可以来自其他张量。已修正的布局沿受影响的视图和复制操作继续传递。类型推导考虑设备的转换行为和混合精度规则。<a href="ascend-walkthrough.zh.md#planning-facts">示例与适用范围</a></p>
+      <p>推导结果仅供本次分区使用。针对与设备行为不符的 FakeTensor 提示，后端只处理图副本，保留调用方的 FX 元数据。导入和运行时仍以真实分区输入为准。<a href="ascend-walkthrough.zh.md#partition-report">分区报告</a>区分原生调用与整个分区的回退。</p>
       <p>分区阶段返回的 <code>CapabilityResult</code> 用 <code>SupportStatus</code> 区分三种结果。</p>
       <table class="registry-table" aria-labelledby="operator-registry">
         <thead><tr><th scope="col">检查结果</th><th scope="col">处理方式</th></tr></thead>
         <tbody>
           <tr><th scope="row"><code>SUPPORTED</code></th><td>符合当前约束，可继续分区或转换。调度器仍需匹配最终的 TIR。</td></tr>
-          <tr><th scope="row"><code>UNSUPPORTED</code></th><td>分区时将节点留在 Torch，记录原生原因。若导入基线时才确认不支持，按原始 FX 执行该分区并记录回退原因。</td></tr>
+          <tr><th scope="row"><code>UNSUPPORTED</code></th><td>分区时恢复原始调用，由 Torch 执行并记录原生原因。若导入基线时才确认不支持，按原始 FX 执行该分区并记录回退原因。</td></tr>
           <tr><th scope="row"><code>UNKNOWN</code></th><td>已通过现有检查，仍有约束需在导入时确认。节点可暂时进入分区。若导入基线时仍无法确定操作数的静态规格，整个分区回退到 Torch，运行时不再拆分。</td></tr>
         </tbody>
       </table>

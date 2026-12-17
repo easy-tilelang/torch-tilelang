@@ -14,20 +14,22 @@ from torch import fx
 from torch._guards import CompileContext
 from torch.fx._lazy_graph_module import _LazyGraphModule
 
+from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
+from .capabilities.views import is_dtype_query
 from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
-from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
+from .fx_embedding_bag import BAG_SUM_TARGETS, materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
-    UnsupportedMatmulMode, accepts_transpose_input, autocast_dtype, example_value, has_global_forward_hooks, is_plain_module,
+    CAST_METHODS, UnsupportedMatmulMode, autocast_dtype, cast_args, has_global_forward_hooks, is_plain_module,
     is_plain_reshape_source, is_plain_tensor, npu_matmul_mode, paired_index, paired_index_args, rms_norm_argument_reason,
-    transpose_view_input,
+    reshape_contiguous, transpose_view_input,
 )
-from .fx_reference import PartitionSources
+from .fx_reference import PLAIN_TENSORS, PartitionSources, has_dispatch_mode, requires_native_dispatch
 from .fx_views import materialize_views, rewrite_bmm_transposes
-from .layout import _linear_storage_for_call, compute_device, input_offset_alignment, is_dense_transpose
+from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
 
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PartitionReport:
-    """Observable compilation status; eager fallback is never counted as a kernel."""
+    """Compiled calls use a validated plan, which may have no kernel launches."""
 
     name: str
     compiled: bool = False
@@ -80,6 +82,32 @@ def _expand_rms_norm_modules(gm):
         node.kwargs = {}
 
 
+def _view_dependencies(graph):
+    """Track explicit views for dispatch, and which can change an indexed read."""
+    views, access_views, operands = set(), set(), set()
+    for node in reversed(graph.nodes):
+        if node.op == "call_method" and node.target in CAST_METHODS and (node in views or node in operands):
+            # Only the receiver can supply the shape or alias the result.
+            source = cast_args(node).input
+            for dependencies in (views, access_views, operands):
+                if node in dependencies:
+                    dependencies.add(source)
+        elif node.target in (paired_index, *BAG_SUM_TARGETS) or (node in operands and not is_dtype_query(node)):
+            operands.update(node.all_input_nodes)
+        if node.target is reshape_contiguous:
+            views.add(node.args[0])
+            if node in operands:
+                access_views.add(node.args[0])
+
+    inputs = [node for node in graph.nodes if node.op == "placeholder"]
+
+    def positions(nodes):
+        return frozenset(i for i, node in enumerate(inputs) if node in nodes)
+
+    # An access without views still needs checks for custom dispatch modes.
+    return positions(views), positions(access_views) if operands else None
+
+
 def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
     if transpose_views and not all(is_plain_tensor(value) for value in args):
         # Unsupported tensor subclasses can override even shape/stride queries.
@@ -118,6 +146,14 @@ def _build_fusion_runner(mod, config, pool):
 
 
 class _CompiledPartition(torch.nn.Module):
+    @dataclass(frozen=True, slots=True)
+    class _Plan:
+        signature: tuple | None
+        runner: Callable
+        fallback_reason: str | None
+        matmul_mode: str | None = None
+        reshape_dispatch: tuple[tuple[int, bool], ...] = ()
+
     def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, *, reference=None):
         super().__init__()
         self.original = original
@@ -125,12 +161,36 @@ class _CompiledPartition(torch.nn.Module):
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
-        self._reshape_dispatch = ()
-        self._matmul_mode = None
-        self._signature = None
-        self._runner = None
+        self._view_inputs, self._access_view_inputs = _view_dependencies(original.graph)
+        self._plan = None
+        self._reported_plan = None
+        self._target_backend = report.target_backend
         self.diagnostics = None
         self._compile_lock = threading.Lock()
+
+    def _import(self, args):
+        device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
+        return device, import_partition(self.original, args)
+
+    def _prepare_dispatch(self, args):
+        from .guards import check_native_guards, guard_native_accesses
+
+        reason = "Custom tensor dispatch requires native Torch"
+        reference = self.reference.forward
+        if self._access_view_inputs is None:
+            return reference, reason, None
+        # A custom view may change the index values or the table dimensions.
+        if (has_dispatch_mode() or any(type(value) not in PLAIN_TENSORS for value in args)
+                or any(not is_plain_reshape_source(args[i]) for i in self._access_view_inputs)):
+            return guard_native_accesses(reference), reason, None
+        # Preserve early bounds errors before unrelated user side effects.
+        with torch.no_grad():
+            try:
+                _, mod = self._import(args)
+            except UnsupportedGraphError as error:
+                return reference, str(error), None
+            check_native_guards(mod, args)
+        return reference, reason, None
 
     def _prepare(self, args):
         from .fusion import validate_runner
@@ -138,8 +198,7 @@ class _CompiledPartition(torch.nn.Module):
         # A supported FX region can still receive an unsupported runtime layout
         # or matmul mode. Only explicit capability rejections may use Torch.
         try:
-            device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
-            mod = import_partition(self.original, args)
+            device, mod = self._import(args)
         except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
@@ -151,15 +210,18 @@ class _CompiledPartition(torch.nn.Module):
             baseline._check_reshape_inputs(args)
         except UnsupportedGraphError as error:
             return self.reference.forward, str(error), None
-        if not baseline.kernel_count:
-            raise UnsupportedGraphError("Partition compiled to zero TileLang kernels")
         validate_runner(baseline, self.reference, args)
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
+        mode = "FP32" if baseline.requires_fp32_matmul else None
+        if not baseline.kernel_count:
+            # DCE can leave only aliases, views and input guards. Run those
+            # instructions on every call, with no fusion or timing to do.
+            return baseline, None, mode
         runner = self._optimize(mod, baseline, args, pool)
         if self.diagnostics:
             from .diagnostics import report_timing
             report_timing(baseline, getattr(runner, "runner", runner), args)
-        return runner, None, "FP32" if baseline.requires_fp32_matmul else None
+        return runner, None, mode
 
     def _optimize(self, mod, baseline, args, pool):
         from .candidates import profile_rewrites
@@ -192,49 +254,64 @@ class _CompiledPartition(torch.nn.Module):
         record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
         return selected, None
 
+    def _new_plan(self, signature, args):
+        prepare = self._prepare_dispatch if signature is None else self._prepare
+        if self.diagnostics is None:
+            runner, reason, mode = prepare(args)
+        else:
+            with self.diagnostics.capture(self.report.name, args):
+                runner, reason, mode = prepare(args)
+                record("event", "final", fallback=reason, decision=getattr(runner, "fusion_decision", None))
+                record("finish", runner)
+        if reason is None:
+            dispatch = tuple((i, True) for i in runner.reshape_inputs)
+        else:
+            # Import can reject an override before a plan exists. Retry
+            # when standard dispatch is restored on any such input.
+            dispatch = tuple((i, False) for i, value in enumerate(args) if not is_plain_reshape_source(value))
+        return self._Plan(signature, runner, reason, mode, dispatch)
+
+    def _select_plan(self, signature, args):
+        if signature is None:
+            # User dispatch can change without any change in the tensor layout.
+            return self._new_plan(None, args), False
+        plan = self._plan
+        if (plan is None or plan.signature != signature
+                or (plan.matmul_mode is not None and npu_matmul_mode(compute_device(args)) != plan.matmul_mode)
+                or any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch)):
+            self._plan = self._new_plan(signature, args)
+            return self._plan, False
+        return plan, True
+
+    def _publish_plan(self, plan):
+        runner = plan.runner
+        self.report.kernel_count = getattr(runner, "kernel_count", 0)
+        self.report.compiled = plan.fallback_reason is None
+        self.report.kernels = getattr(runner, "kernel_reports", ())
+        self.report.fallback_reason = plan.fallback_reason
+        self.report.fusion_decision = getattr(runner, "fusion_decision", None)
+        self.report.target_backend = getattr(runner, "target_backend", None) or self._target_backend
+        self.report.execution_backend = getattr(runner, "execution_backend", None)
+        self._reported_plan = plan
+
     def forward(self, *args):
         linear_storage_by_id = {}
-        signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)
-        run_with_storage_formats = None
+        signature = None if requires_native_dispatch(args, view_inputs=self._view_inputs) else _signature(
+            args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id
+        )
         with self._compile_lock:
-            if signature != self._signature or (
-                self._matmul_mode is not None and npu_matmul_mode(compute_device(args)) != self._matmul_mode
-            ) or (
-                self._reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in self._reshape_dispatch)
-            ):
-                if self.diagnostics is None:
-                    runner, fallback_reason, mode = self._prepare(args)
-                else:
-                    with self.diagnostics.capture(self.report.name, args):
-                        runner, fallback_reason, mode = self._prepare(args)
-                        record("event", "final", fallback=fallback_reason, decision=getattr(runner, "fusion_decision", None))
-                        record("finish", runner)
-                self.report.kernel_count = getattr(runner, "kernel_count", 0)
-                self.report.compiled = self.report.kernel_count > 0
-                self.report.kernels = getattr(runner, "kernel_reports", ())
-                self.report.fallback_reason = fallback_reason
-                self.report.fusion_decision = getattr(runner, "fusion_decision", None)
-                self.report.target_backend = getattr(runner, "target_backend", None) or self.report.target_backend
-                self.report.execution_backend = getattr(runner, "execution_backend", None)
-                self._runner = runner
-                self._signature = signature
-                self._matmul_mode = mode
-                if fallback_reason is None:
-                    self._reshape_dispatch = tuple((i, True) for i in runner.reshape_inputs)
-                else:
-                    # Import can reject an override before a plan exists. Retry
-                    # when standard dispatch is restored on any such input.
-                    self._reshape_dispatch = tuple((i, False) for i, value in enumerate(args) if not is_plain_reshape_source(value))
-            else:
-                runner = self._runner
-                run_with_storage_formats = getattr(runner, "_run_with_storage_formats", None)
+            plan, cached = self._select_plan(signature, args)
+            if plan is not self._reported_plan:
+                self._publish_plan(plan)
             if self.report.compiled:
                 self.report.compiled_calls += 1
             else:
                 self.report.fallback_calls += 1
-        if run_with_storage_formats is not None:
-            return run_with_storage_formats(args, linear_storage_by_id)
-        return runner(*args)
+        if cached:
+            run_with_storage_formats = getattr(plan.runner, "_run_with_storage_formats", None)
+            if run_with_storage_formats is not None:
+                return run_with_storage_formats(args, linear_storage_by_id)
+        return plan.runner(*args)
 
 
 def _fallback(original: Callable, reason: str, report: GraphReport | None = None):
@@ -349,28 +426,14 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         partitioned = fx.GraphModule(gm, deepcopy(gm.graph))
         sources = PartitionSources(gm, partitioned)
         placeholders = dict(zip((node for node in partitioned.graph.nodes if node.op == "placeholder"), example_inputs))
+        discard_unreliable_cast_metadata(partitioned)
         rewrite_bmm_transposes(partitioned, placeholders)
         materialize_views(partitioned, placeholders)
         _materialize_embedding_bag_outputs(partitioned)
         _normalize_paired_indexing(partitioned)
         _expand_rms_norm_modules(partitioned)
-        # FakeTensor runs the Meta kernels for add/ReLU, which can preserve a
-        # transpose. NPU eager allocates canonical rows for both. Correct the
-        # planning facts so a later reduction can consume that fresh result.
-        submodules = dict(partitioned.named_modules())
-        for node in partitioned.graph.nodes:
-            source = transpose_view_input(node)
-            if source is not None:
-                matrix = example_value(source, placeholders)
-                if is_plain_tensor(matrix) and matrix.layout == torch.strided and matrix.ndim == 2:
-                    placeholders[node] = matrix.t()
-                continue
-            value = example_value(node, placeholders)
-            if (is_plain_tensor(value) and value.device.type == "npu" and is_dense_transpose(value)
-                    and accepts_transpose_input(node, submodules)):
-                placeholders[node] = value.as_strided(value.shape, (value.shape[1], 1), 0)
         report = GraphReport()
-        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)
+        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)
         if not planned:
             return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():

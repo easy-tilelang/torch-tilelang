@@ -591,7 +591,7 @@
     </div>
     <article id="flow-capture" class="flow-panel">
       <h3>从 FX 图划出可编译的分区</h3>
-      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。中间张量缺少元数据时，分区器会尝试用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导形状和类型</a>。已知不支持的调用留在原位置执行。导入分区时再按实际操作数复核。</p>
+      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。中间张量缺少元数据时，分区器会尝试用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导形状、类型和布局</a>。已知不支持的调用留在原位置执行。导入分区时再按实际操作数复核。</p>
       <details class="flow-example">
         <summary>示例 · 一行 Python 被分进哪个区？</summary>
         <pre><code>a = x + bias
@@ -1094,10 +1094,10 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 372,
+    "start": 435,
     "lines": [
       "        report = GraphReport()",
-      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)",
+      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
       "        if not planned:",
       "            return publish(_fallback(original, \"Graph has no supported Ascend partitions\", report))",
       "        for name, (node_names, targets) in planned.items():",
@@ -1111,31 +1111,32 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 195,
+    "start": 297,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
-      "        signature = _signature(args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id)",
-      "        run_with_storage_formats = None",
+      "        signature = None if requires_native_dispatch(args, view_inputs=self._view_inputs) else _signature(",
+      "            args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id",
+      "        )",
       "        with self._compile_lock:",
-      "            if signature != self._signature or (",
-      "                self._matmul_mode is not None and npu_matmul_mode(compute_device(args)) != self._matmul_mode",
-      "            ) or (",
-      "                self._reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in self._reshape_dispatch)",
-      "            ):",
-      "                if self.diagnostics is None:",
-      "                    runner, fallback_reason, mode = self._prepare(args)",
-      "                else:",
-      "                    with self.diagnostics.capture(self.report.name, args):",
-      "                        runner, fallback_reason, mode = self._prepare(args)",
-      "                        record(\"event\", \"final\", fallback=fallback_reason, decision=getattr(runner, \"fusion_decision\", None))",
-      "                        record(\"finish\", runner)"
+      "            plan, cached = self._select_plan(signature, args)",
+      "            if plan is not self._reported_plan:",
+      "                self._publish_plan(plan)",
+      "            if self.report.compiled:",
+      "                self.report.compiled_calls += 1",
+      "            else:",
+      "                self.report.fallback_calls += 1",
+      "        if cached:",
+      "            run_with_storage_formats = getattr(plan.runner, \"_run_with_storage_formats\", None)",
+      "            if run_with_storage_formats is not None:",
+      "                return run_with_storage_formats(args, linear_storage_by_id)",
+      "        return plan.runner(*args)"
     ]
   },
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "import_partition",
-    "start": 816,
+    "start": 786,
     "lines": [
       "def import_partition(gm, example_inputs, **options):",
       "    \"\"\"Import a baseline or rewrite with the Ascend scheduling contract enabled.\"\"\"",
@@ -1463,7 +1464,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "walkthrough": {
     "file": "ascend-walkthrough.zh.md",
     "symbol": "Dynamo 后端入口注册",
-    "start": 142,
+    "start": 143,
     "lines": [
       "[project.entry-points.\"torch_dynamo_backends\"]",
       "tilelang = \"torch_tilelang.backend:tilelang_backend\"",
@@ -1473,24 +1474,29 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 32,
+    "start": 33,
     "lines": [
-      "def partition_in_order(gm, placeholders, validate_inputs, report):",
+      "def partition_in_order(gm, placeholders, validate_inputs, report, sources):",
       "    submodules = dict(gm.named_modules())",
       "    boundaries = {}",
       "    inferred = {}",
       "    for node in gm.graph.nodes:",
       "        if node.op == \"get_attr\":",
+      "            # Read only registered tensors. Never invoke an arbitrary property",
+      "            # to learn the shape or device of a module attribute.",
       "            parent, _, attr = str(node.target).rpartition(\".\")",
-      "            if attr == \"weight\" and type(submodules.get(parent)) is torch.nn.RMSNorm:",
-      "                placeholders[node] = submodules[parent].weight",
+      "            owner = submodules.get(parent)",
+      "            if owner is not None:",
+      "                value = owner._parameters.get(attr, owner._buffers.get(attr))",
+      "                if is_plain_tensor(value):",
+      "                    placeholders[node] = value",
       "        if node.op in (\"call_function\", \"call_method\", \"call_module\"):",
       "            result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)",
       "            boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None",
       "        else:",
       "            # A get_attr may be a fresh read of live state. Never combine across it.",
       "            boundaries[node] = node.op",
-      "    keep_metadata_local(boundaries)"
+      "    keep_views_local(boundaries)"
     ]
   },
   "softmax": {
@@ -1523,14 +1529,23 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "registry": {
     "file": "../src/torch_tilelang/capabilities/registry.py",
     "symbol": "check_node",
-    "start": 115,
+    "start": 121,
     "lines": [
-      "        output = example_value(node, placeholders)",
-      "        result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None",
+      "        output = planning_output(node, name, placeholders, operands)",
+      "        result = TensorSpec.from_tensor(output, output.device) if isinstance(output, torch.Tensor) else None",
       "        call = Call(node, name, module, specs, result)",
+      "        amp_dtype = implicit_cast(call, submodules, options)",
       "        if inferred is not None:",
-      "            record_result(call, tensors, inferred)",
+      "            record_result(call, operands, inferred, options, amp_dtype, placeholders)",
+      "            output = example_value(node, placeholders)",
+      "        if options:",
+      "            raise UnsupportedGraphError(\"non-tensor operand\")",
+      "        reason = input_reason(node, submodules, placeholders, operands) or gemm_precision_reason(node, placeholders)",
+      "        if reason:",
+      "            raise UnsupportedGraphError(reason)",
       "        _check(call)",
+      "        if amp_dtype is not None:",
+      "            raise UnsupportedGraphError(f\"{name} requires native Torch autocast to {amp_dtype}\")",
       "        if result is None and name != \"dtype\" and (\"example_value\" in node.meta or \"val\" in node.meta):",
       "            raise UnsupportedGraphError(\"non-tensor result\")",
       "        if result is None:",
@@ -1555,7 +1570,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "require": {
     "file": "../src/torch_tilelang/capabilities/registry.py",
     "symbol": "require_supported",
-    "start": 142,
+    "start": 157,
     "lines": [
       "def require_supported(node, submodules, env):",
       "    \"\"\"Rebind using actual partition arguments and just-imported intermediates.\"\"\"",
@@ -1564,7 +1579,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    try:",
       "        name, module = _resolve(node, submodules)",
       "        inputs = {}",
-      "        for arg in _operands(node, name):",
+      "        for arg in _tensor_operands(node):",
       "            info = getattr(env.get(arg), \"struct_info\", None)",
       "            if not isinstance(info, relax.TensorStructInfo) or not isinstance(info.shape, relax.ShapeExpr) or not all(",
       "                isinstance(d, tirx.IntImm) for d in info.shape.values",

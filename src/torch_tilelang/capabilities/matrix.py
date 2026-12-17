@@ -4,7 +4,7 @@ import torch
 
 from ..compat.tilelang import gemm_stride_reason
 from ..fx_ops import (
-    AddmmSpec, batched_linear_reason, gemm_shape_reason, has_default_matmul_output, linear_args, linear_uses_nt,
+    AddmmSpec, batched_linear_reason, gemm_shape_reason, linear_args, linear_uses_nt,
     matmul_args, matmul_uses_multiply,
 )
 from .core import Call
@@ -22,7 +22,7 @@ def _stride_reason(lhs, rhs, dtype, *, nt=False):
 
 def linear(call: Call):
     arg, weight, bias = linear_args(call.node)
-    x, w, b = (call.inputs.get(key) for key in (arg, weight, bias))
+    x, w, b = call.inputs[arg], call.inputs[weight], call.inputs.get(bias)
     if x is not None:
         if x.ndim < 2:
             return "linear requires a matrix or a batched input"
@@ -49,9 +49,7 @@ def linear(call: Call):
 
 
 def matmul(call: Call):
-    if not has_default_matmul_output(call.node):
-        return "GEMM requires the default output dtype and a fresh output"
-    a, b = (call.inputs.get(arg) for arg in matmul_args(call.node))
+    a, b = (call.inputs[arg] for arg in matmul_args(call.node))
     batched = call.name in ("bmm", "bmm_nt")
     if reason := call.check_floating():
         return reason
