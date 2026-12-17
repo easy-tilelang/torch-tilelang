@@ -63,6 +63,45 @@ def test_native_checks_do_not_invoke_index_methods(monkeypatch):
         run(x, index)
 
 
+def test_native_bounds_follow_view_through_intermediate_operations(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x, i, j: x.reshape(2, -1, 4).relu()[:, i, j])
+    x = torch.arange(24.)
+    rows, cols = torch.tensor([0, 2]), torch.tensor([-5, 4])
+    run = _cpu_backend(monkeypatch)(gm, (x, rows, cols))
+    padded = torch.nn.functional.pad(x.reshape(2, 3, 4), (0, 1), value=99)
+    x.reshape = lambda *shape: padded
+    torch.testing.assert_close(run(x, rows, cols), padded[:, rows, cols])
+    part, = run.graph_report.partitions
+    assert part.fallback_calls == 1
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x, table, i: x.reshape(-1).to(tensor=table[:, i, i]),
+    lambda x, table, i: table.to(x.reshape(-1))[:, i, i],
+    lambda x, table, i: table.softmax(dim=-1, dtype=x.reshape(-1).dtype)[:, i, i],
+], ids=["independent", "cast_target", "dtype_query"])
+def test_unrelated_view_keeps_early_bounds_check(monkeypatch, fn):
+    gm = torch.fx.symbolic_trace(fn)
+    x, table = torch.randn(2, 2), torch.randn(2, 3, 4)
+    index = torch.tensor([0, 1])
+    expected = gm(x, table, index)
+    run = _cpu_backend(monkeypatch)(gm, (x, table, index))
+    calls = []
+
+    def observe(*shape):
+        calls.append(1)
+        return torch.Tensor.reshape(x, *shape)
+
+    x.reshape = observe
+    index[1] = 3
+    with pytest.raises(IndexError, match="dimension 1"):
+        run(x, table, index)
+    assert not calls
+    index[1] = 1
+    torch.testing.assert_close(run(x, table, index), expected)
+    assert calls == [1]
+
+
 @pytest.mark.parametrize("override", ["reshape", "getitem", "instance"])
 def test_native_index_dispatch_can_change_the_index_range(monkeypatch, override):
     calls = []

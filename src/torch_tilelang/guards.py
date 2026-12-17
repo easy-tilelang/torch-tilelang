@@ -10,6 +10,7 @@ from torch.utils._python_dispatch import TorchDispatchMode, _pop_mode, _pop_mode
 from tvm import relax
 
 from .errors import UnsupportedGraphError
+from .fx_embedding_bag import ATEN_BAGS
 from .layout import RESHAPE_VIEW_SYMBOL, storage_op
 from .ops.embedding_bag import match_embedding_bag, match_grouped_bags
 from .ops.indexing import index_bounds
@@ -121,7 +122,7 @@ class _NativeAccessChecks(TorchDispatchMode):
                         for v in indices[1:]
                     ):
                         check_guards((IndexGuard(i, table.shape[i], "paired", i) for i in (1, 2)), indices)
-                elif func in (torch.ops.aten._embedding_bag.default, torch.ops.aten._embedding_bag_forward_only.default):
+                elif func in ATEN_BAGS:
                     table, rows, offsets = args[:3]
                     if rows.numel() and offsets.numel():
                         check_guards((IndexGuard(1, table.shape[0], "rows"), IndexGuard(2, rows.numel(), "offsets")), args)

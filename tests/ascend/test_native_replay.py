@@ -142,3 +142,62 @@ def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
     assert calls == [1]
     i.fill_(-1)
     assert run(x, t, i) is x
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dynamo", [False, True], ids=["fx", "dynamo"])
+@pytest.mark.parametrize("bag", [False, True], ids=["paired", "embedding_bag"])
+@torch.inference_mode()
+def test_index_bounds_follow_custom_table_view(dynamo, bag):
+    from tests.ascend.test_backend import _capture_backend
+    from torch_tilelang import GraphConfig
+
+    def read(table, rows, aux):
+        if bag:
+            return F.embedding_bag(rows, table.view(-1, 4), aux, mode="sum")
+        return table.reshape(2, -1, 4)[:, rows, aux]
+
+    table = torch.arange(12 if bag else 24, dtype=torch.float32, device="npu")
+    rows = torch.tensor([0, 2], device="npu")
+    args = (table, rows, torch.tensor([0, 1], device="npu"))
+    backend, reports = _capture_backend(GraphConfig())
+    if dynamo:
+        torch._dynamo.reset()
+        run = torch.compile(read, backend=backend, fullgraph=True, dynamic=False)
+    else:
+        run = backend(torch.fx.symbolic_trace(read), args)
+    initial = read(*args)
+    torch.testing.assert_close(run(*args), initial)
+    part, = reports[0].partitions
+    assert part.compiled_calls == 1
+    first = part.fusion_decision
+
+    method = "view" if bag else "reshape"
+    original = getattr(table, method)
+    calls = []
+
+    def resize(*shape):
+        calls.append(height)
+        value = original(*shape)
+        if height == 2:
+            return value[..., :2, :]
+        return torch.cat((value, torch.full_like(value[..., :1, :], 99)), dim=-2)
+
+    setattr(table, method, resize)
+    height = 4
+    rows[1] = 3
+    expected = read(*args)
+    calls.clear()
+    torch.testing.assert_close(run(*args), expected)
+    assert calls == [4]
+
+    height = 2
+    rows[1] = 2
+    error, message = (RuntimeError, r"index 2 outside \[0, 2\)") if bag else (IndexError, "dimension 1 with size 2")
+    with pytest.raises(error, match=message):
+        run(*args)
+    assert calls == [4, 2]
+
+    delattr(table, method)
+    torch.testing.assert_close(run(*args), initial)
+    assert len(reports) == 1 and part.compiled_calls == 2 and part.fusion_decision is first
