@@ -9,6 +9,7 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
+from statistics import median
 import threading
 from weakref import WeakKeyDictionary
 
@@ -16,6 +17,8 @@ import torch
 from tvm import relax
 
 from .compat.tilelang import describe_kernel
+from .errors import MeasurementUnavailableError
+from .layout import compute_device
 from .provenance import launch_sources
 
 _log = logging.getLogger(__name__)
@@ -30,6 +33,60 @@ def record(event, *args, **kwargs):
             getattr(trace, event)(*args, **kwargs)
         except Exception as exc:
             trace.data["warnings"].append(f"{event}: {exc}")
+
+
+def report_timing(baseline, selected, args):
+    """Use original measurements even when a later rewrite changes its reference."""
+    from .compat.profiler import measure_kernel_plans
+    from .fusion import MEASUREMENT_ROUNDS
+
+    trace = _current.get()
+    if trace is None:
+        return
+    samples = trace.timings
+    counts = dict(baseline_kernels=baseline.kernel_count, selected_kernels=selected.kernel_count)
+    if baseline not in samples or selected not in samples:
+        # A partition with no viable candidate normally needs no timing.
+        runners = (baseline,) if baseline is selected else (baseline, selected)
+        try:
+            with torch.no_grad():
+                values = measure_kernel_plans(runners, args, compute_device(args), MEASUREMENT_ROUNDS)
+        except MeasurementUnavailableError as error:
+            trace.data["device"] = dict(counts, reason=str(error))
+            return
+        trace.samples(runners, values)
+    trace.data["device"] = dict(
+        counts, baseline_device_ms=samples[baseline], selected_device_ms=samples[selected],
+        speedup=median(samples[baseline]) / median(samples[selected]),
+    )
+
+
+def _device_summary(partitions):
+    """Sum the most recent plan per partition, never mix in failed or missing samples."""
+    rows = {}
+    for name, part in partitions.items():
+        versions = part["versions"]
+        if not versions:
+            rows[name] = {"reason": "等待首次执行"}
+            continue
+        version = versions[-1]
+        data = version.get("device")
+        if not data:
+            fallback = next((e["fallback"] for e in version["events"] if e.get("fallback")), None)
+            rows[name] = {"reason": version.get("error") or fallback or "未生成可计时的 TileLang 方案"}
+            continue
+        row = rows[name] = {k: data[k] for k in ("baseline_kernels", "selected_kernels")}
+        if "reason" in data:
+            row["reason"] = data["reason"]
+        else:
+            row.update(baseline_us=median(data["baseline_device_ms"]) * 1000,
+                       selected_us=median(data["selected_device_ms"]) * 1000, speedup=data["speedup"])
+    total = None
+    if rows and all("speedup" in row for row in rows.values()):
+        total = {k: sum(row[k] for row in rows.values())
+                 for k in ("baseline_kernels", "selected_kernels", "baseline_us", "selected_us")}
+        total["speedup"] = total["baseline_us"] / total["selected_us"]
+    return dict(partitions=rows, total=total)
 
 
 def _meta(value):
@@ -60,8 +117,15 @@ class _Trace:
         self.lineage = {}
         self.calls = WeakKeyDictionary()
         self.plans = WeakKeyDictionary()
+        self.timings = WeakKeyDictionary()
         self.merged = {}
         self.data = dict(directory=path.name, inputs=_meta(inputs), events=[], warnings=[], launches=[], files={})
+
+    def samples(self, runners, samples):
+        # Preserve the original reference. A cached candidate can be timed
+        # again in a full search, in which case its last trial decides.
+        self.timings.setdefault(runners[0], samples[0])
+        self.timings.update(zip(runners[1:], samples[1:], strict=True))
 
     def write(self, name, text):
         (self.path / name).write_text(text, encoding="utf-8")
@@ -153,14 +217,14 @@ class _Trace:
 class Diagnostics:
     """One directory per Dynamo invocation, one immutable IR set per specialization."""
 
-    def __init__(self, root, gm, inputs, config, label=""):
+    def __init__(self, root, gm, inputs, config):
         root = Path("torch_tilelang_debug" if root is True else root).expanduser().absolute()
         root.mkdir(parents=True, exist_ok=True)
         from .diagnostic_identity import graph_digest, model_label
 
         digest = graph_digest(gm, inputs)
         now = datetime.now().astimezone()
-        model = model_label(gm, label)
+        model = model_label(gm)
         prefix = f"graph-{model}-{now:%Y%m%d-%H%M%S}-{digest[:8]}"
         self.root = root / prefix
         suffix = 1
@@ -175,7 +239,7 @@ class Diagnostics:
         self.data = dict(version=1, graph_hash=digest[:8], graph_digest=digest, model=model,
                          created_at=now.isoformat(timespec="microseconds"), config=asdict(config), nodes=list(_nodes(gm, inputs)), partitions={},
                          native_nodes=[], fallback_reason=None, torch_version=str(torch.__version__))
-        self.data["config"]["diagnostics"] = True
+        self.data["config"]["debug"] = True
         (self.root / "original.fx.py").write_text(gm.code, encoding="utf-8")
         self.names = {}
 
@@ -212,6 +276,7 @@ class Diagnostics:
     def save(self):
         from .diagnostic_html import render
 
+        self.data["device_summary"] = _device_summary(self.data["partitions"])
         for name, content in (("report.json", json.dumps(self.data, indent=2, default=str, ensure_ascii=False)),
                               ("index.html", render(self.data))):
             tmp = self.root / (name + ".tmp")

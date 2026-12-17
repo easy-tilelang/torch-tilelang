@@ -8,14 +8,13 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend
-from torch_tilelang import GraphConfig, UnsupportedGraphError, fx_to_relax
+from torch_tilelang import UnsupportedGraphError, fx_to_relax
 from torch_tilelang.frontend import FP32_MATMUL_ATTR
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
 from torch_tilelang.fx_ops import npu_matmul_mode
 from torch_tilelang.fx_views import rewrite_bmm_transposes
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("op,shape", [
     pytest.param(lambda x, w: x @ w, (4, 4), id="matmul"),
     pytest.param(lambda x, w: x.mm(w), (4, 4), id="mm"),
@@ -23,16 +22,15 @@ from torch_tilelang.fx_views import rewrite_bmm_transposes
     pytest.param(lambda x, w: torch.nn.functional.linear(x, w), (4, 4), id="linear"),
     pytest.param(lambda x, w: torch.bmm(x, w.transpose(1, 2)), (2, 4, 4), id="bmm-nt"),
 ])
-def test_implicit_matrix_cast_stays_native(monkeypatch, policy, op, shape):
+def test_implicit_matrix_cast_stays_native(monkeypatch, op, shape):
     # A captured graph can be partitioned outside its original autocast context.
     args = (torch.ones(shape), torch.ones(shape))
     gm = torch.fx.symbolic_trace(op)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         FakeTensorProp(gm).propagate(*args)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, args)
+    run = _cpu_backend(monkeypatch)(gm, args)
     assert not run.graph_report.partitions
-    if policy == "ordered":
-        assert any("dtype" in n.reason for n in run.graph_report.native_nodes)
+    assert any("dtype" in n.reason for n in run.graph_report.native_nodes)
     with pytest.raises(UnsupportedGraphError, match="dtype"):
         fx_to_relax(gm, args)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, astuple, dataclass, replace
+from dataclasses import astuple, dataclass, replace
 import json
 import sys
 from functools import partial
@@ -22,7 +22,9 @@ from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
 from .config import GraphConfig
 from .errors import MeasurementUnavailableError
-from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _kernel_decision, validate_runner
+from .fusion import (
+    MIN_SPEEDUP, TIMING_TOLERANCE, FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _kernel_decision, validate_runner,
+)
 
 
 @dataclass(frozen=True)
@@ -63,10 +65,10 @@ def _base_schedules(default):
     yield from _thread_variants(default)
 
 
-def search_space(default, *, auto_vector=True):
+def search_space(default):
     """Cover scalar/thread interactions without multiplying all search axes."""
     yield from _base_schedules(default)
-    if default.vector_width > 1 and auto_vector:
+    if default.vector_width > 1:
         if default.cores >= 2 * default.width:
             yield replace(default, cores=default.cores // 2)
         scalar = replace(default, vector_width=1)
@@ -127,7 +129,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 7
+_CACHE_VERSION = 8
 
 
 def _key(plan: LoweredPlan, args):
@@ -136,10 +138,7 @@ def _key(plan: LoweredPlan, args):
     inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in args]
     versions = (torch.__version__, getattr(sys.modules.get("torch_npu"), "__version__", None),
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
-    options = asdict(plan.config)
-    options.pop("diagnostics", None)
-    options.pop("diagnostics_label", None)
-    signature = (_CACHE_VERSION, versions, name, inputs, options, astuple(plan.default), plan.mod.script(), str(plan.config))
+    signature = (_CACHE_VERSION, versions, name, inputs, plan.config.target, astuple(plan.default), plan.mod.script())
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
@@ -152,7 +151,7 @@ def _remember(key, schedule):
 
 
 def _winner(decisions, tolerance):
-    """Prefer the earlier, simpler schedule inside the configured noise margin."""
+    """Prefer the earlier, simpler schedule inside the timing tolerance."""
     times = {i: median(d.candidate_device_ms) for i, d in enumerate(decisions) if d.accepted}
     if not times:
         return None
@@ -160,15 +159,15 @@ def _winner(decisions, tolerance):
     return next(i for i, value in times.items() if value * (1 - tolerance) <= fastest)
 
 
-def _clear_cache_win(samples, config):
+def _clear_cache_win(samples):
     """Only shorten a repeatable win, well outside the selection noise margin."""
-    margin = config.max_regression
+    margin = TIMING_TOLERANCE
     if any((max(series) - min(series)) > margin * median(series) for series in samples):
         return False
     # A staged comparison can choose either earlier plan as the reference.
     # The cached plan must beat both, in every round, with room to spare.
     return all(
-        1 - trial / base > config.min_speedup + margin
+        1 - trial / base > MIN_SPEEDUP + margin
         for series in samples[:-1]
         for base, trial in zip(series, samples[-1], strict=True)
     )
@@ -176,8 +175,8 @@ def _clear_cache_win(samples, config):
 
 def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant):
     """Compare validated variants with the partition's pending or selected plan."""
-    config, default = plan.config, plan.default
-    regular = tuple(search_space(default, auto_vector=config.vector_width == 0))
+    default = plan.default
+    regular = tuple(search_space(default))
     schedules = (*regular, *_recovery_schedules(default))
     path = schedule_cache.cache_path()
     digest = _key(plan, args)
@@ -230,18 +229,18 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
         try:
             measure = measure_kernel_plans
             if choices is not schedules:
-                measure = partial(measure, accept_short=partial(_clear_cache_win, config=config))
-            samples = comparison.measure(runners, args, config, measure)
+                measure = partial(measure, accept_short=_clear_cache_win)
+            samples = comparison.measure(runners, args, measure)
         except MeasurementUnavailableError as error:
             notes.append(f"measurement unavailable: {error}")
             break
-        decisions = [_kernel_decision(samples[0], values, config) for values in samples[1:]]
+        decisions = [_kernel_decision(samples[0], values) for values in samples[1:]]
         for (choice, runner, _), decision in zip(trials, decisions, strict=True):
             record("event", "schedule", runner=runner, schedule=choice, decision=decision,
                    kernels=runner.kernel_count, cache=source if choices is not schedules else None)
             status = "" if decision.accepted else f" ({decision.reason})"
             notes.append(f"{choice}={median(decision.candidate_device_ms) * 1000:.3f}us/{runner.kernel_count}K{status}")
-        index = _winner(decisions, config.max_regression)
+        index = _winner(decisions, TIMING_TOLERANCE)
         if index is not None:
             choice, runner, applied = trials[index]
             record("event", "winner", runner=runner, schedule=choice)

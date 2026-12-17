@@ -21,6 +21,11 @@ from torch_tilelang import GraphConfig, make_backend
 from torch_tilelang.fusion import _assert_outputs_close
 from torch_tilelang.compat.tilelang import resolve_graph_context, resolved_config
 
+if __package__:
+    from .verify_npu import validate_partitions
+else:
+    from verify_npu import validate_partitions
+
 
 def elementwise(x, bias, scale):
     return torch.relu(x + bias) * scale
@@ -118,25 +123,19 @@ def validate_memory_samples(samples):
         raise AssertionError("Live NPU allocations grew by more than 1 MiB after warmup")
 
 
-def validate_case(case, expected_backend, expected_execution):
-    partitions = [partition for report in case["reports"] for partition in report.partitions]
-    if not partitions or any(
-        not p.compiled or p.fallback_calls or (p.target_backend, p.execution_backend) != (expected_backend, expected_execution)
-        for p in partitions
-    ):
-        raise AssertionError(f"{case['name']} did not consistently use {expected_backend}/{expected_execution} kernels")
-    if sum(p.compiled_calls for p in partitions) != case["calls"]:
-        raise AssertionError(f"{case['name']} has unexpected compiled call counts")
-    return {"name": case["name"], "calls_including_warmup": case["calls"], "partitions": [asdict(p) for p in partitions]}
+def validate_case(case, expected_backend):
+    partitions = [asdict(p) for report in case["reports"] for p in report.partitions]
+    validate_partitions(partitions, expected_backend, name=case["name"], calls=case["calls"])
+    return {"name": case["name"], "calls_including_warmup": case["calls"], "partitions": partitions}
 
 
 def run(args, result):
     import torch_npu  # noqa: F401
 
-    config = GraphConfig(target=args.target, execution_backend=args.execution_backend, strict=True, fusion="off")
+    config = GraphConfig(target=args.target)
     context = resolve_graph_context(config)
     config = resolved_config(config, context)
-    result.update(target=config.target, target_backend=context.module.name, execution_backend=context.execution_backend.name)
+    result.update(target=config.target, target_backend=context.module.name)
     device = torch.device("npu:0")
     torch.npu.set_device(device)
     torch.manual_seed(args.seed)
@@ -171,7 +170,7 @@ def run(args, result):
         validate_memory_samples(samples)
         result.update(elapsed_seconds=time.monotonic() - start, calls=calls, memory_samples=samples, cases=[])
         for case in cases:
-            result["cases"].append(validate_case(case, context.module.name, context.execution_backend.name))
+            result["cases"].append(validate_case(case, context.module.name))
         result["long_soak_accepted"] = result["elapsed_seconds"] >= 1800 and calls >= 10000
         result["status"] = "passed"
 
@@ -181,10 +180,11 @@ def main():
     parser.add_argument("--seconds", type=float, default=1800)
     parser.add_argument("--min-calls", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--target", default=GraphConfig().target)
-    parser.add_argument("--execution-backend", choices=("auto", "tvm_ffi", "pto"), default="auto")
+    parser.add_argument("--target")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.target is None:
+        args.target = GraphConfig().target
     if not math.isfinite(args.seconds) or args.seconds < 0 or args.min_calls < 1:
         parser.error("seconds must be finite and nonnegative and min-calls must be positive")
     args.output.parent.mkdir(parents=True, exist_ok=True)

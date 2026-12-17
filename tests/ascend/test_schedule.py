@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import tilelang
 import tilelang.testing
 from tilelang import tvm
 from tilelang.ascend.analysis import VFChecker
@@ -14,23 +13,7 @@ from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
 from tvm import te, tirx
 
-
-_BACKENDS = [pytest.param("ascend", "tvm_ffi", id="ascendc"), pytest.param("pto", "pto", id="pto", marks=pytest.mark.pto)]
-_TARGETS = ["ascend", pytest.param("pto", marks=pytest.mark.pto)]
-
-
-def _compile(program, target, execution_backend):
-    kernel = tilelang.compile(program, target=target, execution_backend=execution_backend, out_idx=-1)
-    assert kernel.execution_backend == execution_backend
-    if execution_backend == "pto":
-        from tilelang.jit.adapter.pto import PTOKernelAdapter
-
-        assert isinstance(kernel.adapter, PTOKernelAdapter)
-    else:
-        from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
-
-        assert isinstance(kernel.adapter, TVMFFIKernelAdapter)
-    return kernel
+from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
 
 
 def _injective(shape, dtype="float32", *, broadcast=False, cast=False):
@@ -72,9 +55,9 @@ def test_injective_producer_chain_has_no_gm_intermediate():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("transpose_rhs", [False, True])
-def test_transposed_output_buffer_uses_physical_coordinates(target, execution_backend, transpose_rhs):
+def test_transposed_output_buffer_uses_physical_coordinates(target, transpose_rhs):
     from torch_tilelang.layout import TIR_TRANSPOSE_ATTR
 
     # This explicit TIR contract requests a column-major logical output.
@@ -83,7 +66,7 @@ def test_transposed_output_buffer_uses_physical_coordinates(target, execution_ba
     func = _injective(shape).with_attr(TIR_TRANSPOSE_ATTR, transposed)
     program = schedule_elementwise(func)
     assert int(program.attrs["tl.graph_vector_width"]) == (4 if transpose_rhs else 1)
-    run = _compile(program, target, execution_backend)
+    run = compile_kernel(program, target)
     x = torch.arange(-25, 35, dtype=torch.float32, device="npu").view(5, 12).t()
     physical_y = torch.arange(60, dtype=torch.float32, device="npu").remainder(13).view(shape[::-1] if transpose_rhs else shape)
     y = physical_y.t() if transpose_rhs else physical_y
@@ -93,7 +76,7 @@ def test_transposed_output_buffer_uses_physical_coordinates(target, execution_ba
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_injective_schedule_source_codegen(dtype, target):
     scheduled = schedule_elementwise(_injective((7, 65), dtype, broadcast=True, cast=True))
     artifact = lower_for_source(scheduled, GraphConfig(target=target))
@@ -163,7 +146,7 @@ def _unary_intrinsic(dtype, operation):
 
 @pytest.mark.parametrize("operation", ["exp", "sqrt", "rsqrt"])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_injective_schedule_unary_intrinsic_codegen(dtype, operation, target):
     scheduled = schedule_elementwise(_unary_intrinsic(dtype, operation))
     artifact = lower_for_source(scheduled, GraphConfig(target=target))
@@ -203,7 +186,7 @@ def test_scalar_legalization_preserves_other_call_arguments_and_annotations():
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 def test_injective_schedule_vectorizes_aligned_gm_transfers(dtype, target):
     scheduled = schedule_elementwise(_injective((64, 128), dtype, broadcast=True))
     assert int(scheduled.attrs["tl.graph_vector_width"]) == 4
@@ -245,7 +228,7 @@ def test_injective_schedule_rejects_index_overflow_without_allocating(shape, con
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize(
     "shape,dtype,broadcast,cast",
     [
@@ -255,9 +238,9 @@ def test_injective_schedule_rejects_index_overflow_without_allocating(shape, con
         ((65536,), "bfloat16", False, False),
     ],
 )
-def test_injective_schedule_runtime(shape, dtype, broadcast, cast, target, execution_backend):
+def test_injective_schedule_runtime(shape, dtype, broadcast, cast, target):
     scheduled = schedule_elementwise(_injective(shape, dtype, broadcast=broadcast, cast=cast))
-    kernel = _compile(scheduled, target, execution_backend)
+    kernel = compile_kernel(scheduled, target)
     x = torch.randn(shape, device="npu", dtype=getattr(torch, dtype))
     y = torch.randn((shape[-1],) if broadcast else shape, device="npu", dtype=getattr(torch, dtype))
     expected = torch.relu(x + y)
@@ -269,10 +252,10 @@ def test_injective_schedule_runtime(shape, dtype, broadcast, cast, target, execu
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
-def test_injective_schedule_runtime_nan_and_infinity(dtype, target, execution_backend):
-    kernel = _compile(schedule_elementwise(_injective((7,), dtype)), target, execution_backend)
+def test_injective_schedule_runtime_nan_and_infinity(dtype, target):
+    kernel = compile_kernel(schedule_elementwise(_injective((7,), dtype)), target)
     x = torch.tensor([float("nan"), float("inf"), -float("inf"), -1.0, -0.0, 0.0, 1.0], device="npu", dtype=getattr(torch, dtype))
     y = torch.zeros_like(x)
     actual = kernel(x, y)
@@ -282,15 +265,15 @@ def test_injective_schedule_runtime_nan_and_infinity(dtype, target, execution_ba
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-def test_injective_schedule_runtime_low_precision_rounding(dtype, target, execution_backend):
+def test_injective_schedule_runtime_low_precision_rounding(dtype, target):
     x = te.placeholder((65,), dtype, name="x")
     y = te.placeholder((65,), dtype, name="y")
     summed = te.compute((65,), lambda i: x[i] + y[i], name="summed")
     output = te.compute((65,), lambda i: summed[i] - x[i], name="output")
     scheduled = schedule_elementwise(te.create_prim_func([x, y, output]).with_attr("global_symbol", "main"))
-    kernel = _compile(scheduled, target, execution_backend)
+    kernel = compile_kernel(scheduled, target)
     x_value = torch.ones((65,), device="npu", dtype=getattr(torch, dtype))
     y_value = torch.full_like(x_value, torch.finfo(getattr(torch, dtype)).eps / 2)
 
@@ -300,12 +283,12 @@ def test_injective_schedule_runtime_low_precision_rounding(dtype, target, execut
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @pytest.mark.parametrize("operation", ["exp", "sqrt", "rsqrt"])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
-def test_injective_schedule_runtime_unary_intrinsic(dtype, operation, target, execution_backend):
+def test_injective_schedule_runtime_unary_intrinsic(dtype, operation, target):
     scheduled = schedule_elementwise(_unary_intrinsic(dtype, operation))
-    kernel = _compile(scheduled, target, execution_backend)
+    kernel = compile_kernel(scheduled, target)
     value = torch.linspace(0.25, 2, 65, dtype=getattr(torch, dtype), device="npu")
     value[:6] = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), -1.0, float("nan")], dtype=value.dtype, device=value.device)
 
@@ -316,7 +299,7 @@ def test_injective_schedule_runtime_unary_intrinsic(dtype, operation, target, ex
     assert torch.equal(torch.signbit(actual)[zeros], torch.signbit(expected)[zeros])
 
 
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("value_copies", [1, 4])
 def test_grouped_decode_gate_broadcast_source(target, value_copies):
     # In a three-token verification step a different gate scales each of four

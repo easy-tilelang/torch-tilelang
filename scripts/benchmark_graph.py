@@ -8,7 +8,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from importlib.metadata import version
 import json
@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, make_backend
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
@@ -66,8 +67,7 @@ def summarize_measurements(result):
 
 
 def benchmark_transformer(args, device):
-    options = {"target": args.target} if args.target else {}
-    config = GraphConfig(partition_policy="ordered", strict=True, fusion="off", execution_backend=args.execution_backend, **options)
+    config = GraphConfig(target=args.target)
     with torch.no_grad():
         workload = transformer_workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
         compiled, graph = transformer_workloads.compile_and_validate(workload, config)
@@ -81,9 +81,6 @@ def benchmark_transformer(args, device):
             "device_name": torch.npu.get_device_name(device),
             "versions": {name: version(name) for name in ("torch", "torch-npu", "tilelang")},
             "target": config.target,
-            "execution_backend": config.execution_backend,
-            "partition_policy": config.partition_policy,
-            "fusion": config.fusion,
             "graph": graph,
         }
         if args.native_softmax_control:
@@ -125,12 +122,6 @@ def main():
         "--target",
         help="Compiler target (ascendc, pto or an Ascend JSON target). Overrides TILELANG_DEFAULT_TARGET.",
     )
-    parser.add_argument(
-        "--execution-backend",
-        default="auto",
-        choices=("auto", "tvm_ffi", "pto"),
-        help="Execution adapter; auto resolves to tvm_ffi for AscendC and pto for PTO",
-    )
     parser.add_argument("--default-tile", type=int)
     parser.add_argument("--candidate-tile", type=int)
     parser.add_argument("--repeats", type=int, default=3)
@@ -139,6 +130,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-dir", type=Path)
     args = parser.parse_args()
+    if args.target is None:
+        args.target = GraphConfig().target
     transformer = args.workload in ("ffn", "attention")
     if args.native_softmax_control and args.workload != "attention":
         parser.error("--native-softmax-control requires --workload attention")
@@ -171,11 +164,8 @@ def main():
             torch.randn(args.cols, device=device, dtype=dtype),
         ]
     mod = fx_to_relax(torch.fx.symbolic_trace(selected_model), inputs)
-    execution_options = {"execution_backend": args.execution_backend, "strict": True}
-    if args.target is not None:
-        execution_options["target"] = args.target
-    default_config = GraphConfig(tile_size=args.default_tile, **execution_options)
-    candidate_config = GraphConfig(tile_size=args.candidate_tile, **execution_options)
+    default_config = _ScheduleConfig(target=args.target, tile_size=args.default_tile)
+    candidate_config = replace(default_config, tile_size=args.candidate_tile)
     variants = {
         "A_default_unfused": build_runner(mod, default_config),
         "B_candidate_tile_unfused": build_runner(mod, candidate_config),
@@ -192,8 +182,13 @@ def main():
     compiled = torch.compile(selected_model, backend=recording_backend, fullgraph=True)
     with torch.no_grad():
         torch.testing.assert_close(compiled(*inputs), selected_model(*inputs))
-        if not reports or not any(partition.compiled for report in reports for partition in report.partitions):
-            raise RuntimeError("The Dynamo graph did not execute an Ascend kernel")
+        partitions = [partition for report in reports for partition in report.partitions]
+        target_backend = variants["A_default_unfused"].backend_context.module.name
+        if not partitions or any(
+            not p.compiled or p.kernel_count <= 0 or p.compiled_calls <= 0 or p.fallback_calls or p.target_backend != target_backend
+            for p in partitions
+        ):
+            raise RuntimeError(f"Expected the Dynamo graph to execute {target_backend} kernels without fallback")
         for runner in variants.values():
             validate_runner(runner, selected_model, inputs)
 
@@ -204,7 +199,6 @@ def main():
         "dtype": args.dtype,
         "device": str(device),
         "target": default_config.target,
-        "execution_backend": default_config.execution_backend,
         "seed": args.seed,
         "default_tile": args.default_tile,
         "candidate_tile": args.candidate_tile,
@@ -217,7 +211,7 @@ def main():
             ),
         },
         "torch_compile_correct": True,
-        "dynamo_partitions": [asdict(partition) for report in reports for partition in report.partitions],
+        "dynamo_partitions": [asdict(partition) for partition in partitions],
         "measurement": {
             "rounds": args.repeats,
             "warmup_ms": 10,

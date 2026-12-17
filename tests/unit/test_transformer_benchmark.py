@@ -1,6 +1,7 @@
 """Regression coverage for the representative transformer benchmark."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import sys
 from types import SimpleNamespace
@@ -26,9 +27,20 @@ def test_software_versions_distinguish_loaded_source_from_distribution(monkeypat
 
 @pytest.mark.parametrize("mismatch", [None, "ascendc/after", "pto/before"])
 def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, mismatch):
+    @dataclass
+    class HistoricalConfig:
+        target: str
+        partition_policy: str = "conservative"
+        strict: bool = False
+        fusion: str = "off"
+
     def prepare(source, target, workload, revision):
+        config, policy = revisions._worker_config(HistoricalConfig if revision == "before" else GraphConfig, target)
+        assert config.target == target
+        if revision == "before":
+            assert config.partition_policy == "ordered" and config.strict and config.fusion == "off"
         runtime = "other" if f"{target}/{revision}" == mismatch else "worker"
-        return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}
+        return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}, policy
 
     output = tmp_path / "result.json"
     monkeypatch.setattr(sys, "argv", ["benchmark", "--rounds", "3", "--output", str(output)])
@@ -46,7 +58,13 @@ def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, 
         assert not output.exists()
     else:
         revisions.main()
-        assert json.loads(output.read_text())["versions"] == {"tilelang": "installed", "tilelang_runtime": "worker"}
+        result = json.loads(output.read_text())
+        assert result["versions"] == {"tilelang": "installed", "tilelang_runtime": "worker"}
+        for backend in result["backends"].values():
+            assert backend["policies"] == {
+                "before": {"partition_policy": "ordered", "strict": True, "fusion": "off"},
+                "after": {"partition_policy": "ordered", "fusion": "auto"},
+            }
 
 
 @pytest.mark.parametrize("name", ["ffn", "attention"])
@@ -79,7 +97,7 @@ def test_operator_probe_receives_actual_intermediates_for_both_inputs(name):
 
 
 def _native_gelu_ffn_report():
-    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto"}
+    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "selected"}
     return GraphReport(
         partitions=[
             PartitionReport("input_projection", **calls, kernel_count=3, targets=("_operator.matmul", "_operator.add")),
@@ -91,55 +109,56 @@ def _native_gelu_ffn_report():
 
 def test_model_report_snapshots_checked_calls_before_timing():
     report = _native_gelu_ffn_report()
-    snapshot = transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
+    snapshot = transformer_workloads._snapshot_reports("ffn_native_gelu", [report], "pto")
     assert snapshot["kernel_count"] == 7
     assert snapshot["native_node_count"] == 1
     assert snapshot["native_targets"] == {"torch._C._nn.gelu": 1}
     assert snapshot["fallback_calls"] == 0
     assert snapshot["graphs"][0]["native_nodes"][0]["reason"] == report.native_nodes[0].reason
+    assert snapshot["graphs"][0]["partitions"][0]["execution_backend"] == report.partitions[0].execution_backend
     report.partitions[0].compiled_calls += 1
     assert snapshot["graphs"][0]["partitions"][0]["compiled_calls"] == 2
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("fallback_calls", 1), ("execution_backend", "tvm_ffi"), ("targets", ("_operator.add",)),
+    ("fallback_calls", 1), ("target_backend", "ascend"), ("kernel_count", 0), ("targets", ("_operator.add",)),
 ])
 def test_model_report_rejects_partial_matrix_multiply_execution(field, value):
     report = _native_gelu_ffn_report()
     setattr(report.partitions[1], field, value)
     with pytest.raises(RuntimeError):
-        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
+        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], "pto")
 
 
 def test_ffn_requires_both_projections_and_gelu_compiled_together():
     report = _native_gelu_ffn_report()
     with pytest.raises(RuntimeError):
-        transformer_workloads._snapshot_reports("ffn", [report], ("pto", "pto"))
+        transformer_workloads._snapshot_reports("ffn", [report], "pto")
     first, second = report.partitions
     first.targets += ("torch._C._nn.gelu",) + second.targets
     first.kernel_count += 1 + second.kernel_count
     report.partitions.remove(second)
     report.native_nodes.clear()
-    snapshot = transformer_workloads._snapshot_reports("ffn", [report], ("pto", "pto"))
+    snapshot = transformer_workloads._snapshot_reports("ffn", [report], "pto")
     assert snapshot["kernel_count"] == 8 and snapshot["partition_count"] == 1
     assert snapshot["native_node_count"] == snapshot["fallback_calls"] == 0
     with pytest.raises(RuntimeError):
-        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], ("pto", "pto"))
+        transformer_workloads._snapshot_reports("ffn_native_gelu", [report], "pto")
 
 
 @pytest.mark.parametrize("kernel_count", [8, 14], ids=["single-kernel-softmax", "decomposed-softmax"])
 def test_attention_accepts_complete_partition_across_softmax_revisions(kernel_count):
     report = GraphReport(partitions=[PartitionReport(
-        "attention", compiled=True, compiled_calls=2, target_backend="pto", execution_backend="pto", kernel_count=kernel_count,
+        "attention", compiled=True, compiled_calls=2, target_backend="pto", kernel_count=kernel_count,
         targets=("torch.bmm", "_operator.mul", "torch.softmax", "torch.bmm"),
     )])
-    result = transformer_workloads._snapshot_reports("attention", [report], ("pto", "pto"))
+    result = transformer_workloads._snapshot_reports("attention", [report], "pto")
     assert result["kernel_count"] == kernel_count and result["native_node_count"] == 0
 
 
 @pytest.mark.parametrize("fault", ["native_scale", "missing_scale", "split_partition", "extra_native"])
 def test_attention_rejects_partial_partition(fault):
-    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto", "kernel_count": 2}
+    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "kernel_count": 2}
     scores = ("torch.bmm",) if fault in ("native_scale", "missing_scale") else ("torch.bmm", "_operator.mul")
     context = ("torch.softmax", "torch.bmm")
     if fault in ("native_scale", "split_partition"):
@@ -148,12 +167,12 @@ def test_attention_rejects_partial_partition(fault):
         parts = [PartitionReport("attention", **calls, targets=scores + context)]
     native = [NativeNodeReport("scale", "_operator.mul", "native operator")] if fault in ("native_scale", "extra_native") else []
     with pytest.raises(RuntimeError, match="in one compiled partition"):
-        transformer_workloads._snapshot_reports("attention", [GraphReport(partitions=parts, native_nodes=native)], ("pto", "pto"))
+        transformer_workloads._snapshot_reports("attention", [GraphReport(partitions=parts, native_nodes=native)], "pto")
 
 
 @pytest.mark.parametrize("fault", [None, "missing_bmm", "extra_native", "no_partitions"])
 def test_attention_control_compiles_both_bmms_with_only_native_softmax(fault):
-    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto", "execution_backend": "pto"}
+    calls = {"compiled": True, "compiled_calls": 2, "target_backend": "pto"}
     report = GraphReport(
         partitions=[
             PartitionReport("scores", **calls, kernel_count=3, targets=("torch.bmm", "_operator.mul")),
@@ -169,9 +188,9 @@ def test_attention_control_compiles_both_bmms_with_only_native_softmax(fault):
         report.partitions.clear()
     if fault:
         with pytest.raises(RuntimeError):
-            transformer_workloads._snapshot_reports("attention_control", [report], ("pto", "pto"))
+            transformer_workloads._snapshot_reports("attention_control", [report], "pto")
     else:
-        result = transformer_workloads._snapshot_reports("attention_control", [report], ("pto", "pto"))
+        result = transformer_workloads._snapshot_reports("attention_control", [report], "pto")
         assert result["kernel_count"] == 5 and result["fallback_calls"] == 0
         assert result["native_targets"] == {"aten._softmax.default": 1}
 

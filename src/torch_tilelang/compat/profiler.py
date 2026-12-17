@@ -2,47 +2,14 @@
 
 import logging
 import math
-import os
 from threading import Lock
 from typing import NamedTuple
 
-from tilelang.profiler import do_bench
-
 from ..errors import MeasurementUnavailableError
-
-try:
-    from tilelang.profiler.errors import ProfileUnavailableError
-except ModuleNotFoundError as error:
-    if error.name != "tilelang.profiler.errors":
-        raise
-    ProfileUnavailableError = None
-
-_UNAVAILABLE_ERRORS = (ProfileUnavailableError,) if ProfileUnavailableError is not None else ()
-
 
 logger = logging.getLogger(__name__)
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
-
-
-def measure(runner, inputs, device, backend: str) -> float:
-    """Use TileLang timing and translate only its typed unavailable result."""
-    if backend == "msprof" and ProfileUnavailableError is None:
-        raise MeasurementUnavailableError(
-            "msprof is unavailable with this TileLang build: typed profile errors are unsupported; use event timing"
-        )
-    try:
-        return do_bench(
-            lambda: runner(*inputs),
-            device=device,
-            backend=backend,
-            warmup=10,
-            rep=30,
-            early_stop_baseline=None,
-            return_mode="median",
-        )
-    except _UNAVAILABLE_ERRORS as error:
-        raise MeasurementUnavailableError(str(error)) from error
 
 
 def _round_order(count, index):
@@ -100,10 +67,6 @@ def _samples(kernels, counts, repeats, batches):
                     total += duration
             samples[version].append(total / (1_000_000 * batches))
     return tuple(map(tuple, samples))
-
-
-def measure_kernel_pair(baseline, candidate, inputs, device, repeats):
-    return measure_kernel_plans((baseline, candidate), inputs, device, repeats)
 
 
 class _MonitorBusy(MeasurementUnavailableError):
@@ -171,9 +134,8 @@ def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
     """Collect comparable device times for all plans in one hardware capture."""
     import torch
 
-    mode = os.environ.get("TORCH_TILELANG_KERNEL_TIMER", "auto")
-    if mode not in ("auto", "mspti", "trace"):
-        raise ValueError("TORCH_TILELANG_KERNEL_TIMER must be auto, mspti or trace")
+    if device is None or device.type != "npu":
+        raise MeasurementUnavailableError("NPU measurement unavailable")
     counts = tuple(runner.kernel_count for runner in runners)
 
     def run(batches):
@@ -188,17 +150,14 @@ def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
             for runner in runners:
                 runner(*inputs)
         torch.npu.synchronize()
-        if mode != "trace":
-            try:
-                if accept_short is not None:
-                    pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)
-                    if accept_short(pilot):
-                        return pilot
-                return _measure_mspti(lambda: run(64), counts, repeats, 64)
-            except _MonitorBusy:
-                raise
-            except MeasurementUnavailableError as error:
-                if mode == "mspti":
-                    raise
-                logger.debug("Using NPU trace fallback: %s", error)
+        try:
+            if accept_short is not None:
+                pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)
+                if accept_short(pilot):
+                    return pilot
+            return _measure_mspti(lambda: run(64), counts, repeats, 64)
+        except _MonitorBusy:
+            raise
+        except MeasurementUnavailableError as error:
+            logger.debug("Using NPU trace fallback: %s", error)
         return _measure_trace(lambda: run(64), counts, repeats, 64)

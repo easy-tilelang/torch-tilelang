@@ -6,19 +6,18 @@ from tilelang import tvm
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend
-from torch_tilelang import GraphConfig, fx_to_relax
+from torch_tilelang import fx_to_relax
 
 
-def _plan(monkeypatch, fn, shapes, dtype, policy):
+def _plan(monkeypatch, fn, shapes, dtype):
     inputs = tuple(torch.empty(shape, device="meta", dtype=dtype) for shape in shapes)
     gm = torch.fx.symbolic_trace(fn)
     FakeTensorProp(gm).propagate(*inputs)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, inputs)
+    run = _cpu_backend(monkeypatch)(gm, inputs)
     return gm, inputs, run.graph_report
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch, policy):
+def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch):
     get_global_func = tvm.get_global_func
 
     def without_padding(name, *args, **kwargs):
@@ -27,11 +26,10 @@ def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch,
         return get_global_func(name, *args, **kwargs)
 
     monkeypatch.setattr(tvm, "get_global_func", without_padding)
-    _, _, report = _plan(monkeypatch, lambda a, b: a @ b, ((3, 257), (257, 1)), torch.float32, policy)
+    _, _, report = _plan(monkeypatch, lambda a, b: a @ b, ((3, 257), (257, 1)), torch.float32)
     assert len(report.partitions) == 1
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("fn,shapes", [
     pytest.param(lambda a, b: torch.mm(a, b), ((2, 2**29), (2**29, 2)), id="left"),
     pytest.param(lambda a, b: torch.mm(mat2=b, input=a), ((2, 2), (2, 2**29)), id="right"),
@@ -40,12 +38,11 @@ def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch,
     pytest.param(lambda z, a, b: torch.addmm(mat2=b, input=z, mat1=a), ((2,), (2, 2**29), (2**29, 2)), id="addmm"),
     pytest.param(lambda z, a, b: torch.addmm(z, a, b, beta=0), ((1,), (1, 1), (1, 2**29)), id="addmm-one"),
 ])
-def test_gemm_dma_rejects_fp32_row_before_compilation(monkeypatch, policy, fn, shapes):
-    _, _, report = _plan(monkeypatch, fn, shapes, torch.float32, policy)
+def test_gemm_dma_rejects_fp32_row_before_compilation(monkeypatch, fn, shapes):
+    _, _, report = _plan(monkeypatch, fn, shapes, torch.float32)
     assert not report.partitions
-    if policy == "ordered":
-        (native,) = report.native_nodes
-        assert "row stride" in native.reason
+    (native,) = report.native_nodes
+    assert "row stride" in native.reason
 
 
 @pytest.mark.parametrize("wide_k", [True, False])
@@ -62,25 +59,55 @@ def test_gemm_dma_transposed_rhs_uses_physical_width(monkeypatch, batched, wide_
             return torch.nn.functional.linear(a, weight=b)
 
         shapes = ((2, k), (n, k))
-    _, _, report = _plan(monkeypatch, model, shapes, torch.float32, "ordered")
+    _, _, report = _plan(monkeypatch, model, shapes, torch.float32)
     assert len(report.partitions) == int(not wide_k)
     if wide_k:
         (native,) = report.native_nodes
         assert "row stride" in native.reason
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_gemm_dma_overflow_keeps_neighboring_region(monkeypatch, policy):
+def test_gemm_dma_overflow_keeps_neighboring_region(monkeypatch):
     def model(x, w):
         return torch.relu(x) @ w
 
-    _, _, report = _plan(monkeypatch, model, ((2, 2), (2, 2**29)), torch.float32, policy)
+    _, _, report = _plan(monkeypatch, model, ((2, 2), (2, 2**29)), torch.float32)
     (part,) = report.partitions
     assert not report.fallback_reason
-    if policy == "ordered":
-        assert part.node_names == ("relu",)
-        (native,) = report.native_nodes
-        assert "row stride" in native.reason
+    assert part.node_names == ("relu",)
+    (native,) = report.native_nodes
+    assert "row stride" in native.reason
+
+
+@pytest.mark.parametrize("fn,shapes,reason", [
+    pytest.param(lambda c, a, b: torch.addmm(c.relu(), a, b), ((1,), (1, 2**29), (2**29, 1)), "row stride", id="addmm-input"),
+    pytest.param(lambda c, a, b: torch.addmm(c.clone(), a, b).relu(), ((1,), (1, 1), (1, 2**29)), "row stride", id="addmm-bias"),
+    pytest.param(lambda c, a, b: torch.addmm(c, a.clone(), b).relu(), ((1,), (1, 2**29), (2**29, 1)), "row stride", id="implied-k"),
+    pytest.param(lambda c, a, b: torch.addmm(c.clone(), a, b).relu(), ((1,), (2**16, 1), (1, 2**15)), "element limit", id="product"),
+    pytest.param(lambda a, b: a.clone().mm(b).relu(), ((1, 2), (2, 2**29)), "row stride", id="right"),
+    pytest.param(lambda a, b: a.mm(b.clone()).relu(), ((1, 2**29), (2**29, 1)), "row stride", id="left"),
+    pytest.param(lambda a, b: a.bmm(b.clone()).relu(), ((2, 2**20, 2**10), (2, 2**10, 1)), "element limit", id="batch"),
+    pytest.param(lambda c, a, b: torch.nn.functional.linear(a, b, c.clone()).relu(),
+                 ((1,), (1, 2**29), (1, 2**29)), "row stride", id="linear-bias"),
+    pytest.param(lambda a, b: torch.nn.functional.linear(a, b.clone()).relu(),
+                 ((1, 1, 2**29), (1, 2**29)), "row stride", id="linear-weight"),
+])
+def test_partial_signatures_reject_known_matrix_limits(monkeypatch, fn, shapes, reason):
+    args = tuple(torch.empty(shape, device="meta") for shape in shapes)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), args)
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",)
+    assert any(reason in node.reason for node in run.graph_report.native_nodes)
+
+
+@pytest.mark.parametrize("dtype,may_compile", [(torch.float16, False), (torch.float32, True)])
+def test_unknown_linear_bias_defers_only_possible_nt_layout(monkeypatch, dtype, may_compile):
+    n = 2**31 // dtype.itemsize
+    args = tuple(torch.empty(shape, device="meta", dtype=dtype) for shape in ((1, 1), (n, 1), (n,)))
+    gm = torch.fx.symbolic_trace(lambda a, w, b: torch.nn.functional.linear(a, w, b.clone()))
+    report = _cpu_backend(monkeypatch)(gm, args).graph_report
+    assert bool(report.partitions) == may_compile
+    if not may_compile:
+        assert any("row stride" in node.reason for node in report.native_nodes)
 
 
 @pytest.mark.parametrize("dtype,bias_size,nt", [
@@ -99,7 +126,7 @@ def test_gemm_dma_linear_tracks_weight_materialization(monkeypatch, dtype, bias_
         def model(x, w, bias):
             return torch.nn.functional.linear(x, w, bias)
 
-    gm, inputs, report = _plan(monkeypatch, model, shapes, dtype, "ordered")
+    gm, inputs, report = _plan(monkeypatch, model, shapes, dtype)
     names = {s.name_hint for s in fx_to_relax(gm, inputs).functions}
     assert ("linear_nt" in names) == nt
     assert bool(report.partitions) == nt
@@ -116,11 +143,14 @@ def test_gemm_dma_singleton_k_matches_lowering(monkeypatch, dtype, batched):
     batch = (1,) if batched else ()
     fn = (lambda a, b: torch.bmm(a, b)) if batched else (lambda a, b: a @ b)
     shapes = ((*batch, 1, 1), (*batch, 1, n))
-    gm, inputs, report = _plan(monkeypatch, fn, shapes, dtype, "ordered")
+    gm, inputs, report = _plan(monkeypatch, fn, shapes, dtype)
     names = {s.name_hint for s in fx_to_relax(gm, inputs).functions}
     multiply = batched or dtype == torch.float16
     assert ("multiply" in names) == multiply
     assert bool(report.partitions) == multiply
+    # The right operand alone proves the contraction is a single product.
+    partial = torch.fx.symbolic_trace(lambda a, b: fn(a.clone(), b))
+    assert bool(_cpu_backend(monkeypatch)(partial, inputs).graph_report.partitions) == multiply
     if not multiply:
         (native,) = report.native_nodes
         assert "row stride" in native.reason

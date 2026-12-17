@@ -5,7 +5,7 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend
-from torch_tilelang import GraphConfig, UnsupportedGraphError, fx_to_relax
+from torch_tilelang import UnsupportedGraphError, fx_to_relax
 
 
 @pytest.mark.parametrize("op", ["sum", "mean", "amax"])
@@ -22,17 +22,16 @@ def test_reduction_argument_shapes(op, method, kwargs):
     assert tuple(map(int, info.shape.values)) == reduce(x).shape
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("fn", [
     lambda x: x - x.mean(axis=-1, keepdims=True),
     lambda x: x / x.sum(-1, keepdims=True),
     lambda x: x - torch.amax(x, dim=1, keepdims=True),
 ])
-def test_broadcast_after_reduction_on_later_calls(monkeypatch, policy, fn):
+def test_broadcast_after_reduction_on_later_calls(monkeypatch, fn):
     x = torch.ones(4, 4)
     gm = torch.fx.symbolic_trace(fn)
     FakeTensorProp(gm).propagate(x)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy, strict=True))(gm, (x,))
+    run = _cpu_backend(monkeypatch)(gm, (x,))
     for value in (x, torch.arange(16.0).view_as(x)):
         torch.testing.assert_close(run(value), fn(value))
     (partition,) = run.graph_report.partitions

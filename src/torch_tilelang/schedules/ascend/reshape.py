@@ -12,6 +12,7 @@ import math
 
 from tvm import tirx, topi
 
+from ...config import schedule_limits
 from ...ops.matching import matches_te
 from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
 
@@ -39,11 +40,7 @@ def try_schedule_reshape(func: tirx.PrimFunc, config=None):
     if not matches_te(func, lambda x: topi.reshape(x, output.shape)):
         return None
 
-    tile_size = int(getattr(config, "tile_size", 1024))
-    threads = int(getattr(config, "threads", 128))
-    num_cores = int(getattr(config, "num_cores", 32))
-    if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
+    tile_size, threads, num_cores = schedule_limits(config)
 
     size = math.prod(out_shape)
     num_tiles = (size + tile_size - 1) // tile_size

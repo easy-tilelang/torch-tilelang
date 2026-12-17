@@ -85,7 +85,7 @@ def test_mixed_axis_aliases_split_normalization_groups(shape, dims, monkeypatch)
     FakeTensorProp(gm).propagate(x)
     rules = [rule for rule in candidates.REWRITES if rule.applicable(tuple(gm.graph.nodes))]
     monkeypatch.setattr(candidates, "build_runner", lambda mod, *args, **kwargs: mod)
-    candidate, labels = candidates._compile_plan(gm, [x], GraphConfig(), rules, [])
+    candidate, labels = candidates._compile_plan(gm, [x], GraphConfig(), rules)
     assert labels == ("alternating_normalization(2)",) * 2
     for mod in (direct, candidate):
         assert kernel_count(mod) == 2

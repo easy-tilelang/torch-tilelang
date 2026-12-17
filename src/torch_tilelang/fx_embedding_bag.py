@@ -95,17 +95,19 @@ class EmbeddingBagSpec:
         return cls(*operands, *flags)
 
     def validate_tensors(self, indices, weight, offsets):
-        """Accept Torch examples or Relax tensor struct info, without reading device data."""
+        """Check each known tensor role without reading device data."""
         for operand in (indices, offsets):
+            if operand is None:
+                continue
             if operand.ndim != 1 or str(operand.dtype).removeprefix("torch.") not in INDEX_DTYPES:
                 raise UnsupportedGraphError("embedding_bag requires flat int32/int64 indices and offsets")
-        if weight.ndim != 2 or str(weight.dtype).removeprefix("torch.") not in FLOAT_DTYPES:
+            if isinstance(operand.shape[0], torch.SymInt):
+                raise UnsupportedGraphError("embedding_bag requires static index and offset lengths")
+        if weight is not None and (weight.ndim != 2 or str(weight.dtype).removeprefix("torch.") not in FLOAT_DTYPES):
             raise UnsupportedGraphError("embedding_bag requires a 2-D floating point table")
         # Both the TE reduction and the scheduled serial loop use an int32 length.
-        total, count = indices.shape[0], offsets.shape[0]
-        if isinstance(total, torch.SymInt) or isinstance(count, torch.SymInt):
-            raise UnsupportedGraphError("embedding_bag requires static index and offset lengths")
-        if not 0 < int(total) <= 2**31 - 1 or int(count) <= int(self.include_last_offset):
+        if ((indices is not None and not 0 < int(indices.shape[0]) <= 2**31 - 1)
+                or (offsets is not None and int(offsets.shape[0]) <= int(self.include_last_offset))):
             raise UnsupportedGraphError("embedding_bag requires at least one bag and 1..INT32_MAX indices")
 
 

@@ -2,7 +2,7 @@
 
 > 文档性质：安装与部署说明（开发者版）
 > 适用对象：需要在 Ascend NPU 环境使用 `torch.compile(backend="tilelang")` 的开发者
-> 支持后端：AscendC（TVM-FFI，默认）、PTO
+> 支持 AscendC（默认）和 PTO 两种编译目标
 
 本文说明如何在本仓库中安装 `torch-tilelang`、验证 Dynamo 后端注册，以及排查常见安装问题。
 
@@ -46,8 +46,10 @@ from tilelang import tvm
 print("tilelang:", tilelang.__version__, tilelang.__file__)
 print("Target kinds:", tvm.target.Target.list_kinds())
 print("TargetIsAscend:", tvm.get_global_func("tl.TargetIsAscend", allow_missing=True) is not None)
-print("ascend codegen:", tvm.get_global_func("target.build.tilelang_ascend", allow_missing=True) is not None)
-print("pto codegen:", tvm.get_global_func("target.build.tilelang_pto_without_compile", allow_missing=True) is not None)
+for module in ("ascend", "pto"):
+    for suffix in ("", "_without_compile"):
+        name = f"target.build.tilelang_{module}{suffix}"
+        print(name, tvm.get_global_func(name, allow_missing=True) is not None)
 PY
 ```
 
@@ -55,11 +57,14 @@ PY
 
 ```bash
 which bisheng
-which ptoas      # 仅 PTO 后端需要
-python -c "import ptodsl"   # 仅 PTO 后端需要
+
+# 使用 PTO 目标时额外检查工具链和 TileLang 的 Python 依赖
+which ptoas
+python -c "import ptodsl; print(ptodsl.__file__)"
+python -c "import tilelang.contrib.ptodsl"
 ```
 
-输出应包含 target kind `ascend`，且 `TargetIsAscend` 和所选后端的 codegen 均为 `True`。如果不满足，先根据打印的 `tilelang.__file__` 确认加载位置，再安装或重建带 Ascend 支持的 TileLang。[后端解析](../src/torch_tilelang/compat/tilelang.py)
+输出应包含 target kind `ascend`，且 `TargetIsAscend` 和[当前编译路径所需的代码生成函数](ascend-walkthrough.zh.md#compile-targets) 均为 `True`。其他路径的函数可以缺失。如果检查失败，先根据打印的 `tilelang.__file__` 确认加载位置，再安装或重建带 Ascend 支持的 TileLang。[目标解析](../src/torch_tilelang/compat/tilelang.py)
 
 ---
 
@@ -184,7 +189,7 @@ TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/test_tor
 # 验证显式 PTO，并指定 dtype 和随机种子
 python -m pytest -q -ra examples/ascend/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
 
-# 验证编译分区、实际内核数和适配器（AscendC 与 PTO）
+# 分别验证 AscendC 和 PTO 目标下的编译分区、内核数和执行报告
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
 ```
 
@@ -196,22 +201,21 @@ python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_as
 
 ## 5. 后端选择
 
+选择编译目标只需指定 `target`。TileLang 根据该目标自动选择执行适配器。
+
 | 目标 | 配置 |
 | --- | --- |
 | AscendC（默认） | 保持 `TILELANG_DEFAULT_TARGET` 未设置，或显式传 `options={"target": "ascendc"}` |
 | PTO | `options={"target": "pto"}` 或 `TILELANG_DEFAULT_TARGET=pto` |
 
-- 显式 `target` 优先于 `TILELANG_DEFAULT_TARGET`；
-- 默认 target 为 `{"kind": "ascend", "mcpu": "dav-3510"}`；
-- AscendC 使用 codegen `target.build.tilelang_ascend` + `tvm_ffi` 适配；
-- PTO 使用 codegen `target.build.tilelang_pto_without_compile` + `pto` 适配。
+显式 `target` 优先于 `TILELANG_DEFAULT_TARGET`，默认目标为 `{"kind": "ascend", "mcpu": "dav-3510"}`。图后端在编译前检查目标和相应的代码生成能力。要查看 TileLang 实际选择的执行适配器，可读取[分区报告](ascend-walkthrough.zh.md#partition-report)。
 
 ```python
 import torch
 
 x = torch.tensor([-1., 2.], device="npu:0")
 compiled = torch.compile(torch.relu, backend="tilelang", fullgraph=True,
-                         options={"target": "pto", "strict": True})
+                         options={"target": "pto"})
 torch.testing.assert_close(compiled(x), torch.relu(x))
 ```
 
@@ -279,27 +283,19 @@ python -m pip install --no-deps -e .
 
 ### 6.5 `... requires native codegen ...`
 
-说明缺少对应 target 的 codegen：
-
-- AscendC：`target.build.tilelang_ascend`
-- PTO：`target.build.tilelang_pto_without_compile`
-
-需使用支持该后端并开启 `USE_ASCEND=ON` 的 TileLang 构建。
+错误信息会指出当前编译目标和路径需要的注册函数。用[环境自检](#2-环境自检)核对该函数和 TileLang 加载路径。若函数缺失，请安装支持该目标并开启 `USE_ASCEND=ON` 的 TileLang 构建。只生成源码时，框架检查带 `_without_compile` 后缀的入口。执行内核时，入口取决于 TileLang 声明的[设备编译能力](ascend-walkthrough.zh.md#compile-targets)。
 
 ### 6.6 PTO 相关失败
 
-PTO 执行额外要求：
+使用 `target="pto"` 时，先按[环境自检](#2-环境自检)确认 PTO 代码生成函数已注册，`ptoas` 和匹配的 Bisheng 编译器可用。
 
-- `PTODSL` 可导入；
-- `ptoas` 可用；
-- 匹配的 Bisheng 编译器。
+即使 `import ptodsl` 成功，TileLang 依赖的子模块仍可能缺失。若 `import tilelang.contrib.ptodsl` 报错，例如找不到 `ptodsl._allreduce`，请核对当前解释器加载的 `ptodsl.__file__` 和 `tilelang.__file__`，确认 CANN 环境和 PTODSL 版本与该 TileLang 构建匹配。
 
-缓存复用相关问题见 `tests/ascend/test_pto_cache.py`。
+缓存复用相关问题见[跨进程测试](../tests/ascend/test_pto_cache.py)。
 
-### 6.7 融合计时的已知问题
+### 6.7 融合计时不可用
 
-- **NPU 冷缓存计时。** 较早的 Ascend 950PR 环境（x86 驱动 25.7.rc1、CANN 9.3.0）曾在 `fusion="profile"` 的 event 计时阶段返回 `aclrtDeviceL2CacheFlush failed: 207000`。实际处理取决于所安装的 TileLang 如何上报该错误。当它抛出 `ProfileUnavailableError` 时，融合选择器记录 `measurement unavailable` 并使用已编译的未融合版本。普通运行时错误继续抛出。默认 `fusion="off"` 会跳过候选计时。[计时适配](../src/torch_tilelang/compat/profiler.py) · [融合选择](../src/torch_tilelang/fusion.py)
-- **可选的 msprof 计时。** 当已安装的 TileLang 缺少 `tilelang.profiler.errors.ProfileUnavailableError` 时，选择 `benchmark_backend="msprof"` 会让融合选择器记录 `measurement unavailable` 并沿用已编译的未融合版本。CPU 测试会跳过依赖该异常类型的用例，另有兼容测试验证这个行为。
+在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。若采集器已被占用、设备记录不完整或无法确认内核顺序，框架保留已校验的方案。排查时先关闭同一进程中的其他采集任务。内核执行和设备同步错误会直接抛出。
 
 用当前环境分别验证两种目标的融合选择和 profiler 异常适配。
 

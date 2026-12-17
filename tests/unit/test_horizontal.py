@@ -1,11 +1,13 @@
 """Operator-independent grouping and measured rewrite selection."""
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from torch_tilelang import GraphConfig, candidates
+from torch_tilelang.config import _ScheduleConfig
+from torch_tilelang import GraphConfig, autotune, candidates
 from torch_tilelang.fusion import FusionDecision, SelectedRunner
 from torch_tilelang.horizontal import HorizontalGroups, HorizontalRule, core_ranges, vector_core_budget
 
@@ -75,18 +77,18 @@ def test_composition_failure_retries_against_best_runner(monkeypatch, failure):
     initial = SelectedRunner("initial", FusionDecision(False, "base"))
     comparisons = []
 
-    def lower(gm, args, matrix_matmul_only, **options):
+    def lower(gm, args, **options):
         if len(options) == 2 and failure == "compile":
             raise ValueError("unsupported composition")
         return tuple(options)
 
-    def select(base, candidate, args, config, reference):
+    def select(base, candidate, args, reference):
         assert reference is gm
         comparisons.append((base, candidate))
         accept = candidate == "left"
         return SelectedRunner(candidate if accept else base, FusionDecision(accept, "measured"))
 
-    monkeypatch.setattr(candidates, "fx_to_relax", lower)
+    monkeypatch.setattr(candidates, "import_partition", lower)
     monkeypatch.setattr(candidates, "linear_relu_candidate", lambda _: None)
     monkeypatch.setattr(candidates, "_applied", lambda mod, plan: mod)
     monkeypatch.setattr(candidates, "build_runner", lambda mod, _, **kw: "+".join(mod))
@@ -113,7 +115,8 @@ def test_equal_kernel_count_is_measured_and_device_errors_propagate(monkeypatch)
     def select(*args, **kwargs):
         raise RuntimeError("device fault")
 
-    monkeypatch.setattr(candidates, "select_fusion", select)
+    monkeypatch.setattr(autotune, "validate_runner", lambda *_: None)
+    monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     with pytest.raises(RuntimeError, match="device fault"):
         candidates.profile_rewrites(gm, initial, args, GraphConfig())
 
@@ -152,15 +155,18 @@ def test_compile_pressure_reduces_actual_group_width(monkeypatch):
         attempted.append(sizes)
         if len(attempted) == 1:
             raise ValueError("resource exhaustion")
-        return "smaller"
+        return SimpleNamespace(kernel_count=len(sizes), sizes=sizes)
 
     monkeypatch.setattr(candidates, "build_runner", build)
-    attempts = []
-    runner, labels = candidates._compile_plan(gm, args, GraphConfig(), candidates.REWRITES[:1], attempts)
-    assert runner == "smaller"
-    assert attempted == [("grouped_embedding_bag(5)",), ("grouped_embedding_bag(3)", "grouped_embedding_bag(2)")]
-    assert labels == attempted[-1]
-    assert "resource exhaustion" in attempts[0] and "retry width 3" in attempts[0]
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", "")
+    monkeypatch.setattr(autotune, "_cache", OrderedDict())
+    monkeypatch.setattr(autotune, "validate_runner", lambda *_: None)
+    monkeypatch.setattr(autotune, "measure_kernel_plans", lambda runners, *_: [(10,) * 3] + [(7,) * 3] * (len(runners) - 1))
+    initial = SelectedRunner("base", FusionDecision(False, "baseline"))
+    result = candidates.profile_rewrites(gm, initial, args, GraphConfig())
+    assert result.runner.sizes == ("grouped_embedding_bag(3)", "grouped_embedding_bag(2)")
+    assert attempted[0] == ("grouped_embedding_bag(5)",)
+    assert "resource exhaustion" in result.fusion_decision.reason
 
 
 @pytest.mark.parametrize("columns,lanes", [(2, 1), (4, 4)])
@@ -174,8 +180,8 @@ def test_device_limit_only_changes_grouped_functions(monkeypatch, columns, lanes
 
     args = (torch.arange(4), torch.arange(4), torch.randn(4, columns), torch.randn(4, columns))
     monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 2)
-    config = GraphConfig(num_cores=32)
-    plan, _ = candidates._compile_plan(torch.fx.symbolic_trace(model), args, config, candidates.REWRITES[:1], [], defer=True)
+    config = _ScheduleConfig(num_cores=32)
+    plan, _ = candidates._compile_plan(torch.fx.symbolic_trace(model), args, config, candidates.REWRITES[:1])
     assert plan.config == config
     assert plan.default == candidates.Schedule(2, 2, config.threads, lanes)
     grouped = plan.mod["grouped_embedding_bag"]

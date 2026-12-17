@@ -19,6 +19,7 @@ import math
 
 from tvm import tirx
 
+from ...config import _ScheduleConfig, schedule_limits
 from ...horizontal import core_ranges
 from ...ops.embedding_bag import bag_end, match_embedding_bag, match_grouped_bags
 from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
@@ -32,11 +33,7 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     indices, offsets, weight, output = buffers
     batch, dim = map(int, output.shape)
 
-    tile_size = int(getattr(config, "tile_size", 1024))
-    threads = int(getattr(config, "threads", 128))
-    num_cores = int(getattr(config, "num_cores", 32))
-    if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
+    tile_size, threads, num_cores = schedule_limits(config)
 
     size = batch * dim
     num_tiles = (size + tile_size - 1) // tile_size
@@ -126,12 +123,9 @@ def try_schedule_grouped_bags(func, config):
         return None
     count = int(func.attrs["tl.bag_group"])
     inputs, outputs = buffers[:-count], buffers[-count:]
-    threads = int(getattr(config, "threads", 128))
-    cores = int(getattr(config, "num_cores", 32))
-    if cores < 1 or not 0 < threads <= 1024:
-        raise ValueError("Grouped bags need positive num_cores and 1..1024 threads")
+    _, threads, cores = schedule_limits(config)
     core = tirx.Var("core", "int32")
-    requested = getattr(config, "vector_width", 0)
+    requested = getattr(config, "vector_width", _ScheduleConfig.vector_width)
     widths = [_lanes(b, requested) for b in outputs]
     sizes = [math.prod(map(int, b.shape)) // lanes for b, lanes in zip(outputs, widths)]
     ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)

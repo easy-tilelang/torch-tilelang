@@ -14,7 +14,7 @@ from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
 
 
 def _compiler(func, config):
-    assert config.diagnostics is False and not config.diagnostics_label
+    assert config.debug is False
     kernel = _cpu_kernel_compiler(func, config)
     kernel.prim_func = named_primfunc(func, config)
     return kernel
@@ -25,9 +25,8 @@ def _load(run):
     return path.parent, json.loads(path.with_name("report.json").read_text())
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy):
-    config = GraphConfig(diagnostics=str(tmp_path), partition_policy=policy)
+def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
+    config = GraphConfig(debug=str(tmp_path))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))))
     x = torch.randn(4)
     FakeTensorProp(gm).propagate(x)
@@ -37,6 +36,10 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy)
         x = torch.randn(size)
         torch.testing.assert_close(run(x), gm(x))
     root, data = _load(run)
+    assert data["config"]["target"]
+    assert data["device_summary"]["total"] is None
+    assert all("unavailable" in row["reason"] for row in data["device_summary"]["partitions"].values())
+    assert "execution_backend" not in data["config"]
     assert len(data["partitions"]) == 2
     assert data["native_nodes"][0]["name"] == "sin" and data["native_nodes"][0]["reason"]
     calls = []
@@ -53,8 +56,7 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch, policy)
     assert "&lt;script&gt;bad()" in html and "<script>bad()" not in html
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkeypatch, policy):
+def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkeypatch):
     def project(x, weight):
         out = torch.nn.functional.linear(x, weight)
         return out, out.view(-1)
@@ -69,7 +71,7 @@ def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkey
     args = torch.randn(2, 3, 7), torch.randn(5, 7)
     gm = torch.fx.symbolic_trace(project)
     FakeTensorProp(gm).propagate(*args)
-    config = GraphConfig(partition_policy=policy, diagnostics=str(tmp_path), strict=True)
+    config = GraphConfig(debug=str(tmp_path))
     run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
     with torch.no_grad():
         out, flat = run(*args)
@@ -97,34 +99,33 @@ def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir()) and run.graph_report.diagnostics_path is None
     file = tmp_path / "file"
     file.touch()
-    config = GraphConfig(diagnostics=str(file))
+    config = GraphConfig(debug=str(file))
     run = _cpu_backend(monkeypatch, config=config)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
 
 
 def test_diagnostic_fallback_and_new_graph(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-
-    def reject(*args):
-        raise UnsupportedGraphError("unsupported layout")
-
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(diagnostics=True), compiler=reject)
-    x = torch.randn(5)
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
-    run = backend(gm, (x,))
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=True))
+    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    x = torch.arange(5)
+    # A partition planned for floating inputs can receive a different signature.
+    run = backend(gm, (x.float(),))
     torch.testing.assert_close(run(x), gm(x))
     root, report = _load(run)
     assert root.parent == tmp_path / "torch_tilelang_debug"
     version = next(iter(report["partitions"].values()))["versions"][0]
-    assert "unsupported layout" in version["events"][-1]["fallback"]
+    assert "int64" in version["events"][-1]["fallback"]
     assert not version["launches"]
-    other = backend(torch.fx.symbolic_trace(lambda x: torch.sin(x)), (x,))
+    other = backend(gm, (x,))
     root2, report2 = _load(other)
     assert root2 != root and report2["fallback_reason"]
+    native, = report2["native_nodes"]
+    assert "int64" in native["reason"]
 
 
 def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
-    from torch_tilelang import fusion
+    from torch_tilelang.compat import profiler
 
     def compiler(func, config):
         if not str(func.attrs["global_symbol"]).startswith("fused"):
@@ -136,13 +137,11 @@ def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
         kernel.prim_func = named_primfunc(func, config)
         return kernel
 
-    original = fusion.select_fusion
+    def measure(runners, args, device, repeats):
+        return [(runner.kernel_count * 0.001,) * repeats for runner in runners]
 
-    def select(*args, **kwargs):
-        return original(*args, **kwargs, benchmark=lambda runner, *_: runner.kernel_count)
-
-    monkeypatch.setattr(fusion, "select_fusion", select)
-    config = GraphConfig(diagnostics=str(tmp_path), fusion="profile", benchmark_backend="event")
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    config = GraphConfig(debug=str(tmp_path))
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y) * y)
     args = (torch.randn(8), torch.randn(8))
     run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
@@ -150,6 +149,10 @@ def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
     _, data = _load(run)
     version = next(iter(data["partitions"].values()))["versions"][0]
     assert version["strategy"] == "FuseOps + FuseTIR"
+    assert data["device_summary"]["total"] == dict(
+        baseline_kernels=3, selected_kernels=1, baseline_us=3.0, selected_us=1.0, speedup=3.0,
+    )
+    assert version["device"]["baseline_device_ms"] == [0.003] * 3
     assert not version["warnings"]
     assert version["launches"][0]["fx"] == ["add", "relu", "mul"]
 
@@ -158,7 +161,7 @@ def test_failure_preserves_attempted_primitive_and_exception(tmp_path, monkeypat
     def reject(func, cfg):
         raise UnsupportedGraphError("forced schedule failure")
 
-    config = GraphConfig(diagnostics=str(tmp_path), strict=True)
+    config = GraphConfig(debug=str(tmp_path))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     x = torch.randn(4)
     run = _cpu_backend(monkeypatch, config=config, compiler=reject)(gm, (x,))
@@ -178,7 +181,7 @@ def test_cache_key_is_independent_of_diagnostics():
     from torch_tilelang.autotune import LoweredPlan, Schedule, _key
 
     def key(setting):
-        cfg = GraphConfig(diagnostics=setting, diagnostics_label="custom" if setting else "")
+        cfg = GraphConfig(debug=setting)
         plan = LoweredPlan(tvm.IRModule(), cfg, Schedule(4, 32, 128, 4))
         return _key(plan, (torch.ones(3),))
 
@@ -202,7 +205,7 @@ def test_graph_identity_uses_structure_and_inputs():
 def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
     from torch_tilelang.lookup import main
 
-    backend = _cpu_backend(monkeypatch, config=GraphConfig(diagnostics=str(tmp_path)), compiler=_compiler)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=_compiler)
     x = torch.randn(4)
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     next(iter(gm.graph.nodes)).meta["nn_module_stack"] = {"root": ("L['self']", "tests.Example")}
@@ -216,10 +219,10 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
     assert graph_hash == data["graph_digest"][:8] and graph_hash in path.name
     assert path.name.startswith("graph-Example-")
     assert "../graphs.html" in (path / "index.html").read_text()
-    again = backend(gm, (x,), options={"diagnostics_label": "model / A"})
+    again = backend(gm, (x,))
     again(x)
     second, report = _load(again)
-    assert second.name.startswith("graph-model_A-")
+    assert second.name.startswith("graph-Example-")
     assert second != path and report["graph_hash"] == graph_hash
     version = next(iter(data["partitions"].values()))["versions"][0]
     launch = version["launches"][0]
@@ -234,3 +237,90 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
         assert str(path / "original.fx.py") in output and str(second / launch["tir"]) in output
         assert "FX: relu" in output
     assert main(["no-such-kernel", "--root", str(tmp_path)]) == 1
+
+
+def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_path, monkeypatch):
+    from torch_tilelang.compat import profiler
+
+    calls = []
+
+    def measure(runners, inputs, device, repeats):
+        size = inputs[0].numel()
+        calls.append((len(runners), size))
+        return [(size / 1000,) * repeats]
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(x))))
+    x = torch.randn(4)
+    FakeTensorProp(gm).propagate(x)
+    backend = _cpu_backend(monkeypatch, compiler=_compiler)
+    plain = backend(gm, (x,))
+    torch.testing.assert_close(plain(x), gm(x))
+    assert calls == []
+    run = backend(gm, (x,), options={"debug": str(tmp_path)})
+    for size in (4, 4, 8):
+        x = torch.randn(size)
+        torch.testing.assert_close(run(x), gm(x))
+    assert calls == [(1, 4), (1, 4), (1, 8), (1, 8)]
+    root, data = _load(run)
+    assert data["device_summary"]["total"] == dict(
+        baseline_kernels=2, selected_kernels=2, baseline_us=16, selected_us=16, speedup=1,
+    )
+    assert "原始基线 μs" in (root / "index.html").read_text()
+
+
+def test_debug_preserves_failure_during_supplemental_timing(tmp_path, monkeypatch):
+    from torch_tilelang.compat import profiler
+
+    def measure(runners, inputs, device, repeats):
+        if inputs[0].numel() == 4:
+            return [(0.001,) * repeats]
+        raise RuntimeError("device synchronization failed")
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    x = torch.randn(4)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=_compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    with pytest.raises(RuntimeError, match="device synchronization failed"):
+        run(torch.randn(8))
+
+    root, data = _load(run)
+    (name, part), = data["partitions"].items()
+    previous, failed = part["versions"]
+    assert "device" in previous and "device" not in failed
+    assert "device synchronization failed" in failed["error"]
+    assert data["device_summary"]["partitions"][name]["reason"] == failed["error"]
+    assert data["device_summary"]["total"] is None
+    assert failed["error"] in (root / "index.html").read_text()
+
+
+def test_debug_preserves_original_baseline_across_rewrites(tmp_path, monkeypatch):
+    from torch_tilelang import candidates
+    from torch_tilelang.compat import profiler
+    from torch_tilelang.fusion import select_fusion
+
+    def compiler(func, cfg):
+        if not str(func.attrs["global_symbol"]).startswith("fused"):
+            return _compiler(func, cfg)
+        return lambda x, y, out: out.copy_(torch.relu(x + y))
+
+    def rewrite(original, selected, args, config, *, comparison, **kwargs):
+        first = comparison.finish(args)
+        assert first.fusion_decision.accepted
+        # A cached schedule can lose once and win when retimed in the search.
+        from copy import copy
+
+        candidate = copy(first.runner)
+        assert not select_fusion(first.runner, candidate, args, reference=original).fusion_decision.accepted
+        return select_fusion(first.runner, candidate, args, reference=original)
+
+    samples = iter([(10., 7.), (7., 8.), (7., 4.)])
+    monkeypatch.setattr(candidates, "profile_rewrites", rewrite)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", lambda *args: [(t,) * 3 for t in next(samples)])
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
+    args = (torch.randn(4), torch.randn(4))
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=compiler)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    _, data = _load(run)
+    assert data["device_summary"]["total"]["speedup"] == 2.5

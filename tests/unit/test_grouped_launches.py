@@ -10,9 +10,11 @@ import torch
 
 from scripts import benchmark_grouped_launches as benchmark, kernel_replay, transformer_timing
 from tests.unit.test_runtime import _cpu_backend
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, autotune, build_runner, candidates
 from torch_tilelang.compat import profiler
 from torch_tilelang.errors import MeasurementUnavailableError
+from torch_tilelang.fusion import MEASUREMENT_ROUNDS
 from torch_tilelang.schedules.ascend import schedule_primfunc
 
 
@@ -28,10 +30,7 @@ def cpu_bags(monkeypatch, tmp_path):
                 indices, offsets, table = args[3 * i:3 * i + 3]
                 output.copy_(torch.nn.functional.embedding_bag(indices, table, offsets, mode="sum"))
 
-    modes = []
-
     def backend(config):
-        modes.append(config.fusion)
         return _cpu_backend(monkeypatch, config=config, compiler=BagKernel)
 
     # Exercise the real search and decision path with CPU kernels and controlled device timings.
@@ -44,7 +43,6 @@ def cpu_bags(monkeypatch, tmp_path):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: False, synchronize=lambda: None,
                                                      get_device_properties=lambda _: SimpleNamespace(vector_core_num=32),
                                                      device=lambda _: nullcontext()), raising=False)
-    return modes
 
 
 def test_unequal_scheduled_grids_stop_before_timing(cpu_bags):
@@ -56,7 +54,7 @@ def test_unequal_scheduled_grids_stop_before_timing(cpu_bags):
 def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags, shared, bags, cores):
     inputs = benchmark.make_inputs("cpu", bags, shared)
     assert (inputs[0] is inputs[3]) == (inputs[2] is inputs[5]) == shared
-    config = GraphConfig(target="ascendc", vector_width=4)
+    config = _ScheduleConfig(target="ascendc", vector_width=4)
     groups = {}
     for name, width in benchmark._WIDTHS.items():
         call, reports, _ = benchmark.prepare(inputs, config, width)
@@ -90,14 +88,14 @@ def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags,
 ])
 def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monkeypatch, outcome, profile_wall, ratio):
     def select(runners, inputs, device, repeats):
-        assert repeats == GraphConfig.benchmark_repeats and len(runners) > 1
+        assert repeats == MEASUREMENT_ROUNDS and len(runners) > 1
         if outcome == "initial_only":
             assert [runner.kernel_count for runner in runners[:2]] == [4, 4]
             assert any(runner.kernel_count < 4 for runner in runners[2:])
         if outcome in ("unavailable", "initial_only"):
             raise MeasurementUnavailableError("incomplete trace")
         trial_ms = 1 if outcome == "accepted" else 3
-        return [(2,) * repeats] + [(trial_ms,) * repeats] * (len(runners) - 1)
+        return [((2 if runner.kernel_count == 4 else trial_ms),) * repeats for runner in runners]
 
     def measure_initial(runners, inputs, device, repeats):
         assert [runner.kernel_count for runner in runners] == [4, 4]
@@ -120,13 +118,12 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
         def timer(fn, device, method):
             if method == "event":
                 return 0.5
-            if fn is cases["selection"]["profile"]:
+            if fn is cases["selection"]["optimized"]:
                 return next(samples)
-            return 2 if fn in (cases["end_to_end"]["split"], cases["selection"]["off"]) else 1
+            return 2 if fn in (cases["end_to_end"]["split"], cases["selection"]["baseline"]) else 1
 
         return transformer_timing.benchmark_callables(cases, device, repeats, timer=timer)
 
-    monkeypatch.setenv("TORCH_TILELANG_KERNEL_TIMER", "mspti")
     if outcome == "not_run":
         monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 1)
     if outcome == "initial_only":
@@ -135,36 +132,38 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
         monkeypatch.setattr("torch_tilelang.backend.autocast_dtype", lambda _: None)
         monkeypatch.setattr(profiler, "measure_kernel_plans", measure_initial)
     monkeypatch.setattr(autotune, "measure_kernel_plans", select)
+    measure = benchmark.measure_kernel_plans
+    monkeypatch.setattr(benchmark, "measure_kernel_plans",
+                        lambda runners, args, device, repeats: measure(runners, args, SimpleNamespace(type="npu"), repeats))
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
     monkeypatch.setattr(benchmark, "benchmark_callables", paired)
     report = benchmark.run(torch.device("cpu"), "ascendc", bags=7, shared=False, rounds=5)
     report = json.loads(json.dumps(report, allow_nan=False))
-    assert cpu_bags == ["off", "off", "off", "profile"]
-    assert report["plans"]["off"]["partition"]["fusion_decision"] is None
-    profile = report["plans"]["profile"]["partition"]
+    assert report["plans"]["baseline"]["partition"]["fusion_decision"] is None
+    profile = report["plans"]["optimized"]["partition"]
     decision = profile["fusion_decision"]
     assert decision["accepted"] == (outcome in ("accepted", "initial_only"))
     if outcome == "initial_only":
-        assert decision["baseline_device_ms"] == [2] * GraphConfig.benchmark_repeats
-        assert decision["candidate_device_ms"] == [1] * GraphConfig.benchmark_repeats
+        assert decision["baseline_device_ms"] == [2] * MEASUREMENT_ROUNDS
+        assert decision["candidate_device_ms"] == [1] * MEASUREMENT_ROUNDS
     assert profile["kernel_count"] == (1 if outcome == "accepted" else 4)
     if outcome == "not_run":
         assert report["selection_measurement"] == {"status": "not_run"}
     elif outcome in ("unavailable", "initial_only"):
         assert report["selection_measurement"] == {"status": "unavailable", "reason": "incomplete trace"}
     else:
-        assert report["selection_measurement"] == {"status": "measured", "rounds": GraphConfig.benchmark_repeats}
+        assert report["selection_measurement"] == {"status": "measured", "rounds": MEASUREMENT_ROUNDS}
     protocol = report["protocol"]
-    assert protocol["preparation_order"] == ["split", "merged", "off", "profile"]
-    assert protocol["rounds"] == 5 and protocol["selection_rounds"] == GraphConfig.benchmark_repeats
+    assert protocol["preparation_order"] == ["split", "merged", "baseline", "optimized"]
+    assert protocol["rounds"] == 5 and protocol["selection_rounds"] == MEASUREMENT_ROUNDS
     assert protocol["round_statistic"] == {"kernel_ms": "mean", "event_ms": "median", "wall_ms": "median"}
     assert protocol["kernel_samples_per_round"] == 64 and protocol["across_rounds"] == "median"
     raw = report["timing"]["preallocated"]
     assert raw["split"]["kernel_ms"] == [0.004] * 5
     assert raw["merged"]["median_kernel_ms"] == 0.002
-    assert report["timing"]["selection"]["off"]["wall_ms"] == [2] * 5
-    assert report["timing"]["selection"]["profile"]["wall_ms"] == profile_wall
-    assert report["wall_speedup"] == {"split_over_merged": 2, "off_over_profile": ratio}
+    assert report["timing"]["selection"]["baseline"]["wall_ms"] == [2] * 5
+    assert report["timing"]["selection"]["optimized"]["wall_ms"] == profile_wall
+    assert report["wall_speedup"] == {"split_over_merged": 2, "baseline_over_optimized": ratio}
 
 
 def test_failed_search_after_slow_cache_hit_replaces_initial_measurement(cpu_bags, monkeypatch):
@@ -174,11 +173,11 @@ def test_failed_search_after_slow_cache_hit_replaces_initial_measurement(cpu_bag
         attempts.append(accept_short is not None)
         if accept_short is None:
             raise MeasurementUnavailableError("search failed")
-        return [(1,) * repeats, (2,) * repeats]
+        return [(1,) * repeats] + [(2,) * repeats] * (len(runners) - 1)
 
     monkeypatch.setattr(autotune.schedule_cache, "lookup", lambda *_: (4, 32, 128, 4))
     monkeypatch.setattr(autotune, "measure_kernel_plans", measure)
     inputs = benchmark.make_inputs("cpu", 7, shared=False)
-    _, measurement = benchmark.prepare_profile(inputs, GraphConfig(target="ascendc"))
+    _, measurement = benchmark.prepare_optimized(inputs, GraphConfig(target="ascendc"))
     assert attempts == [True, False]
     assert measurement == {"status": "unavailable", "reason": "search failed"}

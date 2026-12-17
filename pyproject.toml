@@ -28,7 +28,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "pto: requires the PTO codegen or execution backend",
+    "pto: requires the PTO compilation target",
     "ascend: requires Ascend runtime support",
 ]
 

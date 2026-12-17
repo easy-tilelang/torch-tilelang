@@ -72,7 +72,7 @@
     .node-title > svg { flex: none; width: 1.55rem; height: 1.55rem; color: var(--teal); }
     .map-node h3 { font-size: 1.14rem; line-height: 1.3; }
     .map-node p { color: var(--muted); margin-top: .65rem; line-height: 1.55; }
-    .map-node.external p, .target-pairs { font-size: .94rem; }
+    .map-node.external p, .compile-targets { font-size: .94rem; }
     .map-node .map-tag { display: inline-block; margin-top: .65rem; padding: .15rem .5rem; border-radius: 4px; background: #f2f5f1; font: .84rem/1.5 var(--mono); }
     .wire { width: 100%; position: relative; border-top: 1.5px solid #689987; }
     .wire::after { content: ""; position: absolute; right: 1px; top: -4px; width: 6px; height: 6px; border: solid #548b76; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
@@ -85,9 +85,8 @@
     .map-parts strong, .map-parts code { display: block; }
     .map-parts strong { font-size: .94rem; }
     .map-parts code { font-size: .8rem; color: var(--muted); }
-    .target-pairs { margin-block: .6rem; }
-    .target-pairs div { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: .4rem; }
-    .target-pairs code { font-size: .83rem; color: var(--muted); }
+    .compile-targets { margin-block: .6rem; }
+    .compile-targets code { display: block; font-size: .83rem; color: var(--muted); }
     .chip-target { display: flex; align-items: center; gap: .45rem; border-top: 1px solid #dcded1; padding-top: .55rem; color: #806024; font-weight: 600; font-size: .93rem; }
     .scope { gap: .6rem 1.3rem; flex-wrap: wrap; padding: .75rem 1.35rem; font-size: .89rem; border-top: 1px solid var(--line); background: #fafbf8; color: var(--muted); }
     .scope strong { color: var(--teal); }
@@ -276,7 +275,7 @@
       .dep-toolbar { padding: .6rem .8rem; }
       .dep-filter { margin-left: auto; }
       .dep-layers { display: none; }
-      .dep-plot { height: 39rem; }
+      .dep-plot { height: 44rem; }
       .dep-node { left: calc(5% + var(--mobile-column) * 52%); width: 38%; top: calc(var(--mobile-row) * 1rem); padding-inline: .55rem; }
       .dep-node button { font-size: .94rem; }
       .dep-node a { font-size: .81rem; }
@@ -570,7 +569,7 @@
           <span class="wire" aria-hidden="true"></span>
           <div class="map-node external">
             <div class="node-title"><svg aria-hidden="true"><use href="#i-box"/></svg><h3>TileLang</h3></div>
-            <div class="target-pairs"><div>AscendC <code>/ tvm_ffi</code></div><div>PTO <code>/ pto</code></div></div>
+            <div class="compile-targets"><code>target="ascendc"</code><code>target="pto"</code></div>
             <div class="chip-target"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>Ascend NPU</div>
           </div>
         </div>
@@ -580,7 +579,7 @@
 <section id="pipeline" class="content-section" aria-labelledby="pipeline-title">
   <div class="section-heading">
     <h2 id="pipeline-title"><svg class="section-icon" aria-hidden="true"><use href="#i-route"/></svg>编译流程</h2>
-    <p>五个阶段都跟踪 <code>torch.relu(x + bias) * bias</code>。输入 <code>x</code> 有 7 行、65 列，每一行共用同一组 65 个偏置值，采用默认的未融合配置。<a data-preview="example" href="../examples/ascend/test_torch_compile.py">查看仓库示例</a></p>
+    <p>五个阶段都跟踪 <code>torch.relu(x + bias) * bias</code>。输入 <code>x</code> 有 7 行、65 列，每一行共用同一组 65 个偏置值。后端自动比较原始基线与融合候选。<a data-preview="example" href="../examples/ascend/test_torch_compile.py">查看仓库示例</a></p>
   </div>
   <div class="flow-card">
     <div class="flow-steps" aria-label="编译流程阶段">
@@ -592,7 +591,7 @@
     </div>
     <article id="flow-capture" class="flow-panel">
       <h3>从 FX 图划出可编译的分区</h3>
-      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查原地修改、别名和前向钩子，再把受支持的算子组合成分区。像 <code>torch.sin</code> 这样的纯算子可以留给 PyTorch，与编译分区一起执行。每个分区在第一次收到真实张量时编译。</p>
+      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。中间张量缺少元数据时，分区器会尝试用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导形状和类型</a>。已知不支持的调用留在原位置执行。导入分区时再按实际操作数复核。</p>
       <details class="flow-example">
         <summary>示例 · 一行 Python 被分进哪个区？</summary>
         <pre><code>a = x + bias
@@ -606,15 +605,15 @@ y = b * bias</code></pre>
         <pre tabindex="0" aria-label="TileLang 分区与 Torch 算子交替执行"><code>[add → relu] → sin → [mul]
  分区 1        Torch   分区 2
  TileLang              TileLang</code></pre>
-        <p>分区之间传递 Torch Tensor。<strong>一个分区可以包含多个 kernel</strong>；本文的 <code>add → relu → mul</code> 是一个分区，默认未融合时仍启动三个内核。</p>
+        <p>分区之间传递 Torch Tensor。<strong>一个分区可以包含多个 kernel</strong>；本文的 <code>add → relu → mul</code> 是一个分区，原始基线启动三个内核。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>FX GraphModule、样例输入和后端选项</dd></div><div><dt>输出</dt><dd>含 <code>_CompiledPartition</code> 子模块的可调用图</dd></div></dl>
-      <p class="flow-edge">默认保守策略遇到不可安全重排的副作用、非张量输入或整图没有可编译分区时，交回 PyTorch。设为 <code>partition_policy="ordered"</code> 后，后端按原顺序提取连续的可编译区域，允许原生节点留在区域之间。<code>strict=True</code> 会报告编译失败，也允许这些计划内的原生节点。</p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py · make_backend</a></div>
+      <p class="flow-edge">后端按 FX 执行顺序提取连续的可编译区域，原生调用和写入保留在原位置。若整图没有可编译分区或含前向钩子，则执行原图并记录原因。</p>
+      <div class="flow-sources"><span>对应源码</span><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py · partition_in_order</a><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">registry.py · check_node</a></div>
     </article>
     <article id="flow-import" class="flow-panel">
       <h3>把分区转换成 Relax 与 TIR</h3>
-      <p><code>fx_to_relax</code> 根据张量形状与类型翻译运算。Relax 描述数据怎样流动。合法化步骤把运算展开成可调度的 TIR 函数，由 <code>relax.call_tir</code> 引用。</p>
+      <p><code>import_partition</code> 用真实输入和中间值的类型、形状复核<a href="architecture-v2.zh.html#operators">算子约束</a>，并将计算和数据依赖转换为 Relax。合法化步骤把运算展开成可调度的 TIR 函数，由 <code>relax.call_tir</code> 引用。</p>
       <details class="flow-example">
         <summary>示例 · 同一个分区在 Relax 里长什么样？</summary>
         <pre><code>a = call_tir(add,  (x, bias))
@@ -623,8 +622,8 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>这是省略类型和输出声明的伪代码。三行描述三次调用及其数据依赖。以加法为例，对应的 TIR 函数计算 <code>a[i, j] = x[i, j] + bias[j]</code>。第 0 行和第 6 行都读取同一个 <code>bias[j]</code>，这就是广播。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>一个 FX 分区及其真实 NPU 张量</dd></div><div><dt>输出</dt><dd>包含 Relax 主函数和未调度 PrimFunc 的 IRModule</dd></div></dl>
-      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器按内核需要复制主机上的 int32、int64 索引和偏移向量，保留原输入的设备与存储关系。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。默认配置下，输入校验或转换失败会回退到该分区的 PyTorch 实现。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · fx_to_relax</a></div>
+      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器按内核需要复制主机上的 int32、int64 索引和偏移向量，保留原输入的设备与存储关系。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。若实际输入或导入的算子超出支持范围，则由 PyTorch 执行该分区。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
+      <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · import_partition</a><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">registry.py · require_supported</a></div>
     </article>
     <article id="flow-lower" class="flow-panel">
       <h3>为每个内核选择 Ascend 调度</h3>
@@ -638,12 +637,12 @@ y = call_tir(mul,  (b, bias))</code></pre>
         <p>线程 70 写入最后一个位置 <code>a[6, 64]</code>。线程 71 下一次算出的索引是 455，边界检查让它跳过写入。ReLU 和乘法也各自生成一个逐元素内核。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>未调度的 PrimFunc 和目标配置</dd></div><div><dt>输出</dt><dd>持有已编译内核及执行计划的基线 runner</dd></div></dl>
-      <p class="flow-edge">AscendC 使用 <code>tvm_ffi</code> 执行适配器，PTO 使用 <code>pto</code> 适配器。分区内核缺少适用调度时，默认回退到 PyTorch。严格模式会抛出错误。</p>
+      <p class="flow-edge">TileLang 根据 <code>target</code> 自动选择执行适配器。框架预检编译目标及<a href="ascend-walkthrough.zh.md#compile-targets">所需的代码生成能力</a>，并在<a href="ascend-walkthrough.zh.md#partition-report">分区报告</a>中记录实际适配器。基线内核缺少适用调度时，编译器抛出错误。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py · schedule_primfunc</a><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py · compile_kernel</a></div>
     </article>
     <article id="flow-validate" class="flow-panel">
       <h3>先与 eager 对验，再决定是否融合</h3>
-      <p>后端用相同输入运行基线与原始分区，对比输出。默认 <code>fusion="off"</code>，通过校验即可使用基线。设为 <code>"profile"</code> 时，基线至少有两个内核才尝试整分区融合。FX 改写独立匹配，候选通过校验后默认按分区的设备内核累计耗时选优。</p>
+      <p>后端用相同输入运行 TileLang 基线与原始 Torch 分区，对照输出。基线至少有两个内核时，后端自动尝试整分区融合。FX 改写按各自的规则匹配。通过校验的候选按分区的 NPU 计算内核累计耗时选优。</p>
       <details class="flow-example">
         <summary>示例 · 手算第一行的三列，再和编译结果对照</summary>
         <p>仓库测试使用随机张量。为方便手算，假设第一行前三个值是 <code>[-3, 1, 4]</code>，对应的偏置是 <code>[2, 3, -2]</code>。</p>
@@ -655,10 +654,10 @@ y = call_tir(mul,  (b, bias))</code></pre>
             <tr><th scope="row">乘偏置</th><td>0</td><td>12</td><td>−4</td></tr>
           </tbody>
         </table>
-        <p>PyTorch eager 的参考输出以 <code>[0, 12, -4]</code> 开头。后端按容差对照整个 <code>[7, 65]</code> 输出。若开启融合评测，候选把第三列算成 <code>4</code>，它就会在数值校验时被淘汰，继续使用已通过校验的三个内核。</p>
+        <p>PyTorch eager 的参考输出以 <code>[0, 12, -4]</code> 开头。后端按容差对照整个 <code>[7, 65]</code> 输出。若融合候选把第三列算成 <code>4</code>，它就会在数值校验时被淘汰，继续使用已通过校验的三个内核。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>基线 runner、原始分区和同一组输入</dd></div><div><dt>输出</dt><dd>经过验证的基线，或实测通过的融合 runner</dd></div></dl>
-      <p class="flow-edge">基线结果不符时，默认使用 eager。融合候选未通过校验或性能门槛时，保留基线。设备执行错误会向上传递。</p>
+      <p class="flow-edge">基线结果不符或设备执行失败时直接报错。候选编译失败、校验不符、测速不可用或收益不足时，保留已经验证的 TileLang 方案。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner / select_fusion</a></div>
     </article>
     <article id="flow-launch" class="flow-panel">
@@ -758,46 +757,61 @@ y2 = compiled(x2, bias)</code></pre>
         <div class="dep-node" data-node="ordered" style="--column:1; --row:11.6; --mobile-column:0; --mobile-row:7.6">
           <button type="button" aria-pressed="false">有序分区</button><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a>
         </div>
-        <div class="dep-node" data-node="runtime" style="--column:1; --row:16.7; --mobile-column:0; --mobile-row:12.6">
+        <div class="dep-node" data-node="runtime" style="--column:1; --row:16.7; --mobile-column:0; --mobile-row:17.6">
           <button type="button" aria-pressed="false">图执行器</button><a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py">runtime.py</a>
         </div>
-        <div class="dep-node check" data-node="fusion" style="--column:2; --row:11.1; --mobile-column:1; --mobile-row:18.3">
+        <div class="dep-node" data-node="registry" style="--column:2; --row:5.2; --mobile-column:1; --mobile-row:12.6">
+          <button type="button" aria-pressed="false">算子准入</button><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">registry.py</a>
+        </div>
+        <div class="dep-node check" data-node="fusion" style="--column:2; --row:11.1; --mobile-column:1; --mobile-row:23.3">
           <button type="button" aria-pressed="false">数值校验与融合</button><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a>
         </div>
-        <div class="dep-node" data-node="schedule" style="--column:2; --row:16.7; --mobile-column:0; --mobile-row:18.3">
+        <div class="dep-node" data-node="schedule" style="--column:2; --row:16.7; --mobile-column:0; --mobile-row:23.3">
           <button type="button" aria-pressed="false">调度分派</button><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a>
         </div>
-        <div class="dep-node" data-node="compiler" style="--column:2; --row:22.8; --mobile-column:1; --mobile-row:12.6">
+        <div class="dep-node" data-node="compiler" style="--column:2; --row:22.8; --mobile-column:1; --mobile-row:17.6">
           <button type="button" aria-pressed="false">内核编译</button><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">tilelang.py</a>
         </div>
-        <div class="dep-node check" data-node="profiler" style="--column:3; --row:3.1; --mobile-column:1; --mobile-row:24.3">
+        <div class="dep-node check" data-node="profiler" style="--column:3; --row:3.1; --mobile-column:1; --mobile-row:29.3">
           <button type="button" aria-pressed="false">设备计时</button><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">profiler.py</a>
         </div>
-        <div class="dep-node check" data-node="errors" style="--column:3; --row:7.7; --mobile-column:1; --mobile-row:30.3">
+        <div class="dep-node check" data-node="errors" style="--column:3; --row:7.7; --mobile-column:1; --mobile-row:35.3">
           <button type="button" aria-pressed="false">计时异常</button><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a>
         </div>
-        <div class="dep-node" data-node="elementwise" style="--column:3; --row:12.6; --mobile-column:0; --mobile-row:24.3">
+        <div class="dep-node" data-node="elementwise" style="--column:3; --row:12.6; --mobile-column:0; --mobile-row:29.3">
           <button type="button" aria-pressed="false">逐元素调度</button><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a>
         </div>
-        <div class="dep-node" data-node="softmax" style="--column:3; --row:17.5; --mobile-column:0; --mobile-row:36.2">
+        <div class="dep-node" data-node="softmax" style="--column:3; --row:17.5; --mobile-column:0; --mobile-row:41.2">
           <button type="button" aria-pressed="false">末轴 Softmax</button><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a>
         </div>
-        <div class="dep-node" data-node="operators" style="--column:3; --row:22.4; --mobile-column:0; --mobile-row:30.3">
+        <div class="dep-node" data-node="operators" style="--column:3; --row:22.4; --mobile-column:0; --mobile-row:35.3">
           <button type="button" aria-pressed="false">归约与矩阵乘</button><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a>
         </div>
       </div>
     </div>
-    <p class="dep-note" aria-live="polite"><strong>读图示例</strong><span>backend.py 和 runtime.py 都使用 fusion.py。后端用它校验数值，执行器用它统计内核调用并分析归约。</span></p>
+    <p class="dep-note" aria-live="polite"><strong>读图示例</strong><span>ordered.py 和 frontend.py 都使用 registry.py。分区和实际导入共用同一套算子约束。</span></p>
     <details class="dep-details" open>
       <summary>查看关键调用及源码</summary>
       <div class="dep-group" data-from="backend">
         <h4>后端入口 · <a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py</a></h4>
         <ul>
           <li data-to="config" data-wide="across" data-narrow="across"><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a><span>用 GraphConfig 读取编译选项。</span></li>
-          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>用 fx_to_relax 转换可编译分区。</span></li>
+          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>用 import_partition 转换可编译分区。</span></li>
           <li data-to="ordered" data-wide="across" data-narrow="down"><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a><span>按原图顺序提取相邻的可编译节点并报告原生边界。</span></li>
           <li data-to="runtime" data-wide="across" data-narrow="left-rail"><a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">runtime.py</a><span>用 build_runner 创建分区执行器。</span></li>
           <li data-to="fusion" data-wide="across" data-narrow="over-right" data-check><a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>用 validate_runner 对照 PyTorch 校验分区结果。</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="ordered">
+        <h4>有序分区 · <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a></h4>
+        <ul>
+          <li data-to="registry" data-wide="across" data-narrow="across"><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>用 check_node 判断已知的算子参数和张量规格。</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="frontend">
+        <h4>FX 图转换 · <a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a></h4>
+        <ul>
+          <li data-to="registry" data-wide="across" data-narrow="down"><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>用 require_supported 复核分区中实际操作数的规格。</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="runtime">
@@ -819,7 +833,7 @@ y2 = compiled(x2, bias)</code></pre>
       <div class="dep-group" data-from="fusion">
         <h4>数值校验与融合 · <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a></h4>
         <ul>
-          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>比较基线与融合候选的设备耗时和端到端耗时。</span></li>
+          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>对基线和候选交替采样，分别累加计算内核的设备耗时。</span></li>
           <li data-to="errors" data-wide="across" data-narrow="right-rail" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>捕获 MeasurementUnavailableError，保留基线。</span></li>
         </ul>
       </div>
@@ -958,12 +972,12 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>以实测决定融合</h3>
-          <p>默认关闭融合。启用 <code>fusion="profile"</code> 后，候选需通过正确性校验与至少三轮交替计时。默认比较每轮设备内核累计耗时的降幅。计时不可用时保留基线。</p>
+          <p>候选先通过正确性校验，再用三轮交替采样比较设备计算耗时。设置 <code>options={"debug": True}</code> 后，可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看原始基线、最终方案和加速比。</p>
           <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a>
         </article>
         <article class="mechanism-card">
           <h3>复用与可观察的降级</h3>
-          <p>每个分区保留最近一次输入签名和 runner，签名和运行条件仍匹配时复用执行计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。默认允许编译或校验失败后降级；设备执行错误直接传播。</p>
+          <p>每个分区保留最近一次输入签名和 runner，签名和运行条件仍匹配时复用执行计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
           <a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a>
         </article>
       </div>
@@ -986,12 +1000,12 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="verification-row">
           <h3>NPU 端到端</h3>
-          <p>对照 Torch 验证逐元素、Softmax、RMSNorm 和 GEMM，覆盖多种 dtype、当前流、旧输出及真实后端适配器。PTO 另有跨进程磁盘缓存重载测试。</p>
+          <p>在 AscendC 和 PTO 目标下对照 Torch 验证逐元素、Softmax、RMSNorm 和 GEMM，覆盖多种 dtype、当前流和旧输出，并核对内核与分区报告的目标和执行适配器。PTO 另有跨进程磁盘缓存重载测试。</p>
           <a data-preview="test" href="../tests/ascend/test_backend.py">test_backend.py</a>
         </article>
         <article class="verification-row">
           <h3>稳定性与性能</h3>
-          <p>Soak 持续更新输入、检查结果与内存趋势；基准脚本记录不同配置的耗时。验收结果按后端分别写入报告。另见<a href="benchmarks/transformer/attribution.zh.md">历史性能归因</a>，其中记录了测量版本及复现条件。</p>
+          <p>Soak 持续更新输入、检查结果与内存趋势，并按分区核对执行次数。基准脚本记录不同配置的耗时。验收结果按后端分别写入报告。另见<a href="benchmarks/transformer/attribution.zh.md">历史性能归因</a>，其中记录了测量版本及复现条件。</p>
           <a href="../scripts/verify_npu.py">scripts/verify_npu.py</a>
         </article>
       </div>
@@ -1023,7 +1037,7 @@ python scripts/verify_npu.py --stage all --include-pto</code></pre>
 
 compiled = torch.<span class="tok-fn">compile</span>(
     model, backend=<span class="tok-str">"tilelang"</span>,
-    fullgraph=<span class="tok-kw">True</span>, options={<span class="tok-str">"strict"</span>: <span class="tok-kw">True</span>},
+    fullgraph=<span class="tok-kw">True</span>,
 )
 torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(x, bias))</code></pre>
         </div>
@@ -1031,7 +1045,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
           <h3>一次调用里发生了什么？</h3>
           <div class="trace-shapes"><code>x [7, 65]</code><code>bias [65]</code></div>
           <p><code>bias</code> 广播到 7 行。三个相邻算子都受支持，Dynamo 交付的 FX 图可划成一个 TileLang 分区。</p>
-          <p>在此例的默认未融合路径中，分区包含三个 <code>call_tir</code>。执行器依次启动三个内核，得到形状为 <code>[7, 65]</code> 的输出，再由测试与 PyTorch eager 结果对照。</p>
+          <p>原始基线包含三个 <code>call_tir</code>。融合候选胜出时只启动一个内核，否则执行三个基线内核。两种方案都要对照 PyTorch eager 校验形状为 <code>[7, 65]</code> 的结果。</p>
           <a class="source-link" data-preview="example" href="../examples/ascend/test_torch_compile.py"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>预览示例源码</a>
         </div>
       </div>
@@ -1080,26 +1094,24 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 558,
+    "start": 372,
     "lines": [
-      "        support = _SupportedOperators(placeholders)",
       "        report = GraphReport()",
-      "        if ordered:",
-      "            planned = partition_in_order(partitioned, placeholders, support, validate_inputs, report)",
-      "        else:",
-      "            partitioner = CapabilityBasedPartitioner(partitioned, support, allows_single_node_partition=True)",
-      "            partitions = [",
-      "                p for p in partitioner.propose_partitions()",
-      "                if any(transpose_view_input(n) is None and n.target is not reshape_contiguous for n in p.nodes)",
-      "            ]",
-      "            if partitions:",
-      "                partitioned = partitioner.fuse_partitions(partitions, prefix=\"tilelang_partition_\")"
+      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)",
+      "        if not planned:",
+      "            return publish(_fallback(original, \"Graph has no supported Ascend partitions\", report))",
+      "        for name, (node_names, targets) in planned.items():",
+      "            status = PartitionReport(name, target_backend=context.module.name, node_names=node_names, targets=targets)",
+      "            report.partitions.append(status)",
+      "            region = partitioned.get_submodule(name)",
+      "            reference = sources.reference(region)",
+      "            partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))"
     ]
   },
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 370,
+    "start": 195,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1122,23 +1134,18 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   },
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
-    "symbol": "fx_to_relax",
-    "start": 867,
+    "symbol": "import_partition",
+    "start": 816,
     "lines": [
-      "    mod = importer.from_fx(",
-      "        gm,",
-      "        input_info,",
-      "        keep_params_as_input=False,",
-      "        unwrap_unit_return_tuple=False,",
-      "        no_bind_return_tuple=False,",
-      "        custom_convert_map=custom_map,",
-      "    )"
+      "def import_partition(gm, example_inputs, **options):",
+      "    \"\"\"Import a baseline or rewrite with the Ascend scheduling contract enabled.\"\"\"",
+      "    return _import_fx(gm, example_inputs, matrix_matmul_only=True, for_partition=True, **options)"
     ]
   },
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 373,
+    "start": 377,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1159,7 +1166,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 552,
+    "start": 556,
     "lines": [
       "                    if value.device == device:",
       "                        value.record_stream(stream)",
@@ -1175,7 +1182,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 563,
+    "start": 567,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1197,7 +1204,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "validate": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "validate_runner",
-    "start": 187,
+    "start": 192,
     "lines": [
       "        guarded = getattr(runner, \"has_runtime_guards\", False)",
       "        if guarded:",
@@ -1226,20 +1233,26 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 337,
+    "start": 304,
     "lines": [
-      "    reference = baseline if reference is None else reference",
-      "    validate_runner(baseline, reference, example_inputs)",
+      "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
+      "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
       "    try:",
-      "        validate_runner(candidate, reference, example_inputs)",
+      "        validate_runner(candidate, baseline if reference is None else reference, example_inputs)",
       "    except GraphValidationError as error:",
-      "        return SelectedRunner(baseline, FusionDecision(False, str(error)))"
+      "        return SelectedRunner(baseline, FusionDecision(False, str(error)))",
+      "    try:",
+      "        samples = _measure_plans([baseline, candidate], example_inputs, profiler.measure_kernel_plans)",
+      "    except MeasurementUnavailableError as error:",
+      "        return SelectedRunner(baseline, FusionDecision(False, f\"measurement unavailable: {error}\"))",
+      "    decision = _kernel_decision(*samples)",
+      "    return SelectedRunner(candidate if decision.accepted else baseline, decision)"
     ]
   },
   "count": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "kernel_count",
-    "start": 74,
+    "start": 79,
     "lines": [
       "def kernel_count(mod: tvm.IRModule) -> int:",
       "    \"\"\"Count actual call sites, rather than unused PrimFunc definitions.\"\"\"",
@@ -1257,30 +1270,23 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "config": {
     "file": "../src/torch_tilelang/config.py",
     "symbol": "GraphConfig",
-    "start": 22,
+    "start": 13,
     "lines": [
+      "class GraphConfig:",
+      "    \"\"\"Options for torch.compile(backend=\"tilelang\") and make_backend.",
+      "",
+      "    The target defaults to TILELANG_DEFAULT_TARGET or AscendC on dav-3510.",
+      "    Set debug to True or an output directory to save an offline report.",
+      "    \"\"\"",
+      "",
       "    target: str = field(default_factory=lambda: os.environ.get(\"TILELANG_DEFAULT_TARGET\", DEFAULT_ASCEND_TARGET))",
-      "    execution_backend: str = \"auto\"",
-      "    tile_size: int = 1024",
-      "    num_cores: int = 32",
-      "    threads: int = 128",
-      "    vector_width: int = 0",
-      "    fusion: str = \"off\"",
-      "    min_speedup: float = 0.05",
-      "    max_regression: float = 0.02",
-      "    benchmark_repeats: int = 3",
-      "    benchmark_backend: str = \"kernel\"",
-      "    strict: bool = False",
-      "    partition_policy: str = \"conservative\"",
-      "    horizontal_autotune: bool = True",
-      "    diagnostics: bool | str = field(default=False, repr=False, compare=False)",
-      "    diagnostics_label: str = field(default=\"\", repr=False, compare=False)"
+      "    debug: bool | str = field(default=False, compare=False)"
     ]
   },
   "schedule": {
     "file": "../src/torch_tilelang/schedules/ascend/schedule.py",
     "symbol": "schedule_primfunc",
-    "start": 64,
+    "start": 65,
     "lines": [
       "    for schedule in (",
       "        try_schedule_concat,",
@@ -1302,36 +1308,35 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "compile": {
     "file": "../src/torch_tilelang/compat/tilelang.py",
     "symbol": "compile_kernel",
-    "start": 107,
+    "start": 96,
     "lines": [
       "def compile_kernel(func, config: GraphConfig):",
       "    \"\"\"Compile a scheduled PrimFunc with caller-owned output buffers.\"\"\"",
       "    func = named_primfunc(func, config)",
-      "    return tilelang.compile(func, target=config.target, execution_backend=config.execution_backend, out_idx=[])"
+      "    return tilelang.compile(func, target=config.target, out_idx=[])"
     ]
   },
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 478,
+    "start": 523,
     "lines": [
-      "    tile_size = int(getattr(config, \"tile_size\", 1024))",
-      "    threads = int(getattr(config, \"threads\", 128))",
-      "    num_cores = int(getattr(config, \"num_cores\", 32))",
-      "    if min(tile_size, threads, num_cores) \u003c= 0 or threads > 1024:",
-      "        raise ValueError(\"Positive tile_size/num_cores and 1..1024 threads are required\")",
+      "    tile_size, threads, num_cores = schedule_limits(config)",
       "    vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)",
       "    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:",
       "        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))",
       "    size = math.prod(shape)",
       "    num_tiles = (size + tile_size - 1) // tile_size",
-      "    grid = min(num_cores, num_tiles)"
+      "    grid = min(num_cores, num_tiles)",
+      "    tiles_per_core = (num_tiles + grid - 1) // grid",
+      "    lanes_per_step = threads * vector_width",
+      "    lane_steps = (tile_size + lanes_per_step - 1) // lanes_per_step"
     ]
   },
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 403,
+    "start": 401,
     "lines": [
       "    outer = math.prod(source_shape[:axis])",
       "    inner = math.prod(source_shape[axis + 1:])",
@@ -1344,21 +1349,40 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   },
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
-    "symbol": "measure",
-    "start": 34,
+    "symbol": "measure_kernel_plans",
+    "start": 133,
     "lines": [
-      "    try:",
-      "        return do_bench(",
-      "            lambda: runner(*inputs),",
-      "            device=device,",
-      "            backend=backend,",
-      "            warmup=10,",
-      "            rep=30,",
-      "            early_stop_baseline=None,",
-      "            return_mode=\"median\",",
-      "        )",
-      "    except _UNAVAILABLE_ERRORS as error:",
-      "        raise MeasurementUnavailableError(str(error)) from error"
+      "def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None):",
+      "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
+      "    import torch",
+      "",
+      "    if device is None or device.type != \"npu\":",
+      "        raise MeasurementUnavailableError(\"NPU measurement unavailable\")",
+      "    counts = tuple(runner.kernel_count for runner in runners)",
+      "",
+      "    def run(batches):",
+      "        for index in range(repeats):",
+      "            for version in _round_order(len(counts), index):",
+      "                for _ in range(batches):",
+      "                    runners[version](*inputs)",
+      "        torch.npu.synchronize()",
+      "",
+      "    with _capture_lock, torch.npu.device(device):",
+      "        for _ in range(10):",
+      "            for runner in runners:",
+      "                runner(*inputs)",
+      "        torch.npu.synchronize()",
+      "        try:",
+      "            if accept_short is not None:",
+      "                pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)",
+      "                if accept_short(pilot):",
+      "                    return pilot",
+      "            return _measure_mspti(lambda: run(64), counts, repeats, 64)",
+      "        except _MonitorBusy:",
+      "            raise",
+      "        except MeasurementUnavailableError as error:",
+      "            logger.debug(\"Using NPU trace fallback: %s\", error)",
+      "        return _measure_trace(lambda: run(64), counts, repeats, 64)"
     ]
   },
   "error": {
@@ -1386,16 +1410,19 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "test": {
     "file": "../tests/ascend/test_backend.py",
     "symbol": "test_torch_compile_uses_ascend_kernels",
-    "start": 87,
+    "start": 67,
     "lines": [
       "    actual = compiled(x, bias)",
       "    torch.testing.assert_close(actual, _model(x, bias))",
       "    assert reports and reports[-1].partitions",
       "    assert all(partition.compiled and partition.compiled_calls == 1 for partition in reports[-1].partitions)",
-      "    assert sum(partition.kernel_count for partition in reports[-1].partitions) == 3",
+      "    part, = reports[-1].partitions",
+      "    assert part.kernel_count == (1 if part.fusion_decision.accepted else 3)",
       "    assert all(partition.fallback_calls == 0 for partition in reports[-1].partitions)",
-      "    assert all(partition.execution_backend == execution_backend for partition in reports[-1].partitions)",
-      "    _assert_kernel_backends(kernels, execution_backend)"
+      "    assert_kernel_backends(kernels, target)",
+      "    for partition in reports[-1].partitions:",
+      "        assert partition.target_backend == kernels[0].backend.name",
+      "        assert partition.execution_backend == kernels[0].execution_backend"
     ]
   },
   "index": {
@@ -1410,14 +1437,13 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "| [项目架构导览（HTML）](architecture.zh.html) | 浏览编译流程、模块依赖和 Ascend 推理示例 |",
       "| [功能开发现状（HTML）](architecture-v2.zh.html) | 按支持程度筛选算子、布局、分区和运行时能力，查找边界与验证入口 |",
       "| [Ascend 功能完善计划](roadmap.zh.md) | 查看已完成的里程碑、当前限制、后续优先级和验收标准 |",
-      "| [Transformer 子图基准](benchmarks/transformer/README.zh.md) | 按测量版本查看前馈层与注意力在 AscendC、PTO 上的分区、耗时和配对测量数据 |",
-      "| [Transformer 耗时归因](benchmarks/transformer/attribution.zh.md) | 查看转置加法、融合加法与 ReLU、前馈层的设备任务、主机探针及历史复现条件 |"
+      "| [图执行归因与合并启动对照](benchmarks/launches.zh.md) | 对照实际内核调用、预分配回放与同步端到端耗时，复测融合选型 |"
     ]
   },
   "install": {
     "file": "install.zh.md",
     "symbol": "安装并验证后端注册 · 验证命令",
-    "start": 143,
+    "start": 148,
     "lines": [
       "python - \u003c\u003c'PY'",
       "from importlib.metadata import distribution",
@@ -1437,7 +1463,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "walkthrough": {
     "file": "ascend-walkthrough.zh.md",
     "symbol": "Dynamo 后端入口注册",
-    "start": 138,
+    "start": 142,
     "lines": [
       "[project.entry-points.\"torch_dynamo_backends\"]",
       "tilelang = \"torch_tilelang.backend:tilelang_backend\"",
@@ -1447,20 +1473,24 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 156,
+    "start": 32,
     "lines": [
-      "def partition_in_order(gm, placeholders, support, validate_inputs, report):",
+      "def partition_in_order(gm, placeholders, validate_inputs, report):",
       "    submodules = dict(gm.named_modules())",
-      "    regions = []",
-      "    region = []",
+      "    boundaries = {}",
+      "    inferred = {}",
       "    for node in gm.graph.nodes:",
       "        if node.op == \"get_attr\":",
       "            parent, _, attr = str(node.target).rpartition(\".\")",
       "            if attr == \"weight\" and type(submodules.get(parent)) is torch.nn.RMSNorm:",
       "                placeholders[node] = submodules[parent].weight",
-      "        reason = None",
       "        if node.op in (\"call_function\", \"call_method\", \"call_module\"):",
-      "            reason = _native_reason(node, submodules, placeholders, support, validate_inputs)"
+      "            result = check_node(node, submodules, placeholders, validate_inputs, inferred=inferred)",
+      "            boundaries[node] = result.reason if result.status is SupportStatus.UNSUPPORTED else None",
+      "        else:",
+      "            # A get_attr may be a fresh read of live state. Never combine across it.",
+      "            boundaries[node] = node.op",
+      "    keep_metadata_local(boundaries)"
     ]
   },
   "softmax": {
@@ -1488,6 +1518,62 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    dtype = str(source.dtype)",
       "    # A power-of-two row divides evenly across these lanes.",
       "    threads = 1 \u003c\u003c (min(threads, width).bit_length() - 1)"
+    ]
+  },
+  "registry": {
+    "file": "../src/torch_tilelang/capabilities/registry.py",
+    "symbol": "check_node",
+    "start": 115,
+    "lines": [
+      "        output = example_value(node, placeholders)",
+      "        result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None",
+      "        call = Call(node, name, module, specs, result)",
+      "        if inferred is not None:",
+      "            record_result(call, tensors, inferred)",
+      "        _check(call)",
+      "        if result is None and name != \"dtype\" and (\"example_value\" in node.meta or \"val\" in node.meta):",
+      "            raise UnsupportedGraphError(\"non-tensor result\")",
+      "        if result is None:",
+      "            # Device and grad mode can change before execution. Known storage",
+      "            # constraints still apply when there is no example result.",
+      "            for tensor in tensors:",
+      "                if reason := input_layout_reason(tensor, allow_storage_offset=True, allow_transpose=True):",
+      "                    raise UnsupportedGraphError(reason)",
+      "        else:",
+      "            validate_inputs([*tensors, output], allow_storage_offset=True, allow_transpose=True)",
+      "            if reason := output_reason(node, tensors, output):",
+      "                raise UnsupportedGraphError(reason)",
+      "            if name in BINARY and len(tensors) == 2 and output.dtype != torch.result_type(*tensors):",
+      "                raise UnsupportedGraphError(\"output dtype differs from Torch tensor promotion\")",
+      "        if len(tensors) != len(specs) or (result is None and name != \"dtype\"):",
+      "            return CapabilityResult(SupportStatus.UNKNOWN, \"awaiting concrete partition operands and imported results\")",
+      "        return CapabilityResult(SupportStatus.SUPPORTED)",
+      "    except UnsupportedGraphError as error:",
+      "        return CapabilityResult(SupportStatus.UNSUPPORTED, str(error))"
+    ]
+  },
+  "require": {
+    "file": "../src/torch_tilelang/capabilities/registry.py",
+    "symbol": "require_supported",
+    "start": 142,
+    "lines": [
+      "def require_supported(node, submodules, env):",
+      "    \"\"\"Rebind using actual partition arguments and just-imported intermediates.\"\"\"",
+      "    from tvm import relax, tirx",
+      "",
+      "    try:",
+      "        name, module = _resolve(node, submodules)",
+      "        inputs = {}",
+      "        for arg in _operands(node, name):",
+      "            info = getattr(env.get(arg), \"struct_info\", None)",
+      "            if not isinstance(info, relax.TensorStructInfo) or not isinstance(info.shape, relax.ShapeExpr) or not all(",
+      "                isinstance(d, tirx.IntImm) for d in info.shape.values",
+      "            ):",
+      "                raise UnsupportedGraphError(f\"cannot establish a static tensor signature for {arg.name}\")",
+      "            inputs[arg] = TensorSpec(tuple(map(int, info.shape.values)), str(info.dtype))",
+      "        _check(Call(node, name, module, inputs))",
+      "    except UnsupportedGraphError as error:",
+      "        raise UnsupportedGraphError(f\"{node.name} ({node.target}): {error}\") from error"
     ]
   }
 }

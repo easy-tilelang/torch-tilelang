@@ -50,18 +50,16 @@ def test_linear_view_abi(dtype, op, shape):
         assert actual is outputs[0]
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("input_shape, weight_shape, reason", [
     ((3, 4, 1), (2, 1), "signed-zero"),
     ((1, 2, 2**29), (1, 2**29), "row stride"),
     ((2, 2**15, 16), (2**15, 16), "element limit"),
 ])
-def test_batched_linear_rejects_unsafe_shapes(monkeypatch, policy, input_shape, weight_shape, reason):
-    _, _, report = _plan(monkeypatch, _project, (input_shape, weight_shape), torch.float32, policy)
+def test_batched_linear_rejects_unsafe_shapes(monkeypatch, input_shape, weight_shape, reason):
+    _, _, report = _plan(monkeypatch, _project, (input_shape, weight_shape), torch.float32)
     assert not report.partitions
-    if policy == "ordered":
-        (native,) = report.native_nodes
-        assert reason in native.reason
+    (native,) = report.native_nodes
+    assert reason in native.reason
 
 
 def test_batched_linear_rejects_implicit_cast():

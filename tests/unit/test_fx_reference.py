@@ -7,7 +7,8 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit.test_runtime import _cpu_backend
-from torch_tilelang import GraphConfig, UnsupportedGraphError, backend
+from torch_tilelang import UnsupportedGraphError, backend
+from torch_tilelang.fusion import GraphValidationError
 from torch_tilelang.fx_ops import reshape_contiguous
 
 
@@ -17,13 +18,12 @@ def _trace(fn, *args):
     return gm
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_module_with_custom_forward_is_never_replayed(monkeypatch, policy):
+def test_module_with_custom_forward_is_never_replayed(monkeypatch):
     module = torch.nn.Sequential(torch.nn.ReLU())
     x = torch.zeros(4)
     gm = _trace(module, x)
     gm.get_submodule("0").forward = lambda t: torch.relu(t.add_(1))
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, (x,))
+    run = _cpu_backend(monkeypatch)(gm, (x,))
     for step in (1, 2):
         assert run(x).eq(step).all() and x.eq(step).all()
     assert not run.graph_report.partitions
@@ -35,7 +35,7 @@ def test_double_underscore_method_is_not_a_write(monkeypatch):
     gm = torch.fx.GraphModule({}, graph)
     x = torch.arange(4.0)
     FakeTensorProp(gm).propagate(x)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=True))(gm, (x,))
+    run = _cpu_backend(monkeypatch)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     assert run.graph_report.partitions[0].compiled_calls == 1
 
@@ -50,37 +50,30 @@ def _inject_bad_view(gm, placeholders):
     gm.recompile()
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
 @pytest.mark.parametrize("fail_compile", [False, True])
-def test_original_copy_survives_a_shared_rewrite_error(monkeypatch, policy, fail_compile):
+def test_original_copy_survives_a_shared_rewrite_error(monkeypatch, fail_compile):
     def model(x):
         return torch.ops.aten.view_copy.default(x, [2, 3]), torch.relu(x)
 
     x = torch.arange(6.0)
     gm = _trace(model, x)
     monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
-    compiler = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))
+    compiler = _cpu_backend(monkeypatch)
     if fail_compile:
         def reject(*args, **kwargs):
             raise UnsupportedGraphError("deliberate compile failure")
 
         monkeypatch.setattr(backend, "build_runner", reject)
     run = compiler(gm, (x,))
-    for _ in range(2):
-        independent = x.clone()
-        expected = gm(independent)
-        actual = run(x)
-        torch.testing.assert_close(actual, expected, check_stride=True)
-        actual[0].add_(9)
-        torch.testing.assert_close(x, independent)
-        x.add_(1)
+    expected_error = UnsupportedGraphError if fail_compile else GraphValidationError
+    with pytest.raises(expected_error, match="deliberate compile failure" if fail_compile else "aliasing"):
+        run(x)
     part, = run.graph_report.partitions
-    assert part.compiled_calls == 0 and part.fallback_calls == 2
-    assert ("deliberate compile failure" if fail_compile else "aliasing") in part.fallback_reason
+    assert part.compiled_calls == part.fallback_calls == 0
+    torch.testing.assert_close(x, torch.arange(6.0))
 
 
-@pytest.mark.parametrize("strict", [False, True])
-def test_effectful_source_rejected_before_any_partition_executes(monkeypatch, strict):
+def test_effectful_source_rejected_before_any_partition_executes(monkeypatch):
     def model(x, out):
         x.add_(1)
         return torch.ops.aten.view_copy.out(x, [2, 3], out=out), torch.relu(x)
@@ -88,18 +81,10 @@ def test_effectful_source_rejected_before_any_partition_executes(monkeypatch, st
     x, out = torch.zeros(6), torch.full((2, 3), -1.0)
     gm = _trace(model, x, out)
     monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
-    compiler = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered", strict=strict))
-    if strict:
-        with pytest.raises(UnsupportedGraphError, match="effectful source"):
-            compiler(gm, (x, out))
-        assert x.eq(0).all() and out.eq(-1).all()
-        return
-    run = compiler(gm, (x, out))
-    assert not run.graph_report.partitions and "effectful source" in run.graph_report.fallback_reason
-    for i in (1, 2):
-        result, _ = run(x, out)
-        assert result.data_ptr() == out.data_ptr()
-        assert x.eq(i).all() and out.eq(i).all()
+    compiler = _cpu_backend(monkeypatch)
+    with pytest.raises(UnsupportedGraphError, match="effectful source"):
+        compiler(gm, (x, out))
+    assert x.eq(0).all() and out.eq(-1).all()
 
 
 def test_missing_dependency_discards_rewrite_before_native_write(monkeypatch):
@@ -114,10 +99,9 @@ def test_missing_dependency_discards_rewrite_before_native_write(monkeypatch):
 
     monkeypatch.setattr(backend, "materialize_views", drop_operand)
     x, y = torch.zeros(3), torch.full((3,), 7.0)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy="ordered"))(_trace(model, x, y), (x, y))
-    assert "Unresolved source boundary" in run.graph_report.fallback_reason
+    with pytest.raises(UnsupportedGraphError, match="Unresolved source boundary"):
+        _cpu_backend(monkeypatch)(_trace(model, x, y), (x, y))
     assert x.eq(0).all()
-    assert run(x, y).eq(8).all() and x.eq(1).all()
 
 
 @pytest.fixture
@@ -134,19 +118,18 @@ def force_fallback(monkeypatch):
         raise UnsupportedGraphError("deliberate import failure")
 
     monkeypatch.setattr(backend._CompiledPartition, "_prepare", record)
-    monkeypatch.setattr(backend, "fx_to_relax", reject)
+    monkeypatch.setattr(backend, "import_partition", reject)
     return references
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_original_bmm_and_indexing_preserve_operand_order(monkeypatch, policy, force_fallback):
+def test_original_bmm_and_indexing_preserve_operand_order(monkeypatch, force_fallback):
     def model(x, w, rows, cols):
         scores = torch.bmm(mat2=w.transpose(-1, -2), input=x)
         return scores[:, rows, cols]
 
     args = (torch.randn(2, 3, 4), torch.randn(2, 5, 4), torch.tensor([1, 0]), torch.tensor([-1, 1]))
     gm = _trace(model, *args)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, args)
+    run = _cpu_backend(monkeypatch)(gm, args)
     for _ in range(2):
         torch.testing.assert_close(run(*args), gm(*args))
         args[1].add_(1)
@@ -157,15 +140,14 @@ def test_original_bmm_and_indexing_preserve_operand_order(monkeypatch, policy, f
     assert run.graph_report.partitions[0].fallback_calls == 2
 
 
-@pytest.mark.parametrize("policy", ["ordered", "conservative"])
-def test_original_tuple_projections_survive_reordered_bag_operands(monkeypatch, policy, force_fallback):
+def test_original_tuple_projections_survive_reordered_bag_operands(monkeypatch, force_fallback):
     def model(weight, indices, offsets):
         bags = torch.ops.aten.embedding_bag.default(weight, indices, offsets)
         return bags[0], bags[0] + bags[0]
 
     args = (torch.arange(12.0).reshape(4, 3), torch.tensor([2, 0, 1]), torch.tensor([0, 1]))
     gm = _trace(model, *args)
-    run = _cpu_backend(monkeypatch, config=GraphConfig(partition_policy=policy))(gm, args)
+    run = _cpu_backend(monkeypatch)(gm, args)
     for _ in range(2):
         torch.testing.assert_close(run(*args), gm(*args), check_stride=True)
         args[0].mul_(2)

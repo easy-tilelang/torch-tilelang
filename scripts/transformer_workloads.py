@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 
 import torch
 import torch.nn.functional as F
@@ -82,7 +82,7 @@ def _snapshot_reports(name, reports, expected_backend):
     for part in partitions:
         if not part.compiled or part.kernel_count <= 0 or part.compiled_calls != 2 or part.fallback_calls:
             raise RuntimeError(f"{name} partition did not execute compiled kernels on both inputs: {part!r}")
-        if (part.target_backend, part.execution_backend) != expected_backend:
+        if part.target_backend != expected_backend:
             raise RuntimeError(f"{name} partition ran on an unexpected backend: {part!r}")
 
     partition_ops = [[target.removesuffix(".default").rsplit(".", 1)[-1] for target in part.targets] for part in partitions]
@@ -141,7 +141,6 @@ def compile_attention_control(workload: Workload, config: GraphConfig):
 
 @torch.no_grad()
 def _compile_checked(name, model, reference, batches, config):
-    config = replace(config, strict=True, partition_policy="ordered", fusion="off")
     context = resolve_graph_context(config)
     backend = make_backend(config)
     reports = []
@@ -159,4 +158,4 @@ def _compile_checked(name, model, reference, batches, config):
         # Softmax probabilities average 1/128 in this workload.
         atol = {"softmax": 1e-6, "gelu": 0}.get(name, rtol)
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
-    return compiled, _snapshot_reports(name, reports, (context.module.name, context.execution_backend.name))
+    return compiled, _snapshot_reports(name, reports, context.module.name)

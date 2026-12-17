@@ -10,7 +10,9 @@ from torch_tilelang.schedules.ascend import schedule_primfunc
 from torch_tilelang.schedules.ascend.concat import try_schedule_concat
 from tvm import te, tirx, topi
 
-from tests.ascend.test_backend import _BACKENDS, _capture_backend, _config
+from tests.ascend._targets import runtime_targets
+from torch_tilelang import GraphConfig
+from tests.ascend.test_backend import _capture_backend
 
 
 _CASES = pytest.mark.parametrize(
@@ -49,14 +51,14 @@ def test_concat_cast_rejects_unmatched_computations():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("target,execution_backend", _BACKENDS)
+@runtime_targets
 @_CASES
-def test_profile_concat_cast_executes_once(dtype, axis, shapes, target, execution_backend, kernel_count_timer):
+def test_profile_concat_cast_executes_once(dtype, axis, shapes, target, kernel_count_timer):
     def model(*xs):
         return torch.cat(xs, dim=axis).float()
 
     torch._dynamo.reset()
-    config = _config(target, execution_backend, partition_policy="ordered", fusion="profile")
+    config = GraphConfig(target=target)
     backend, reports = _capture_backend(config)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     inputs = [torch.randn(shape, dtype=dtype, device="npu") for shape in shapes]

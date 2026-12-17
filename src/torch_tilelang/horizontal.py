@@ -9,7 +9,7 @@ from typing import TypeVar
 import torch
 from torch import fx
 
-from .config import GraphConfig
+from .config import _ScheduleConfig
 
 Operand = TypeVar("Operand")
 Output = TypeVar("Output")
@@ -39,7 +39,7 @@ class HorizontalRule:
             previous = current
         return False
 
-    def groups(self, count: int, capacity: int = GraphConfig.num_cores):
+    def groups(self, count: int, capacity: int = _ScheduleConfig.num_cores):
         """Balance launches under the rule's resource bound, preserving order."""
         if not count:
             return
@@ -58,7 +58,7 @@ class HorizontalRule:
 class HorizontalGroups:
     """Outputs belong to one importer invocation and never escape to another graph."""
 
-    def __init__(self, capacity=GraphConfig.num_cores):
+    def __init__(self, capacity=_ScheduleConfig.num_cores):
         if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
             raise ValueError("Horizontal capacity must be a positive integer")
         self.capacity = capacity

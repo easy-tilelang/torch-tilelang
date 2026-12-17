@@ -20,25 +20,25 @@ _CACHE_PROBE = textwrap.dedent(
     import sys
     import torch
     from torch_tilelang import GraphConfig, make_backend
-    from tilelang.jit.adapter.pto import PTOKernelAdapter
+    from torch_tilelang.compat.tilelang import describe_kernel
     from tilelang.jit.kernel import JITKernel
 
     restored = []
-    original_restore = PTOKernelAdapter.from_database.__func__
+    original_restore = JITKernel.from_database.__func__
 
     def restore(cls, *args, **kwargs):
-        adapter = original_restore(cls, *args, **kwargs)
-        restored.append(type(adapter).__name__)
-        return adapter
+        kernel = original_restore(cls, *args, **kwargs)
+        restored.append(describe_kernel(kernel))
+        return kernel
 
-    PTOKernelAdapter.from_database = classmethod(restore)
+    JITKernel.from_database = classmethod(restore)
     if sys.argv[1] == 'reload':
         def forbid_compile(*args, **kwargs):
-            raise AssertionError('Expected PTO disk-cache reload, not compilation')
+            raise AssertionError('PTO disk-cache reload attempted to compile a kernel')
         JITKernel._compile_and_create_adapter = forbid_compile
 
     reports = []
-    backend = make_backend(GraphConfig(target='pto', execution_backend=sys.argv[2], strict=True))
+    backend = make_backend(GraphConfig(target='pto'))
 
     def capture(gm, inputs):
         runner = backend(gm, inputs)
@@ -63,11 +63,15 @@ _CACHE_PROBE = textwrap.dedent(
     torch.testing.assert_close(again, torch.full_like(values, 3))
     status, = reports[-1].partitions
     assert status.compiled and status.compiled_calls == 2 and status.fallback_calls == 0
-    assert status.target_backend == status.execution_backend == 'pto'
-    assert status.kernel_count == 2
+    assert status.target_backend == 'pto'
+    assert status.kernel_count == len(status.kernels) == (1 if status.fusion_decision.accepted else 2)
+    if sys.argv[1] == 'reload':
+        assert all(kernel in restored for kernel in status.kernels)
+    else:
+        assert not restored
     print('PTO_GRAPH_CACHE=' + json.dumps({
-        'restored': restored,
-        'kernel_count': status.kernel_count,
+        'target': status.target_backend,
+        'backend': status.execution_backend,
         'sum': actual.sum().item(),
         'again_sum': again.sum().item(),
     }))
@@ -77,8 +81,7 @@ _CACHE_PROBE = textwrap.dedent(
 
 @tilelang.testing.requires_ascend
 @pytest.mark.pto
-@pytest.mark.parametrize("execution_backend", ["auto", "pto"])
-def test_pto_graph_disk_cache_in_fresh_process(tmp_path, execution_backend):
+def test_pto_graph_disk_cache_in_fresh_process(tmp_path):
     if importlib.util.find_spec("ptodsl") is None or shutil.which("ptoas") is None:
         pytest.skip("PTO execution requires PTODSL, ptoas, and Bisheng")
     try:
@@ -89,7 +92,7 @@ def test_pto_graph_disk_cache_in_fresh_process(tmp_path, execution_backend):
     results = []
     for mode in ("populate", "reload"):
         result = subprocess.run(
-            [sys.executable, "-u", "-c", _CACHE_PROBE, mode, execution_backend],
+            [sys.executable, "-u", "-c", _CACHE_PROBE, mode],
             cwd=tmp_path,
             env=environment,
             text=True,
@@ -100,8 +103,5 @@ def test_pto_graph_disk_cache_in_fresh_process(tmp_path, execution_backend):
         records = [line.removeprefix("PTO_GRAPH_CACHE=") for line in result.stdout.splitlines() if line.startswith("PTO_GRAPH_CACHE=")]
         assert len(records) == 1, result.stdout
         results.append(json.loads(records[0]))
-    assert results[0]["restored"] == []
-    assert results[1]["restored"] == ["PTOKernelAdapter", "PTOKernelAdapter"]
-    assert results[0]["sum"] == results[1]["sum"]
-    assert results[0]["again_sum"] == results[1]["again_sum"]
+    assert results[0] == results[1]
     assert any(tmp_path.rglob("*.so"))

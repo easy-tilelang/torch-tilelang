@@ -12,6 +12,7 @@ from tilelang import tvm
 from tilelang.ascend import language as T
 from tvm import s_tir, te, tirx
 
+from ...config import schedule_limits
 from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
 from .elementwise import has_predicated_access
 from .schedule import UnsupportedScheduleError
@@ -189,10 +190,7 @@ def _complete_output(block, shape):
 
 
 def _settings(config, rows):
-    cores = int(getattr(config, "num_cores", 32))
-    threads = int(getattr(config, "threads", 128))
-    if cores <= 0 or threads <= 0 or threads > 1024:
-        raise ValueError("Ascend graph schedules require positive num_cores and 1 <= threads <= 1024")
+    _, threads, cores = schedule_limits(config)
     return min(cores, rows), threads
 
 

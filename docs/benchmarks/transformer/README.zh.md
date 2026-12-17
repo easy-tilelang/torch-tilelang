@@ -2,20 +2,20 @@
 
 本文记录 2026-12-02 的基线与 Softmax、GELU 对照实验。在 `c348d13` 和 `9386f7e` 之间，BF16 `[4,128,128]` 末轴 Softmax 在 AscendC 和 PTO 上均由 7 次内核调用减至 1 次，完整注意力由 14 次减至 8 次。在 `9386f7e` 和 `459f078` 之间，完整前馈层的 GELU 进入了 TileLang 分区。两组跨版本测量的波动均超过报告稳定加速比所用的 2% 阈值。[Softmax 原始数据](softmax-before-after.json) · [GELU 原始数据](gelu-before-after.json)
 
-`c348d13` 的基线与原生 Softmax 对照使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。后续 Softmax、GELU 跨版本测量记录的是 CANN 9.3.0。各组均使用 PyTorch 2.12.0+cpu、torch-npu 2.12.0.post2、BF16、种子 0、静态形状、有序分区和 `fusion="off"`。基线 JSON 记录的 TileLang 发行包版本为 `0.1.15+gitabaa21cb`，跨版本 JSON 还记录了实际源码提交 TileLang `4b03a249` 和 TVM `5fb5cb27e`。[基线环境](ascendc-attention.json) · [跨版本环境](softmax-before-after.json)
+`c348d13` 的基线与原生 Softmax 对照使用 Ascend 950PR、驱动 25.9.0 和 CANN 9.2.2。后续 Softmax、GELU 跨版本测量记录的是 CANN 9.3.0。各组均使用 PyTorch 2.12.0+cpu、torch-npu 2.12.0.post2、BF16、种子 0、静态形状、有序分区和 当时的未融合基线。基线 JSON 记录的 TileLang 发行包版本为 `0.1.15+gitabaa21cb`，跨版本 JSON 还记录了实际源码提交 TileLang `4b03a249` 和 TVM `5fb5cb27e`。[基线环境](ascendc-attention.json) · [跨版本环境](softmax-before-after.json)
 
 ## 测量当前检出
 
-在已配置 Ascend 的 Python 环境中，从仓库根目录运行。将物理卡号 `7` 替换为分配给当前进程的卡。以下命令测量完整注意力与独立 Softmax，也可将 `--workload` 改为 `ffn` 测量前馈层与 GELU。测 PTO 时使用 `--target pto --execution-backend pto`。[安装手册](../../install.zh.md) · [整图基准脚本](../../../scripts/benchmark_graph.py)
+在已配置 Ascend 的 Python 环境中，从仓库根目录运行。将物理卡号 `7` 替换为分配给当前进程的卡。以下命令测量完整注意力与独立 Softmax，也可将 `--workload` 改为 `ffn` 测量前馈层与 GELU。测 PTO 时使用 `--target pto`。[安装手册](../../install.zh.md) · [整图基准脚本](../../../scripts/benchmark_graph.py)
 
 ```bash
 report_dir=$(mktemp -d)
 ASCEND_RT_VISIBLE_DEVICES=7 OMP_NUM_THREADS=1 PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
-  python scripts/benchmark_graph.py --workload attention --target ascendc --execution-backend tvm_ffi \
+  python scripts/benchmark_graph.py --workload attention --target ascendc \
   --dtype bfloat16 --seed 0 --bench --repeats 5 --output "$report_dir/attention.json"
 ```
 
-JSON 中的 `graph` 给出两次正确性验证的分区与回退计数，`local_operator` 给出局部算子的执行信息，`timing.scopes` 包含各轮 event 和端到端时间（毫秒）。下方历史表格统一换算为微秒。
+JSON 中的 `target` 记录请求的编译目标。`graph` 给出两次正确性验证的分区与回退计数，可在 `graph.graphs[].partitions[]` 中核对代码生成模块和实际执行适配器。`local_operator` 给出局部算子的执行信息，`timing.scopes` 包含各轮 event 和端到端时间（毫秒）。下方历史表格统一换算为微秒。
 
 当前的跨版本基准由各编译子进程上报[软件版本](../launches.zh.md)，汇总在 JSON 顶层的 `versions`。两版源码在 AscendC 和 PTO 上使用的软件版本必须一致，否则脚本会指出不一致的后端和版本组并停止对照。
 
@@ -73,17 +73,15 @@ git clone --quiet --no-checkout . "$bench_dir/repo"
 ```bash
 git -C "$bench_dir/repo" switch --quiet --detach c348d13
 for target in ascendc pto; do
-  adapter=tvm_ffi
-  if [ "$target" = pto ]; then adapter=pto; fi
   for workload in ffn attention; do
     ASCEND_RT_VISIBLE_DEVICES=6 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
       taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_graph.py" \
-      --workload "$workload" --target "$target" --execution-backend "$adapter" --dtype bfloat16 \
+      --workload "$workload" --target "$target" --dtype bfloat16 \
       --seed 0 --bench --repeats 5 --output "$bench_dir/$target-$workload.json"
   done
   ASCEND_RT_VISIBLE_DEVICES=6 OMP_NUM_THREADS=1 PYTHONPATH="$bench_dir/repo/src${PYTHONPATH:+:$PYTHONPATH}" \
     taskset -c 112-115 python "$bench_dir/repo/scripts/benchmark_graph.py" \
-    --workload attention --native-softmax-control --target "$target" --execution-backend "$adapter" \
+    --workload attention --native-softmax-control --target "$target" \
     --dtype bfloat16 --seed 0 --bench --repeats 5 --output "$bench_dir/$target-attention-control.json"
 done
 ```

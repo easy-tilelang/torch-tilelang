@@ -12,6 +12,7 @@ import math
 from tilelang import tvm
 from tvm import s_tir, tirx
 
+from ...config import _ScheduleConfig, schedule_limits
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
@@ -427,7 +428,7 @@ def _vector_width(expression, coordinates, shape, tile_size, threads, config):
     must use the same right-aligned coordinates, with an equally aligned row
     length. More general affine maps use the scalar schedule.
     """
-    requested = int(getattr(config, "vector_width", 0))
+    requested = int(getattr(config, "vector_width", _ScheduleConfig.vector_width))
     if requested not in (0, 1, 4):
         raise ValueError("vector_width must be 0 (automatic), 1, or 4")
     if requested == 1 or not shape or shape[-1] % 4 or tile_size % (threads * 4):
@@ -519,11 +520,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     inlined = preserve_product_rounding(inlined, expression)
     expression = legalize_scalar_arithmetic(expression)
 
-    tile_size = int(getattr(config, "tile_size", 1024))
-    threads = int(getattr(config, "threads", 128))
-    num_cores = int(getattr(config, "num_cores", 32))
-    if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
+    tile_size, threads, num_cores = schedule_limits(config)
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
     if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:
         vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))

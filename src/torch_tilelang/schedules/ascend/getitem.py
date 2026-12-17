@@ -10,6 +10,7 @@ import math
 
 from tvm import tirx
 
+from ...config import schedule_limits
 from ...ops.indexing import match_gather, match_indexed_dot, normalize_index
 from .elementwise import make_simt_kernel
 
@@ -22,11 +23,7 @@ def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     data, first, second, output = buffers
     batch, count = map(int, output.shape)
 
-    tile_size = int(getattr(config, "tile_size", 1024))
-    threads = int(getattr(config, "threads", 128))
-    num_cores = int(getattr(config, "num_cores", 32))
-    if min(tile_size, threads, num_cores) <= 0 or threads > 1024:
-        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
+    tile_size, threads, num_cores = schedule_limits(config)
 
     size = batch * count
     num_tiles = (size + tile_size - 1) // tile_size
@@ -69,10 +66,8 @@ def try_schedule_indexed_dot(func, config):
     x, y, ii, jj, output = buffers
     batch, rows, width = map(int, x.shape)
     cols, count = int(y.shape[1]), int(ii.shape[0])
-    threads = int(getattr(config, "threads", 128))
-    grid = min(int(getattr(config, "num_cores", 32)), math.ceil(batch * count / threads))
-    if not 0 < threads <= 1024 or grid < 1:
-        raise ValueError("Invalid indexed dot launch shape")
+    _, threads, cores = schedule_limits(config)
+    grid = min(cores, math.ceil(batch * count / threads))
     core = tirx.Var("core", "int32")
     lane = tirx.Var("lane", "int32")
     step = tirx.Var("step", "int32")

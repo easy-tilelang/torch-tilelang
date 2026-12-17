@@ -15,8 +15,8 @@ def model(x, bias):
 
 
 @pytest.mark.parametrize("options", [
-    pytest.param({"strict": True}, id="default"),
-    pytest.param({"strict": True, "target": "pto"}, id="pto", marks=pytest.mark.pto),
+    pytest.param({}, id="default"),
+    pytest.param({"target": "pto"}, id="pto", marks=pytest.mark.pto),
 ])
 def test_torch_compile(device, dtype, seed, options):
     torch.manual_seed(seed)

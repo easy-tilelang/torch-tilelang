@@ -8,9 +8,10 @@ from torch_tilelang.schedules.ascend.elementwise import schedule_elementwise
 from tvm import te
 
 from tests._ir import calls
+from tests.ascend._targets import TARGETS
 
 
-@pytest.mark.parametrize("target", ["ascend", pytest.param("pto", marks=pytest.mark.pto)])
+@pytest.mark.parametrize("target", TARGETS)
 def test_exact_gelu_lowers_to_one_vector_function(target):
     # This tail uses scalar memory accesses, complementing the aligned FFN.
     x = te.placeholder((7, 65), "bfloat16")
