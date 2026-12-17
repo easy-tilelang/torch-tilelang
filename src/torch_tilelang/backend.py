@@ -20,13 +20,13 @@ from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
-from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
+from .fx_embedding_bag import BAG_SUM_TARGETS, materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
     CAST_METHODS, UnsupportedMatmulMode, autocast_dtype, cast_args, has_global_forward_hooks, is_plain_module,
     is_plain_reshape_source, is_plain_tensor, npu_matmul_mode, paired_index, paired_index_args, rms_norm_argument_reason,
     reshape_contiguous, transpose_view_input,
 )
-from .fx_reference import PartitionSources, can_profile_reference, requires_native_dispatch
+from .fx_reference import PLAIN_TENSORS, PartitionSources, can_profile_reference, has_dispatch_mode, requires_native_dispatch
 from .fx_views import materialize_views, rewrite_bmm_transposes
 from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
 from .ordered import NativeNodeReport, partition_in_order
@@ -154,6 +154,7 @@ class _CompiledPartition(torch.nn.Module):
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._view_inputs = _explicit_view_inputs(original.graph)
+        self._has_indices = any(n.target in (paired_index, *BAG_SUM_TARGETS) for n in original.graph.nodes)
         self._plans: list[_CompiledPartition._Plan] = []
         self._reported_plan = None
         self._target_backend = report.target_backend
@@ -165,18 +166,25 @@ class _CompiledPartition(torch.nn.Module):
         return device, import_partition(self.original, args)
 
     def _prepare_dispatch(self, args):
-        from .guards import check_native_guards
+        from .guards import check_native_guards, guard_native_accesses
 
-        # A reference can mutate inputs or change the calculation. Check
-        # index constraints before invoking it once outside the lock. Keep
-        # user modes out of planning and avoid compiling unguarded graphs.
-        with torch._C.DisableTorchFunction(), torch._C._DisableTorchDispatch(), torch.no_grad():
+        reason = "Custom tensor dispatch requires native Torch"
+        reference = self.reference.forward
+        if not self._has_indices:
+            return reference, reason, None
+        # Subclasses and modes can reinterpret the entire access. An
+        # overridden integer view can change the indices before the read.
+        if (has_dispatch_mode() or any(type(value) not in PLAIN_TENSORS for value in args)
+                or any(not args[i].dtype.is_floating_point and not is_plain_reshape_source(args[i]) for i in self._view_inputs)):
+            return guard_native_accesses(reference), reason, None
+        # Preserve early bounds errors before unrelated user side effects.
+        with torch.no_grad():
             try:
                 _, mod = self._import(args)
             except UnsupportedGraphError as error:
-                return self.reference.forward, str(error), None
+                return reference, str(error), None
             check_native_guards(mod, args)
-        return self.reference.forward, "Custom tensor dispatch requires native Torch", None
+        return reference, reason, None
 
     def _prepare(self, args):
         from .fusion import compare_native, validate_runner
@@ -463,7 +471,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         _normalize_paired_indexing(partitioned)
         _expand_rms_norm_modules(partitioned)
         report = GraphReport()
-        planned = partition_in_order(partitioned, placeholders, validate_inputs, report)
+        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)
         if not planned:
             return publish(_fallback(original, "Graph has no supported Ascend partitions", report))
         for name, (node_names, targets) in planned.items():

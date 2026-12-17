@@ -9,6 +9,46 @@ from torch_tilelang import GraphConfig, make_backend
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("source", ["cpu", "npu"])
+@pytest.mark.parametrize("convert,op", [
+    (lambda x, peer: x.to(peer, True), "to"),
+    (lambda x, peer: x.type_as(peer), "type_as"),
+], ids=["non-blocking", "type-as"])
+def test_plain_fx_peer_cast_preserves_compiled_consumer(source, convert, op):
+    def activate(x, peer):
+        return convert(x, peer).relu()
+
+    x = torch.linspace(-1, 1, 192, device=source).reshape(6, 32)
+    peer = torch.ones(1, device="npu", dtype=torch.float16)
+    run = make_backend(GraphConfig(compare_native=False))(torch.fx.symbolic_trace(activate), (x, peer))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value, peer), activate(value, peer), check_stride=True)
+    part, = run.graph_report.partitions
+    assert part.targets == (("relu",) if source == "cpu" else (op, "relu"))
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+def test_registered_cast_source_stays_live_across_devices():
+    class Transfer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("source", torch.linspace(-1, 1, 192).reshape(6, 32))
+
+        def forward(self, peer):
+            return self.source.to(peer, non_blocking=True).relu()
+
+    gm = torch.fx.symbolic_trace(Transfer())
+    peer = torch.ones(1, device="npu", dtype=torch.float16)
+    run = make_backend()(gm, (peer,))
+    for _ in range(2):
+        torch.testing.assert_close(run(peer), gm(peer))
+        gm.source.neg_()
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("source,targets", [
     ("cpu", ("sum", "relu")),
     ("npu", ("relu",)),

@@ -174,6 +174,25 @@ def test_native_profile_rejects_user_dispatch_but_supports_default_device():
     assert not can_profile_reference((x,))
 
 
+def test_standalone_native_reshape_preserves_variadic_arguments(monkeypatch):
+    x = torch.arange(6.)
+    gm = torch.fx.symbolic_trace(lambda x: x.reshape(2, -1).sin().relu())
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    expected = gm(x)
+    torch.testing.assert_close(run(x), expected)
+    calls = []
+
+    def reshape(*shape):
+        calls.append(shape)
+        return torch.Tensor.reshape(x, *shape)
+
+    x.reshape = reshape
+    torch.testing.assert_close(run(x), expected)
+    assert calls == [(2, -1)]
+    part, = run.graph_report.partitions
+    assert part.node_names == ("relu",) and part.compiled_calls == 2
+
+
 def test_tensor_override_bypasses_cached_plan_and_candidate_validation(monkeypatch):
     x = torch.arange(-2., 3.)
     gm = torch.fx.symbolic_trace(lambda x: x.relu() + 1)

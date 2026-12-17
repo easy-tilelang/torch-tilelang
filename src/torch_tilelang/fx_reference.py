@@ -11,11 +11,18 @@ from torch.utils._device import DeviceContext
 from .errors import UnsupportedGraphError
 
 
-_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
+PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
 _TENSOR_MEMBERS = frozenset(dir(torch.Tensor)) | frozenset(dir(torch.nn.Parameter))
 # Only inputs feeding a view depend on these methods. For example, flattening
 # a projection's input never calls a view method on its weight.
 _DISPATCH_MEMBERS = _TENSOR_MEMBERS - {"view", "reshape"}
+
+
+def has_dispatch_mode():
+    # A default device installs a built-in TorchFunctionMode.
+    return torch._C._len_torch_dispatch_stack() or any(
+        type(mode) is not DeviceContext for mode in torch.overrides._get_current_function_mode_stack()
+    )
 
 
 def requires_native_dispatch(inputs, *, view_inputs=()) -> bool:
@@ -24,16 +31,12 @@ def requires_native_dispatch(inputs, *, view_inputs=()) -> bool:
     Torch functions and modules can call tensor methods indirectly. FX call_method
     nodes alone cannot identify those calls. Unrelated metadata is harmless.
     """
-    if torch._C._len_torch_dispatch_stack():
-        return True
-    # A default device installs a built-in TorchFunctionMode. User modes can
-    # observe or change each invocation, including calls on a cached plan.
-    if any(type(mode) is not DeviceContext for mode in torch.overrides._get_current_function_mode_stack()):
+    if has_dispatch_mode():
         return True
     for i, value in enumerate(inputs):
         # Host indices can be tensor subclasses too. Their layout does not
         # identify their Python behavior, and even metadata reads can dispatch.
-        if type(value) not in _PLAIN_TENSORS:
+        if type(value) not in PLAIN_TENSORS:
             return True
         members = _TENSOR_MEMBERS if i in view_inputs else _DISPATCH_MEMBERS
         if not members.isdisjoint(vars(value)):
@@ -79,6 +82,32 @@ class PartitionSources:
         """Original FX call sites, including operations absorbed by earlier rewrites."""
         return {node.name: [self.nodes[i].name for i in node.meta[_KEY].operations]
                 for node in partition.graph.nodes if node.op.startswith("call_")}
+
+    def restore_native(self, graph, regions):
+        """Keep lowering-only rewrites inside compiled regions."""
+        compiled = {node for region in regions for node in region}
+        values = {self.nodes[i]: node for node in graph.nodes if _KEY in node.meta
+                  for i in node.meta[_KEY].results}
+        for node in list(graph.nodes):
+            if node in compiled or not node.op.startswith("call_"):
+                continue
+            origin = node.meta[_KEY]
+            ops = [self.nodes[i] for i in origin.operations]
+            if len(ops) == 1 and (ops[0].op, ops[0].target) == (node.op, node.target):
+                continue
+            # Rebind to the current graph, including outputs of earlier regions.
+            # Never replay an upstream producer to recover a native call.
+            with graph.inserting_before(node):
+                for op in ops:
+                    values[op] = graph.node_copy(op, values.__getitem__)
+            result = values[self.nodes[origin.results[0]]]
+            result.meta[_KEY] = origin
+            node.replace_all_uses_with(result)
+            lifted = [arg for arg in node.all_input_nodes if arg.op == "get_attr" and _KEY not in arg.meta]
+            graph.erase_node(node)
+            for arg in lifted:
+                if not arg.users:
+                    graph.erase_node(arg)
 
     def reference(self, partition: fx.GraphModule) -> fx.GraphModule:
         """Bind original operations to the partition ABI, without following external producers."""

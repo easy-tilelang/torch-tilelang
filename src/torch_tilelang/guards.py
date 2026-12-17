@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import NamedTuple
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode, _pop_mode, _pop_mode_temporarily, _push_mode
 from tvm import relax
 
 from .errors import UnsupportedGraphError
@@ -103,6 +105,40 @@ def check_native_guards(mod, args):
             raise UnsupportedGraphError("Native dispatch requires input-backed indices")
         checks.append(guard)
     check_guards(checks, args)
+
+
+class _NativeAccessChecks(TorchDispatchMode):
+    """Check concrete indices after user transformations, before the Torch kernel."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        # Never inspect a wrapper's storage. Its own dispatch owns the access.
+        if not types:
+            with torch._C.DisableTorchFunction():
+                if func is torch.ops.aten.index.Tensor:
+                    table, indices = args
+                    if table.ndim == len(indices) == 3 and indices[0] is None and all(
+                        isinstance(v, torch.Tensor) and v.dtype in (torch.int32, torch.int64) and v.ndim == 1 and v.numel()
+                        for v in indices[1:]
+                    ):
+                        check_guards((IndexGuard(i, table.shape[i], "paired", i) for i in (1, 2)), indices)
+                elif func in (torch.ops.aten._embedding_bag.default, torch.ops.aten._embedding_bag_forward_only.default):
+                    table, rows, offsets = args[:3]
+                    if rows.numel() and offsets.numel():
+                        check_guards((IndexGuard(1, table.shape[0], "rows"), IndexGuard(2, rows.numel(), "offsets")), args)
+        return func(*args, **(kwargs or {}))
+
+
+def guard_native_accesses(reference):
+    def run(*args):
+        # Place checks below user modes without calling their enter/exit hooks.
+        with ExitStack() as stack:
+            modes = [stack.enter_context(_pop_mode_temporarily()) for _ in range(torch._C._len_torch_dispatch_stack())]
+            stack.enter_context(_NativeAccessChecks())
+            for mode in reversed(modes):
+                _push_mode(mode)
+                stack.callback(_pop_mode)
+            return reference(*args)
+    return run
 
 
 def eliminate_dead_code(mod):

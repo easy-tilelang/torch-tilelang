@@ -119,9 +119,9 @@ def check_node(node, submodules, placeholders, validate_inputs, *, inferred=None
         if not specs:
             raise UnsupportedGraphError("missing tensor operands")
         output = planning_output(node, name, placeholders, operands)
-        result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None
+        result = TensorSpec.from_tensor(output, output.device) if isinstance(output, torch.Tensor) else None
         call = Call(node, name, module, specs, result)
-        amp_dtype = implicit_cast(call, submodules, operands, options)
+        amp_dtype = implicit_cast(call, submodules, options)
         if inferred is not None:
             record_result(call, operands, inferred, options, amp_dtype, placeholders)
             output = example_value(node, placeholders)
