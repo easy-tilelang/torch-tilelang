@@ -1,0 +1,123 @@
+"""User tensor methods must execute once even when Torch calls them indirectly."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import tilelang.testing
+from torch_tilelang import make_backend
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("fn", [
+    lambda x: F.softmax(x, dim=-1),
+    torch.nn.Sequential(torch.nn.Softmax(dim=-1)),
+], ids=["function", "module"])
+def test_indirect_method_override_is_never_profiled(fn):
+    x = torch.randn(1, 2, 128, device="npu")
+    expected = fn(x)
+    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
+    part, = run.graph_report.partitions
+    calls = []
+
+    def activate(*args, **kwargs):
+        calls.append(1)
+        return torch.Tensor.softmax(x, *args, **kwargs)
+
+    x.softmax = activate
+    torch.testing.assert_close(run(x), expected, check_stride=True)
+    assert len(calls) == part.fallback_calls == 1
+
+    del x.softmax
+    torch.testing.assert_close(run(x), expected, check_stride=True)
+    assert part.compiled and part.fallback_reason is None
+
+    x.softmax = activate
+    torch.testing.assert_close(run(x), expected, check_stride=True)
+    assert len(calls) == part.fallback_calls == 2
+
+
+@tilelang.testing.requires_ascend
+def test_guarded_dispatch_returns_the_single_user_result():
+    x = torch.arange(24, dtype=torch.float32, device="npu").reshape(2, 3, 4)
+    index = torch.tensor([0, 1], device=x.device)
+    gm = torch.fx.symbolic_trace(lambda x, i: x.relu()[:, i, i])
+    run = make_backend()(gm, (x, index))
+    initial = x.clone()
+
+    def activate():
+        result = x.square()
+        x.add_(1)
+        return result
+
+    x.relu = activate
+    torch.testing.assert_close(run(x, index), initial.square()[:, index, index])
+    torch.testing.assert_close(x, initial + 1)
+    index.fill_(3)
+    with pytest.raises(IndexError, match="dimension 1"):
+        run(x, index)
+    torch.testing.assert_close(x, initial + 1)
+
+
+@tilelang.testing.requires_ascend
+def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
+    calls = []
+
+    class CustomIndex(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.__getitem__:
+                calls.append("index")
+                data, (sl, i, j) = args
+                return data[sl, i.as_subclass(torch.Tensor).flip(0), j]
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    def reshape(*shape):
+        calls.append("reshape")
+        return torch.Tensor.reshape(x, *shape).half()
+
+    gm = torch.fx.symbolic_trace(lambda x, y, i, j: y[:, i, j].to(x.reshape(-1)))
+    x = torch.randn(2, 3, device="npu")
+    y = torch.arange(24., device="npu").reshape(2, 3, 4)
+    i = torch.tensor([0, 1])
+    run = make_backend()(gm, (x, y, i, i))
+    part, = run.graph_report.partitions
+    torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
+    first = part.fusion_decision
+    torch.testing.assert_close(run(x, y, i.as_subclass(CustomIndex), i), y[:, i.flip(0), i])
+    x.reshape = reshape
+    torch.testing.assert_close(run(x, y, i, i), y[:, i, i].half())
+    assert calls == ["index", "reshape"] and part.fallback_calls == 2
+    del x.reshape
+    torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
+    assert part.compiled and part.fusion_decision is first
+
+
+@tilelang.testing.requires_ascend
+def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
+    gm = torch.fx.symbolic_trace(lambda x, t, i: x.to(tensor=t[:, i, i]))
+    x = torch.arange(4., device="npu")
+    t = torch.randn(2, 3, 4, device="npu")
+    i = torch.tensor([0, 1], device="npu")
+    run = make_backend()(gm, (x, t, i))
+    assert run(x, t, i) is x
+    part, = run.graph_report.partitions
+    assert part.compiled and part.kernel_count == 0
+    calls = []
+
+    class CastToHalf(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.to:
+                calls.append(1)
+                return args[0].half()
+            return func(*args, **(kwargs or {}))
+
+    with CastToHalf():
+        actual = run(x, t, i)
+        i.fill_(3)
+        with pytest.raises(IndexError, match="dimension 1"):
+            run(x, t, i)
+    torch.testing.assert_close(actual, x.half())
+    assert calls == [1]
+    i.fill_(-1)
+    assert run(x, t, i) is x

@@ -4,9 +4,41 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+import torch
 from torch import fx
+from torch.utils._device import DeviceContext
 
 from .errors import UnsupportedGraphError
+
+
+_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
+_TENSOR_MEMBERS = frozenset(dir(torch.Tensor)) | frozenset(dir(torch.nn.Parameter))
+# Only inputs feeding a view depend on these methods. For example, flattening
+# a projection's input never calls a view method on its weight.
+_DISPATCH_MEMBERS = _TENSOR_MEMBERS - {"view", "reshape"}
+
+
+def requires_native_dispatch(inputs, *, view_inputs=()) -> bool:
+    """Recognize instance overrides without calling them or inspecting tensor data.
+
+    Torch functions and modules can call tensor methods indirectly. FX call_method
+    nodes alone cannot identify those calls. Unrelated metadata is harmless.
+    """
+    if torch._C._len_torch_dispatch_stack():
+        return True
+    # A default device installs a built-in TorchFunctionMode. User modes can
+    # observe or change each invocation, including calls on a cached plan.
+    if any(type(mode) is not DeviceContext for mode in torch.overrides._get_current_function_mode_stack()):
+        return True
+    for i, value in enumerate(inputs):
+        # Host indices can be tensor subclasses too. Their layout does not
+        # identify their Python behavior, and even metadata reads can dispatch.
+        if type(value) not in _PLAIN_TENSORS:
+            return True
+        members = _TENSOR_MEMBERS if i in view_inputs else _DISPATCH_MEMBERS
+        if not members.isdisjoint(vars(value)):
+            return True
+    return False
 
 
 class _Origin(NamedTuple):

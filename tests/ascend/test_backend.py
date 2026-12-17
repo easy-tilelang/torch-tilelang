@@ -835,6 +835,8 @@ def test_torch_compile_gemm_singleton_k(dtype, target, monkeypatch):
     ],
 )
 def test_torch_compile_bmm(batch, m, k, n, dtype, entry, target, monkeypatch):
+    from tilelang.jit.kernel import JITKernel
+
     def model(a, b):
         if entry == "method":
             return a.bmm(b)
@@ -868,9 +870,21 @@ def test_torch_compile_bmm(batch, m, k, n, dtype, entry, target, monkeypatch):
     a, b = a.to("npu"), b.to("npu")
     expected = torch.bmm(a, b).cpu()
     assert (expected[:, 0, 0] == 1).all()
+    # Both the baseline and the fused cast can compile a batched GEMM.
+    # Count only launches of the selected plan on the second call.
+    prepared = len(kernels)
+    launches = []
+    launch = JITKernel.__call__
+
+    def capture(kernel, *args):
+        launches.append(kernel.prim_func.attrs.get("tl.graph_schedule"))
+        return launch(kernel, *args)
+
+    monkeypatch.setattr(JITKernel, "__call__", capture)
     torch.testing.assert_close(compiled(a, b).cpu(), expected, rtol=0, atol=0)
     _assert_graph_kernels(reports, kernels, target, {"batched_gemm"})
-    assert sum(kernel.prim_func.attrs.get("tl.graph_schedule") == "batched_gemm" for kernel in kernels) == 1
+    assert len(kernels) == prepared
+    assert launches.count("batched_gemm") == 1
 
 
 @tilelang.testing.requires_ascend
@@ -1288,8 +1302,10 @@ def test_autocast_intermediate_before_view_and_cast(op, dtype):
         assert op(x).dtype == torch.float32
         torch.testing.assert_close(compiled(x), model(x))
     (report,) = reports
-    (part,) = report.partitions
-    assert part.fallback_calls == 2 and "dtype" in part.fallback_reason
+    # The implicit promotion stays in Torch. The remaining view and
+    # same-dtype cast have no standalone computation to compile.
+    assert not report.partitions
+    assert "autocast" in report.native_nodes[0].reason
 
 
 @tilelang.testing.requires_ascend

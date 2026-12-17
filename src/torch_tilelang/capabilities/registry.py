@@ -8,7 +8,7 @@ from ..errors import UnsupportedGraphError
 from ..fx_embedding_bag import BAG_NAMES
 from ..fx_ops import (
     CAST_METHODS, FUNCTION_NAMES, GEMM_NAMES, example_value, function_name, function_target_reason,
-    gemm_precision_reason, is_plain_module, tensor_mutation_reason, transpose_view_input,
+    gemm_precision_reason, is_device_query, is_plain_module, tensor_mutation_reason, transpose_view_input,
 )
 from ..layout import input_layout_reason
 from .common import input_reason, output_reason
@@ -16,7 +16,7 @@ from .concat import concat
 from .core import Call, CapabilityResult, SupportStatus, TensorSpec
 from .elementwise import BINARY, POSITIONAL_UNARY, activation, arithmetic, require_positional_operands
 from .indexing import embedding_bag, paired_index
-from .inference import NATIVE_OVERLOADS, NATIVE_UNARY, record_result
+from .inference import NATIVE_OVERLOADS, NATIVE_OPERATORS, PlanningTensor, implicit_cast, planning_output, record_result
 from .matrix import addmm, linear, matmul
 from .normalization import rms_norm
 from .reduction import reduction
@@ -57,6 +57,8 @@ def _resolve(node, submodules):
     elif node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload) and node.target in NATIVE_OVERLOADS:
         # Keep the overload name distinct from any lowerable method of the same name.
         name = node.target.__name__
+    elif is_device_query(node):
+        name = "device"
     elif node.op in ("call_function", "call_method"):
         method = node.op == "call_method"
         reason = tensor_mutation_reason(node) if method else function_target_reason(node)
@@ -68,7 +70,7 @@ def _resolve(node, submodules):
             name = "dtype"
         else:
             name = node.target if method else function_name(node.target)
-            if name not in (_METHODS if method else FUNCTION_NAMES) and name not in NATIVE_UNARY:
+            if name not in (_METHODS if method else FUNCTION_NAMES) and name not in NATIVE_OPERATORS:
                 raise UnsupportedGraphError("native operator outside the TileLang capability set")
     else:
         raise UnsupportedGraphError("not an operator call")
@@ -97,32 +99,40 @@ def check_node(node, submodules, placeholders, validate_inputs, *, inferred=None
         name, module = _resolve(node, submodules)
         if not node.users:
             raise UnsupportedGraphError("unused result retained in original order")
-        specs, tensors, options = {}, [], {}
+        operands, tensors, options = {}, [], {}
+        specs = {}
         for arg in _tensor_operands(node):
             value = example_value(arg, placeholders)
             if isinstance(value, torch.Tensor):
-                specs[arg] = TensorSpec.from_tensor(value)
+                operands[arg] = PlanningTensor.from_tensor(value, value.device)
                 tensors.append(value)
             elif arg in placeholders or "val" in arg.meta or "example_value" in arg.meta:
                 # A native option such as a dtype or device may be a graph input.
                 options[arg] = value
+                continue
+            elif inferred is not None and arg in inferred:
+                operands[arg] = inferred[arg]
             else:
-                specs[arg] = inferred.get(arg) if inferred is not None else None
+                specs[arg] = None
+                continue
+            specs[arg] = operands[arg].spec
         if not specs:
             raise UnsupportedGraphError("missing tensor operands")
-        output = example_value(node, placeholders)
+        output = planning_output(node, name, placeholders, operands)
         result = TensorSpec.from_tensor(output) if isinstance(output, torch.Tensor) else None
         call = Call(node, name, module, specs, result)
-        # A native boundary can still provide logical facts to its consumers.
-        # Keep them separate from the actual result and physical layout checks.
+        amp_dtype = implicit_cast(call, submodules, operands, options)
         if inferred is not None:
-            record_result(call, tensors, inferred, options)
+            record_result(call, operands, inferred, options, amp_dtype, placeholders)
+            output = example_value(node, placeholders)
         if options:
             raise UnsupportedGraphError("non-tensor operand")
-        reason = input_reason(node, submodules, placeholders) or gemm_precision_reason(node, placeholders)
+        reason = input_reason(node, submodules, placeholders, operands) or gemm_precision_reason(node, placeholders)
         if reason:
             raise UnsupportedGraphError(reason)
         _check(call)
+        if amp_dtype is not None:
+            raise UnsupportedGraphError(f"{name} requires native Torch autocast to {amp_dtype}")
         if result is None and name != "dtype" and ("example_value" in node.meta or "val" in node.meta):
             raise UnsupportedGraphError("non-tensor result")
         if result is None:

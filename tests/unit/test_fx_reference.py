@@ -154,3 +154,81 @@ def test_original_tuple_projections_survive_reordered_bag_operands(monkeypatch, 
     graph, = force_fallback
     assert sum(n.target is torch.ops.aten.embedding_bag.default for n in graph.nodes) == 1
     assert run.graph_report.partitions[0].fallback_calls == 2
+
+
+def test_tensor_override_bypasses_cached_plan_and_candidate_validation(monkeypatch):
+    x = torch.arange(-2., 3.)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu() + 1)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    part, = run.graph_report.partitions
+    expected = gm(x)
+    torch.testing.assert_close(run(x), expected)
+    calls = []
+
+    def activate():
+        calls.append(1)
+        return x.square()
+
+    x.relu = activate
+    for step in (1, 2):
+        torch.testing.assert_close(run(x), x.square() + 1)
+        assert len(calls) == part.fallback_calls == step
+        assert "dispatch" in part.fallback_reason
+    del x.relu
+    torch.testing.assert_close(run(x), expected)
+    assert part.compiled_calls == 2 and part.fallback_reason is None
+
+
+def test_tensor_override_keeps_dynamic_checks_before_reference(monkeypatch):
+    x = torch.randn(2, 3, 4)
+    index = torch.tensor([0, 1])
+    gm = torch.fx.symbolic_trace(lambda x, i: x.relu()[:, i, i])
+    calls = []
+
+    def activate():
+        calls.append(1)
+        result = x.square()
+        x.add_(1)
+        return result
+
+    def compile_kernel(func, _):
+        if "relu" in str(func.attrs["global_symbol"]):
+            return lambda data, out: out.copy_(torch.relu(data))
+        return lambda data, rows, cols, out: out.copy_(data[:, rows, cols])
+
+    x.relu = activate
+    run = _cpu_backend(monkeypatch, compiler=compile_kernel)(gm, (x, index))
+    initial = x.clone()
+    torch.testing.assert_close(run(x, index), initial.square()[:, index, index])
+    torch.testing.assert_close(x, initial + 1)
+    part, = run.graph_report.partitions
+    assert part.fallback_calls == 1 and part.fusion_decision is None and len(calls) == 1
+    index.fill_(3)
+    with pytest.raises(IndexError, match="dimension 1"):
+        run(x, index)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("warm", [True, False])
+def test_custom_mode_observes_one_call_and_does_not_change_cached_dispatch(monkeypatch, warm):
+    x = torch.arange(-3., 4.)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu() + 1)
+    run = _cpu_backend(monkeypatch)(gm, (x,))
+    calls = []
+
+    class UseSquare(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.relu:
+                calls.append(1)
+                return args[0].square()
+            return func(*args, **(kwargs or {}))
+
+    if warm:
+        torch.testing.assert_close(run(x), gm(x))
+    with UseSquare():
+        actual = run(x)
+    torch.testing.assert_close(actual, x.square() + 1)
+    assert calls == [1]
+    torch.testing.assert_close(run(-x), gm(-x))
+    part, = run.graph_report.partitions
+    assert part.fallback_calls == 1 and part.compiled_calls == 1 + warm

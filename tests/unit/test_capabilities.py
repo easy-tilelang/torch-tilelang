@@ -440,6 +440,31 @@ def test_known_strided_input_does_not_hide_compilable_consumer(monkeypatch):
     assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
 
 
+@pytest.mark.parametrize("fn,compiled", [
+    (lambda x: x[::2].relu().sum(-1), ("sum",)),
+    (lambda x: x[..., 1:].relu().sum(-1), ("sum",)),
+    (lambda x: x[1:].relu().sum(-1), ("relu", "sum")),
+    (lambda x: x[1:].contiguous().sum(-1).relu(), ("relu",)),
+    (lambda x: x[1:].to(device=x.device).sum(-1).relu(), ("relu",)),
+    (lambda x: x[::2].detach().sum(-1).relu(), ("relu",)),
+    (lambda x: x[1:].to(torch.float32).sum(-1).relu(), ("relu",)),
+    (lambda x: x[1:].to(torch.float32, copy=True).sum(-1).relu(), ("sum", "relu")),
+    (lambda x: x.t().clone().sum(-1).relu(), ("relu",)),
+    (lambda x: x[::2].clone().sum(-1).relu(), ("sum", "relu")),
+    (lambda x: x.narrow(1, 1, 2).sum(-1).relu(), ("relu",)),
+    (lambda x: x[0].expand(3, -1).sum(-1).relu(), ("relu",)),
+    (lambda x: torch.ops.aten.slice.Tensor(x, 0, 0, 6, 2).sum(-1).relu(), ("relu",)),
+], ids=["step", "columns", "offset-pointwise", "already-contiguous", "same-device", "detach", "identity-cast", "copy",
+        "clone-transpose", "clone-strided", "narrow", "expand", "aten-slice"])
+def test_plain_fx_layout_restrictions_stop_at_fresh_results(monkeypatch, fn, compiled):
+    x = torch.arange(-12.0, 12.0).reshape(6, 4)
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), (x,))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), fn(value), check_stride=True)
+    part, = run.graph_report.partitions
+    assert part.targets == compiled and part.compiled_calls == 2 and not part.fallback_calls
+
+
 @pytest.mark.parametrize("fn,valid,unsupported", [
     (lambda x: x + 1, (torch.arange(7.0),), (torch.arange(7),)),
     (lambda x: x.relu().sum(0), (torch.arange(7.0),), (torch.ones(2, 3),)),

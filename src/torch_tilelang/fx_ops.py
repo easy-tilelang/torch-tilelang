@@ -156,8 +156,12 @@ def transpose_contiguous(x):
 
 
 GEMM_NAMES = {"mm", "matmul", "bmm", "bmm_nt"}
-_FIXED_DTYPES = {"float": torch.float32, "half": torch.float16, "bfloat16": torch.bfloat16}
-CAST_METHODS = {"to", "type_as", *_FIXED_DTYPES}
+_FIXED_DTYPES = {
+    "float": torch.float32, "half": torch.float16, "bfloat16": torch.bfloat16, "double": torch.float64,
+    "bool": torch.bool, "byte": torch.uint8, "char": torch.int8, "short": torch.int16, "int": torch.int32, "long": torch.int64,
+}
+CAST_METHODS = {"to", "type_as", "float", "half", "bfloat16"}
+NATIVE_CAST_METHODS = _FIXED_DTYPES.keys() - CAST_METHODS
 ATEN_CASTS = {
     torch.ops.aten.to.dtype, torch.ops.aten.to.device, torch.ops.aten.to.other,
     torch.ops.aten.to.dtype_layout, torch.ops.aten._to_copy.default, torch.ops.aten.type_as.default,
@@ -167,6 +171,9 @@ _FRESH_ELEMENTWISE = frozenset({
     "add", "sub", "subtract", "mul", "multiply", "div", "divide", "true_divide", "truediv",
     "relu", "gelu", "silu", "rsqrt", "sqrt", "exp", "square", "pow", "__pow__",
 })
+# NPU allocates canonical rows even where Meta follows the input strides.
+# GELU preserves dense transposes, as do conversions and preserve-format copies.
+NPU_CONTIGUOUS_RESULTS = (_FRESH_ELEMENTWISE - {"gelu"}) | {"sigmoid", "sin", "cos", "tanh", "neg", "rms_norm"}
 _RMS_NORM_SIGNATURE = inspect.signature(torch.nn.functional.rms_norm)
 
 
@@ -183,6 +190,11 @@ class CastArgs(NamedTuple):
     non_blocking: bool | torch.fx.Node = False
 
 
+def is_device_query(node: torch.fx.Node) -> bool:
+    return (node.op == "call_function" and node.target is getattr and len(node.args) == 2 and not node.kwargs
+            and isinstance(node.args[0], torch.fx.Node) and node.args[1] == "device")
+
+
 def _bind_to(node, options):
     # Tensor and dtype operands both supply the result dtype. A positional
     # device (including a traced x.device) shifts the dtype slot.
@@ -190,7 +202,7 @@ def _bind_to(node, options):
     if isinstance(first, torch.fx.Node) and options is not None:
         first = options.get(first, first)
     device_operand = isinstance(first, torch.fx.Node) and (
-        (first.target is getattr and len(first.args) == 2 and first.args[1] == "device")
+        is_device_query(first)
         or "dtype" in node.kwargs or (len(node.args) > 2 and isinstance(node.args[2], torch.dtype))
     )
     if "tensor" in node.kwargs:
@@ -459,18 +471,29 @@ def check_fp32_matmul(device: torch.device) -> None:
         raise UnsupportedMatmulMode(mode)
 
 
-def npu_autocast_constraint(node: torch.fx.Node, submodules, dtype: str) -> str | None:
-    """Return the compatible AMP dtype, 'disabled', or None for an unrestricted result."""
+def npu_autocast_policy(node: torch.fx.Node, submodules, *, options=None) -> str | None:
+    """Select the Torch precision rule shared by FX planning and imported plans."""
     if is_matrix_op(node, submodules):
-        return dtype if dtype in ("float16", "bfloat16") else "disabled"
+        return "lower_precision_fp"
     module = submodules[node.target] if node.op == "call_module" else None
     name = node.target if node.op == "call_method" else function_name(node.target)
-    if dtype in ("float16", "bfloat16") and (
-        isinstance(module, torch.nn.Softmax)
-        or (name == "softmax" and softmax_args(node).dtype is None)
-        or (name == "sum" and node.kwargs.get("dtype") is None)
-        or name in ("exp", "rsqrt", "square", "pow", "__pow__")
-    ):
+    if name in ("softmax", "sum"):
+        dtype = softmax_args(node).dtype if name == "softmax" else node.kwargs.get("dtype")
+        # FX can supply an optional dtype via a non-tensor graph input.
+        if options is not None and isinstance(dtype, torch.fx.Node):
+            dtype = options.get(dtype, dtype)
+        return "fp32" if dtype is None else None
+    if isinstance(module, torch.nn.Softmax) or name in ("exp", "rsqrt", "square", "pow", "__pow__"):
+        return "fp32"
+    return None
+
+
+def npu_autocast_constraint(node: torch.fx.Node, submodules, dtype: str) -> str | None:
+    """Return the compatible AMP dtype, 'disabled', or None for an unrestricted result."""
+    policy = npu_autocast_policy(node, submodules)
+    if policy == "lower_precision_fp":
+        return dtype if dtype in ("float16", "bfloat16") else "disabled"
+    if policy == "fp32" and dtype in ("float16", "bfloat16"):
         return "disabled"
     return None
 

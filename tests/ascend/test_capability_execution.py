@@ -199,3 +199,155 @@ def test_plain_fx_zero_kernel_plan_preserves_view_and_index_guards(target):
         run(x, t, i, j)
     i.fill_(-1)
     assert run(x, t, i, j).data_ptr() == x.data_ptr()
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("select,compiled", [
+    (lambda x: x[::2], ["add"]),
+    (lambda x: x[:, 1:], ["add"]),
+    (lambda x: x[::2].detach().to(torch.bfloat16), ["add"]),
+    (lambda x: x[::2].to(device=x.device), ["add"]),
+    (lambda x: x.t().clone(), ["add"]),
+    (lambda x: x[1:], ["gelu", "add"]),
+    (lambda x: x[::2].contiguous(), ["gelu", "add"]),
+], ids=["step", "columns", "alias", "same-device", "transpose", "row-offset", "materialized"])
+def test_plain_fx_view_layout_is_checked_by_each_consumer(target, select, compiled):
+    def activate(x, bias):
+        return torch.nn.functional.gelu(select(x)) + bias
+
+    x = torch.randn(12, 32, dtype=torch.bfloat16, device="npu")
+    bias = torch.randn(select(x).shape[-1], dtype=x.dtype, device=x.device)
+    run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(activate), (x, bias))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value, bias), activate(value, bias), check_stride=True)
+    part, = run.graph_report.partitions
+    assert [t.rsplit(".", 1)[-1] for t in part.targets] == compiled
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("convert", [
+    lambda x: x.double(),
+    lambda x: x.to(torch.float64),
+    lambda x: torch.ops.aten._to_copy.default(x, dtype=torch.float64),
+    lambda x: torch.ops.aten.to.dtype(x, torch.float64),
+], ids=["double", "to", "aten-copy", "aten-to"])
+@pytest.mark.parametrize("dynamo", [False, True], ids=["plain-fx", "dynamo"])
+def test_native_conversion_consumer_uses_actual_npu_dtype(target, convert, dynamo):
+    def activate(x):
+        return convert(x).relu()
+
+    x = torch.randn(12, 32, dtype=torch.bfloat16, device="npu")
+    if convert(x).dtype != torch.float32:
+        pytest.skip("This NPU retains FP64 for dtype-only casts")
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    run = torch.compile(activate, backend=backend, fullgraph=True, dynamic=False) if dynamo else backend(
+        torch.fx.symbolic_trace(activate), (x,)
+    )
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), activate(value), rtol=0, atol=0, check_stride=True)
+    report, = reports
+    part, = report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("dim,dtype,compiled", [
+    (0, None, ["add"]),
+    (-1, None, ["add"]),
+    (0, torch.bfloat16, ["gelu", "add"]),
+], ids=["native-axis", "supported-axis", "explicit-dtype"])
+def test_plain_fx_autocast_respects_softmax_precision(target, dim, dtype, compiled):
+    def activate(x, bias):
+        return torch.nn.functional.gelu(x.softmax(dim, dtype=dtype)) + bias
+
+    x = torch.randn(6, 32, dtype=torch.bfloat16, device="npu")
+    bias = torch.randn(32, device=x.device, dtype=dtype or torch.float32)
+    with torch.autocast("npu", dtype=torch.bfloat16):
+        run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(activate), (x, bias))
+        for value in (x, -x):
+            torch.testing.assert_close(run(value, bias), activate(value, bias), check_stride=True)
+    part, = run.graph_report.partitions
+    assert [t.rsplit(".", 1)[-1] for t in part.targets] == compiled
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("shape", [(6, 16), (2, 3, 16)])
+def test_plain_fx_autocast_matrix_result_keeps_compiled_activation(target, shape):
+    def project(x, w, b):
+        return torch.nn.functional.gelu(torch.nn.functional.linear(x, w, b))
+
+    x, w, b = (torch.randn(size, device="npu") for size in (shape, (32, 16), (32,)))
+    with torch.autocast("npu", dtype=torch.bfloat16):
+        run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(project), (x, w, b))
+        for value in (x, -x):
+            torch.testing.assert_close(run(value, w, b), project(value, w, b), check_stride=True)
+    part, = run.graph_report.partitions
+    assert [t.rsplit(".", 1)[-1] for t in part.targets] == ["gelu"]
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("fn,native", [
+    (lambda x: x.double().sum(0).relu(), ["double", "sum"]),
+    (lambda x: x.to(device=x.device, dtype=torch.float64).float().relu(), ["getattr", "to", "float"]),
+], ids=["converted-rank", "explicit-device"])
+def test_plain_fx_conversion_preserves_other_known_constraints(fn, native):
+    x = torch.randn(12, 32, device="npu")
+    if x.double().dtype != torch.float32 or x.to(device=x.device, dtype=torch.float64).dtype != torch.float64:
+        pytest.skip("Requires distinct NPU dtype-only and explicit-device FP64 behavior")
+    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), fn(value), rtol=0, atol=0, check_stride=True)
+    assert [n.target.rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == native
+    part, = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dynamo_uses_autocast_context_of_each_operation(enabled):
+    def reduce(x):
+        with torch.autocast("npu", dtype=torch.bfloat16, enabled=enabled):
+            return x.sum(-1).relu()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
+    x = torch.linspace(0, 1, 192, device="npu", dtype=torch.bfloat16).reshape(6, 32)
+    with torch.autocast("npu", dtype=torch.bfloat16, enabled=not enabled):
+        run = torch.compile(reduce, backend=backend, fullgraph=True, dynamic=False)
+        for value in (x, -x):
+            torch.testing.assert_close(run(value), reduce(value), check_stride=True)
+    report, = reports
+    part, = report.partitions
+    assert part.targets == (("relu",) if enabled else ("sum", "relu"))
+    assert part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("dynamo", [False, True], ids=["plain-fx", "dynamo"])
+@pytest.mark.parametrize("op,compiled", [
+    (torch.sin, ("sum", "relu")),
+    (torch.nn.functional.gelu, ("relu",)),
+], ids=["dense-result", "preserve-transpose"])
+def test_native_output_layout_controls_reduction(op, compiled, dynamo):
+    def reduce(x):
+        return op(x.t()).sum(-1).relu()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target="ascend"))
+    x = torch.linspace(0, 1, 192, device="npu", dtype=torch.bfloat16).reshape(32, 6)
+    run = torch.compile(reduce, backend=backend, fullgraph=True, dynamic=False) if dynamo else backend(
+        torch.fx.symbolic_trace(reduce), (x,)
+    )
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), reduce(value), check_stride=True)
+    report, = reports
+    part, = report.partitions
+    assert part.targets == compiled and part.compiled_calls == 2 and not part.fallback_calls
