@@ -16,6 +16,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 
 from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
+from .capabilities.views import is_dtype_query
 from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
@@ -83,17 +84,30 @@ def _expand_rms_norm_modules(gm):
         node.kwargs = {}
 
 
-def _explicit_view_inputs(graph):
-    """Keep FX view dependencies even if lowering only needs their dtype."""
-    sources = set()
+def _view_dependencies(graph):
+    """Track explicit views for dispatch, and which can change an indexed read."""
+    views, access_views, operands = set(), set(), set()
     for node in reversed(graph.nodes):
+        if node.op == "call_method" and node.target in CAST_METHODS and (node in views or node in operands):
+            # Only the receiver can supply the shape or alias the result.
+            source = cast_args(node).input
+            for dependencies in (views, access_views, operands):
+                if node in dependencies:
+                    dependencies.add(source)
+        elif node.target in (paired_index, *BAG_SUM_TARGETS) or (node in operands and not is_dtype_query(node)):
+            operands.update(node.all_input_nodes)
         if node.target is reshape_contiguous:
-            sources.add(node.args[0])
-        elif node in sources and node.op == "call_method" and node.target in CAST_METHODS:
-            # A no-op conversion can return the original Python object.
-            sources.add(cast_args(node).input)
-    inputs = (node for node in graph.nodes if node.op == "placeholder")
-    return frozenset(i for i, node in enumerate(inputs) if node in sources)
+            views.add(node.args[0])
+            if node in operands:
+                access_views.add(node.args[0])
+
+    inputs = [node for node in graph.nodes if node.op == "placeholder"]
+
+    def positions(nodes):
+        return frozenset(i for i, node in enumerate(inputs) if node in nodes)
+
+    # An access without views still needs checks for custom dispatch modes.
+    return positions(views), positions(access_views) if operands else None
 
 
 def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
@@ -153,8 +167,7 @@ class _CompiledPartition(torch.nn.Module):
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
-        self._view_inputs = _explicit_view_inputs(original.graph)
-        self._has_indices = any(n.target in (paired_index, *BAG_SUM_TARGETS) for n in original.graph.nodes)
+        self._view_inputs, self._access_view_inputs = _view_dependencies(original.graph)
         self._plans: list[_CompiledPartition._Plan] = []
         self._reported_plan = None
         self._target_backend = report.target_backend
@@ -170,12 +183,11 @@ class _CompiledPartition(torch.nn.Module):
 
         reason = "Custom tensor dispatch requires native Torch"
         reference = self.reference.forward
-        if not self._has_indices:
+        if self._access_view_inputs is None:
             return reference, reason, None
-        # Subclasses and modes can reinterpret the entire access. An
-        # overridden integer view can change the indices before the read.
+        # A custom view may change the index values or the table dimensions.
         if (has_dispatch_mode() or any(type(value) not in PLAIN_TENSORS for value in args)
-                or any(not args[i].dtype.is_floating_point and not is_plain_reshape_source(args[i]) for i in self._view_inputs)):
+                or any(not is_plain_reshape_source(args[i]) for i in self._access_view_inputs)):
             return guard_native_accesses(reference), reason, None
         # Preserve early bounds errors before unrelated user side effects.
         with torch.no_grad():
