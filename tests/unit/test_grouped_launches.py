@@ -133,8 +133,12 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
         monkeypatch.setattr(profiler, "measure_kernel_plans", measure_initial)
     monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     measure = benchmark.measure_kernel_plans
-    monkeypatch.setattr(benchmark, "measure_kernel_plans",
-                        lambda runners, args, device, repeats: measure(runners, args, SimpleNamespace(type="npu"), repeats))
+
+    def replay(runners, args, device, repeats, *, raw):
+        assert raw
+        return measure(runners, args, SimpleNamespace(type="npu"), repeats, raw=raw)
+
+    monkeypatch.setattr(benchmark, "measure_kernel_plans", replay)
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
     monkeypatch.setattr(benchmark, "benchmark_callables", paired)
     report = benchmark.run(torch.device("cpu"), "ascendc", bags=7, shared=False, rounds=5)

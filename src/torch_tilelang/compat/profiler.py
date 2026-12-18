@@ -12,6 +12,8 @@ from ..errors import MeasurementUnavailableError
 logger = logging.getLogger(__name__)
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
+# Split the existing 64 calls per selection round into interleaved batches.
+_BATCHES_PER_ROUND = 8
 
 
 class _MonitorBusy(MeasurementUnavailableError):
@@ -189,11 +191,27 @@ def _measure_trace(run, counts, repeats, batches):
             raise MeasurementUnavailableError(f"invalid NPU trace: {error}") from error
 
 
-def measure_kernel_plans(runners, inputs, device, repeats, *, accept_short=None):
-    return capture_kernel_plans(runners, inputs, device, repeats, accept_short=accept_short).samples
+def measure_kernel_plans(runners, inputs, device, repeats, **kwargs):
+    return capture_kernel_plans(runners, inputs, device, repeats, **kwargs).samples
 
 
-def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None) -> KernelCapture:
+def _median_rounds(capture):
+    """Reduce interleaved batches by whole-plan time, preserving launch contributions."""
+    launches = []
+    size = _BATCHES_PER_ROUND
+    for totals, plan in zip(capture.samples, capture.launch_samples, strict=True):
+        # Use the same two middle batches for every launch of a plan. Taking
+        # independent per-kernel medians could invent an unrealistically fast plan.
+        middle = []
+        for start in range(0, len(totals), size):
+            order = sorted(range(start, start + size), key=totals.__getitem__)
+            middle.append((order[size // 2 - 1], order[size // 2]))
+        launches.append(tuple(tuple((times[a] + times[b]) / 2 for a, b in middle) for times in plan))
+    samples = tuple(tuple(map(sum, zip(*plan))) for plan in launches)
+    return KernelCapture(capture.names, samples, tuple(launches))
+
+
+def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None, raw=False) -> KernelCapture:
     """Collect comparable device times for all plans in one hardware capture."""
     import torch
 
@@ -201,8 +219,11 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
         raise MeasurementUnavailableError("NPU measurement unavailable")
     counts = tuple(runner.kernel_count for runner in runners)
 
-    def run(batches):
-        for index in range(repeats):
+    def collect(measure, rounds, batch_size):
+        return measure(lambda: run(rounds, batch_size), counts, rounds, batch_size)
+
+    def run(rounds, batches):
+        for index in range(rounds):
             for version in _round_order(len(counts), index):
                 for _ in range(batches):
                     runners[version](*inputs)
@@ -215,14 +236,16 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
             for runner in runners:
                 runner(*inputs)
         torch.npu.synchronize()
+        groups = 1 if raw else _BATCHES_PER_ROUND
         try:
             if accept_short is not None:
-                pilot = _measure_mspti(lambda: run(16), counts, repeats, 16)
+                pilot = collect(_measure_mspti, repeats, 16)
                 if accept_short(pilot.samples):
                     return pilot
-            return _measure_mspti(lambda: run(64), counts, repeats, 64)
+            capture = collect(_measure_mspti, repeats * groups, 64 // groups)
         except (_MonitorBusy, _NoNativeKernels):
             raise
         except MeasurementUnavailableError as error:
             logger.debug("Using NPU trace fallback: %s", error)
-        return _measure_trace(lambda: run(64), counts, repeats, 64)
+            capture = collect(_measure_trace, repeats * groups, 64 // groups)
+        return capture if raw else _median_rounds(capture)

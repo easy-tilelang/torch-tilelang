@@ -172,7 +172,8 @@ def run(device, target, bags, shared, rounds):
         submit()
         _check(outputs[name], expected)
 
-    samples = measure_kernel_plans(list(replay.values()), (), device, rounds)
+    # Report the arithmetic mean of all replays, independent of the selection statistic.
+    samples = measure_kernel_plans(list(replay.values()), (), device, rounds, raw=True)
     timing = benchmark_callables({
         "preallocated": replay,
         "end_to_end": {name: plans[name][0] for name in _WIDTHS},

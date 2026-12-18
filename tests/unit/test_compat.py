@@ -148,38 +148,78 @@ def fake_capture(monkeypatch):
 def test_mspti_missing_data_or_monitor_unavailable(fake_capture, monkeypatch, status):
     monitor = _Monitor(status=status)
     monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
-    monkeypatch.setattr(profiler, "_measure_trace", lambda *a: "fallback")
+
+    def fallback(run, counts, repeats, batches):
+        return _capture_times(((1.,) * repeats, (2.,) * repeats))
+
+    monkeypatch.setattr(profiler, "_measure_trace", fallback)
     if status == 2:
         with pytest.raises(MeasurementUnavailableError, match="another profiler"):
             profiler.measure_kernel_plans(*fake_capture)
     else:
-        assert profiler.capture_kernel_plans(*fake_capture) == "fallback"
+        assert profiler.measure_kernel_plans(*fake_capture) == ((1.,) * 3, (2.,) * 3)
     assert monitor.stopped == (status == 0)
 
 
-@pytest.mark.parametrize("clear,expected", [(True, [16]), (False, [16, 64])])
+def _capture_times(samples):
+    return profiler.KernelCapture((("a",), ("b",)), samples, tuple((s,) for s in samples))
+
+
+@pytest.mark.parametrize("clear,expected", [(True, [(3, 16)]), (False, [(3, 16), (24, 8)])])
 def test_short_capture_requires_clear_win(fake_capture, monkeypatch, clear, expected):
     calls = []
 
     def capture(run, counts, repeats, batches):
-        calls.append(batches)
+        calls.append((repeats, batches))
         run()
-        names = tuple(("launch",) * count for count in counts)
-        return profiler.KernelCapture(names, ((float(batches),) * repeats,) * len(counts))
+        return _capture_times(((float(batches),) * repeats,) * len(counts))
 
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
     samples = profiler.measure_kernel_plans(*fake_capture, accept_short=lambda _: clear)
-    assert samples == ((expected[-1],) * 3,) * 2
+    assert samples == ((float(expected[-1][1]),) * 3,) * 2
     assert calls == expected
 
 
-def test_missing_mspti_uses_npu_trace(fake_capture, monkeypatch):
-    def unavailable():
-        raise MeasurementUnavailableError("missing optional package")
+@pytest.mark.parametrize("trace", [False, True])
+def test_full_capture_resists_spikes_without_more_launches(fake_capture, monkeypatch, trace):
+    from torch_tilelang.fusion import _kernel_decision
 
-    monkeypatch.setattr(profiler, "_monitor", unavailable)
-    monkeypatch.setattr(profiler, "_measure_trace", lambda *a: "trace")
-    assert profiler.capture_kernel_plans(*fake_capture) == "trace"
+    launches = []
+    plans = (lambda: launches.append("base"), lambda: launches.append("trial"))
+    for plan in plans:
+        plan.kernel_count = 1
+
+    def capture(run, counts, repeats, batches):
+        run()
+        # The device speeds up across rounds. A single slow batch in each
+        # would make the faster plan lose all three arithmetic means.
+        base = tuple(t for t in (3., 2., 1.) for _ in range(8))
+        trial = tuple(t * (8. if i % 8 == 0 else 0.75) for i, t in enumerate(base))
+        return _capture_times((base, trial))
+
+    if trace:
+        def unavailable():
+            raise MeasurementUnavailableError("missing optional package")
+
+        monkeypatch.setattr(profiler, "_monitor", unavailable)
+    monkeypatch.setattr(profiler, "_measure_trace" if trace else "_measure_mspti", capture)
+    result = profiler.capture_kernel_plans(plans, *fake_capture[1:])
+    batch = ["base"] * 8 + ["trial"] * 8
+    assert launches == ["base", "trial"] * 10 + (batch + batch[::-1]) * 12
+    assert result.samples == ((3., 2., 1.), (2.25, 1.5, 0.75))
+    assert _kernel_decision(*result.samples).accepted
+
+
+def test_round_median_uses_the_same_batches_for_all_launches():
+    # The two launches trade places. Only their sum measures the plan.
+    first = (1., 7., 1., 8., 1., 9., 1., 10.)
+    second = (5., 1., 6., 1., 9., 2., 11., 3.)
+    totals = tuple(a + b for a, b in zip(first, second))
+    capture = profiler.KernelCapture((("x", "y"),), (totals,), ((first, second),))
+    result = profiler._median_rounds(capture)
+    assert result.names == capture.names
+    assert result.samples == ((9.5,),)
+    assert result.launch_samples == (((4.5,), (5.,)),)
 
 
 def test_active_profiler_prevents_warmup_and_capture(fake_capture, monkeypatch):
