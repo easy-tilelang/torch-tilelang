@@ -672,7 +672,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区按最近访问顺序保留最多 16 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。计时暂时失败时保留已校验方案，按<a href="ascend-walkthrough.zh.md#native-comparison">计时规则</a>延后重试。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，两类输入各自准备一次即可复用。</p>
+      <p class="flow-edge">每个分区按最近访问顺序保留最多 16 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。计时不可用时保留已校验方案，仅对<a href="ascend-walkthrough.zh.md#selection-timing">可重试的故障</a>延后补测。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，两类输入各自准备一次即可复用。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>
@@ -833,7 +833,7 @@ y2 = compiled(x2, bias)</code></pre>
       <div class="dep-group" data-from="fusion">
         <h4>数值校验与融合 · <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a></h4>
         <ul>
-          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>对基线和候选交替采样，分别累加计算内核的设备耗时。</span></li>
+          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>交替采样基线和候选，核对执行流与启动顺序，分别累加计算内核耗时。</span></li>
           <li data-to="errors" data-wide="across" data-narrow="right-rail" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>计时不可用时保留已校验方案，仅对可重试的异常标记补测。</span></li>
         </ul>
       </div>
@@ -972,7 +972,7 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>以实测决定融合</h3>
-          <p>候选先通过正确性校验，再用三轮交替采样比较设备计算耗时。完整采样每轮取 8 个批均值的中位数。检测到外部采集时跳过选优预热和计时。设置 <code>options={"debug": True}</code> 后，可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看原始基线、最终方案和加速比。</p>
+          <p>候选通过校验后，框架按<a href="ascend-walkthrough.zh.md#selection-timing">各阶段的采样规则</a>交替比较三轮。多流并发时只统计当前设备和流的内核。若同一流混入其他启动，框架可换流补测一次。检测到外部采集时跳过预热和计时。开启 <code>options={"debug": True}</code> 可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看基线、最终方案和加速比。</p>
           <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a>
         </article>
         <article class="mechanism-card">
@@ -1236,7 +1236,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 406,
+    "start": 410,
     "lines": [
       "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
       "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
@@ -1364,7 +1364,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
     "symbol": "capture_kernel_plans",
-    "start": 214,
+    "start": 249,
     "lines": [
       "def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None, raw=False) -> KernelCapture:",
       "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
@@ -1391,19 +1391,29 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "            for runner in runners:",
       "                runner(*inputs)",
       "        torch.npu.synchronize()",
-      "        groups = 1 if raw else _BATCHES_PER_ROUND",
+      "        # Regular search uses four interleaved batches. A pilot without",
+      "        # a clear winner warrants twice as many batches for confirmation.",
+      "        groups = 4 if accept_short is None else 8",
+      "        batch_size = 8",
+      "        if raw:",
+      "            groups, batch_size = 1, 64",
       "        try:",
       "            if accept_short is not None:",
       "                pilot = collect(_measure_mspti, repeats, 16)",
       "                if accept_short(pilot.samples):",
       "                    return pilot",
-      "            capture = collect(_measure_mspti, repeats * groups, 64 // groups)",
-      "        except (_MonitorBusy, _NoNativeKernels):",
+      "            capture = collect(_measure_mspti, repeats * groups, batch_size)",
+      "        except (_MonitorBusy, _UnscorableTrace):",
       "            raise",
+      "        except _AmbiguousLaunches:",
+      "            # Shared streams cannot disambiguate submissions by thread. The",
+      "            # previous capture synchronized the device, so inputs are ready.",
+      "            with torch.npu.stream(torch.npu.Stream()):",
+      "                capture = collect(_measure_mspti, repeats * groups, batch_size)",
       "        except MeasurementUnavailableError as error:",
       "            logger.debug(\"Using NPU trace fallback: %s\", error)",
-      "            capture = collect(_measure_trace, repeats * groups, 64 // groups)",
-      "        return capture if raw else _median_rounds(capture)"
+      "            capture = collect(_measure_trace, repeats * groups, batch_size)",
+      "        return capture if raw else _median_rounds(capture, groups)"
     ]
   },
   "error": {

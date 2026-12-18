@@ -199,6 +199,17 @@ def test_kernel_decision_uses_paired_improvements(ratios, accepted):
     assert decision.candidate_device_ms == candidate
 
 
+def test_native_pilot_requires_one_clear_winner_despite_common_clock_drift():
+    from torch_tilelang.fusion import _clear_win
+
+    baseline, alternate, native = (10., 12., 9.), (8., 9.6, 7.2), (11., 13., 10.)
+    assert _clear_win((baseline, alternate, native), native=True)
+    assert _clear_win((baseline, native, alternate), native=True)
+    assert not _clear_win((baseline, native, alternate))  # Cache hits still require stable absolute times.
+    assert not _clear_win((baseline, alternate, (11., 9., 10.)), native=True)
+    assert not _clear_win((baseline, alternate, (11., 10., 10.)), native=True)
+
+
 @pytest.mark.parametrize("compiled,accepted", [
     ((1.3, 1.2, 1.3), False),
     ((0.6, 0.65, 0.64), True),

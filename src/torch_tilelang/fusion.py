@@ -258,17 +258,21 @@ class SelectedRunner:
             raise
 
 
-def _clear_win(samples):
-    """Only shorten a repeatable win, well outside the selection noise margin."""
-    margin = TIMING_TOLERANCE
-    if any((max(series) - min(series)) > margin * statistics.median(series) for series in samples):
-        return False
-    # A staged comparison can choose either earlier plan as the reference.
-    # The last plan must beat both, in every round, with room to spare.
+def _clear_win(samples, *, native=False):
+    """End a pilot only if the same plan clearly beats every rival in every round."""
+    if native:
+        # Absolute times may drift together. Only the first round's winner
+        # can win all paired rounds, whether Torch or a compiled schedule.
+        winner = min(range(len(samples)), key=lambda i: samples[i][0])
+    else:
+        # Only a stable win by the cached schedule can bypass a fresh search.
+        if any(max(s) - min(s) > TIMING_TOLERANCE * statistics.median(s) for s in samples):
+            return False
+        winner = len(samples) - 1
     return all(
-        1 - trial / base > MIN_SPEEDUP + margin
-        for series in samples[:-1]
-        for base, trial in zip(series, samples[-1], strict=True)
+        1 - trial / base > MIN_SPEEDUP + TIMING_TOLERANCE
+        for i, series in enumerate(samples) if i != winner
+        for base, trial in zip(series, samples[winner], strict=True)
     )
 
 
@@ -437,7 +441,7 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
     try:
         capture = selected.measure(
             plans, inputs, profiler.capture_kernel_plans,
-            accept_short=lambda times: any(_clear_win(times[i:] + times[:i]) for i in range(len(times))),
+            accept_short=lambda times: _clear_win(times, native=True),
         )
     except MeasurementUnavailableError as error:
         decision = FusionDecision(False, f"measurement unavailable: {error}")

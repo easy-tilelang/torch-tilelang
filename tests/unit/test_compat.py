@@ -117,6 +117,21 @@ def test_mspti_matches_trace_with_large_ns_timestamps_and_reverse_flush(monkeypa
     assert monitor.stopped == 1
 
 
+def test_mspti_isolates_device_and_stream_before_inferring_native_launches(monkeypatch):
+    records = [
+        SimpleNamespace(name=e["name"], type="KERNEL_AIVEC", device_id=1, stream_id=3,
+                        start=e["ts"], end=e["ts"] + e["dur"] * 1000)
+        for e in _paired_trace()[1:]
+    ]
+    for device, stream in ((0, 3), (1, 7)):
+        records.append(SimpleNamespace(name="unrelated", type="KERNEL_AIVEC", device_id=device, stream_id=stream, start=0, end=1))
+    monkeypatch.setattr(profiler, "_monitor", lambda: (_Monitor(records), _Monitor))
+    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: (1, 3))
+    result = profiler._measure_mspti(lambda: None, (2, None), 3, 2)
+    assert result.names == (("mm", "relu"), ("fused",))
+    assert result.samples == ((0.008,) * 3, (0.006,) * 3)
+
+
 def test_mspti_flushes_on_runner_fault_and_does_not_hide_it(monkeypatch):
     monitor = _Monitor()
     monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
@@ -161,6 +176,17 @@ def test_mspti_missing_data_or_monitor_unavailable(fake_capture, monkeypatch, st
     assert monitor.stopped == (status == 0)
 
 
+@pytest.mark.parametrize("stream", [None, (0, 3)], ids=["unknown", "incomplete"])
+def test_unusable_multi_stream_capture_skips_export_and_retry(fake_capture, monkeypatch, stream):
+    records = [SimpleNamespace(name="op", type="KERNEL_AIVEC", device_id=0, stream_id=i, start=0, end=1) for i in (3, 7)]
+    monkeypatch.setattr(profiler, "_monitor", lambda: (_Monitor(records), _Monitor))
+    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: stream)
+    monkeypatch.setattr(profiler, "_measure_trace", lambda *a: pytest.fail("unexpected trace export"))
+    with pytest.raises(MeasurementUnavailableError, match="multi-stream") as exc:
+        profiler.capture_kernel_plans(*fake_capture)
+    assert not exc.value.retryable
+
+
 def _capture_times(samples):
     return profiler.KernelCapture((("a",), ("b",)), samples, tuple((s,) for s in samples))
 
@@ -181,7 +207,7 @@ def test_short_capture_requires_clear_win(fake_capture, monkeypatch, clear, expe
 
 
 @pytest.mark.parametrize("trace", [False, True])
-def test_full_capture_resists_spikes_without_more_launches(fake_capture, monkeypatch, trace):
+def test_regular_search_resists_spikes_with_four_batches(fake_capture, monkeypatch, trace):
     from torch_tilelang.fusion import _kernel_decision
 
     launches = []
@@ -193,8 +219,9 @@ def test_full_capture_resists_spikes_without_more_launches(fake_capture, monkeyp
         run()
         # The device speeds up across rounds. A single slow batch in each
         # would make the faster plan lose all three arithmetic means.
-        base = tuple(t for t in (3., 2., 1.) for _ in range(8))
-        trial = tuple(t * (8. if i % 8 == 0 else 0.75) for i, t in enumerate(base))
+        assert (repeats, batches) == (12, 8)
+        base = tuple(t for t in (3., 2., 1.) for _ in range(4))
+        trial = tuple(t * (8. if i % 4 == 0 else 0.75) for i, t in enumerate(base))
         return _capture_times((base, trial))
 
     if trace:
@@ -205,7 +232,7 @@ def test_full_capture_resists_spikes_without_more_launches(fake_capture, monkeyp
     monkeypatch.setattr(profiler, "_measure_trace" if trace else "_measure_mspti", capture)
     result = profiler.capture_kernel_plans(plans, *fake_capture[1:])
     batch = ["base"] * 8 + ["trial"] * 8
-    assert launches == ["base", "trial"] * 10 + (batch + batch[::-1]) * 12
+    assert launches == ["base", "trial"] * 10 + (batch + batch[::-1]) * 6
     assert result.samples == ((3., 2., 1.), (2.25, 1.5, 0.75))
     assert _kernel_decision(*result.samples).accepted
 
@@ -216,7 +243,7 @@ def test_round_median_uses_the_same_batches_for_all_launches():
     second = (5., 1., 6., 1., 9., 2., 11., 3.)
     totals = tuple(a + b for a, b in zip(first, second))
     capture = profiler.KernelCapture((("x", "y"),), (totals,), ((first, second),))
-    result = profiler._median_rounds(capture)
+    result = profiler._median_rounds(capture, 8)
     assert result.names == capture.names
     assert result.samples == ((9.5,),)
     assert result.launch_samples == (((4.5,), (5.,)),)
