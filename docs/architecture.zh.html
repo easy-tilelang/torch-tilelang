@@ -1207,7 +1207,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "validate": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "validate_runner",
-    "start": 197,
+    "start": 198,
     "lines": [
       "        guarded = getattr(runner, \"has_runtime_guards\", False)",
       "        if guarded:",
@@ -1236,7 +1236,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 405,
+    "start": 406,
     "lines": [
       "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
       "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
@@ -1261,7 +1261,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "count": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "kernel_count",
-    "start": 84,
+    "start": 85,
     "lines": [
       "def kernel_count(mod: tvm.IRModule) -> int:",
       "    \"\"\"Count actual call sites, rather than unused PrimFunc definitions.\"\"\"",
