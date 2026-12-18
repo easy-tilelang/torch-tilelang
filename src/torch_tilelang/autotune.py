@@ -219,7 +219,6 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
                 measure = partial(measure, accept_short=_clear_win)
             samples = comparison.measure(runners, args, measure)
         except MeasurementUnavailableError as error:
-            comparison.selected.measurement_pending = True
             notes.append(f"measurement unavailable: {error}")
             break
         decisions = [_kernel_decision(samples[0], values) for values in samples[1:]]

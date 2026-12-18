@@ -1,11 +1,87 @@
 """Revisit measured and guarded plans through the normal Ascend backend."""
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
 import tilelang.testing
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig, make_backend
+
+
+@contextmanager
+def _external_kernel_names():
+    try:
+        from mspti import KernelMonitor, MsptiResult
+    except (ImportError, OSError):
+        pytest.skip("MSPTI unavailable")
+
+    names = []
+
+    def collect(event):
+        if event.type.startswith("KERNEL"):
+            names.append(event.name)
+
+    monitor = KernelMonitor()
+    torch.npu.synchronize()
+    if monitor.start(collect) != MsptiResult.MSPTI_SUCCESS:
+        pytest.skip("Cannot start external MSPTI capture")
+    try:
+        yield names
+        torch.npu.synchronize()
+    finally:
+        status = monitor.stop()
+    assert status == MsptiResult.MSPTI_SUCCESS
+
+
+@tilelang.testing.requires_ascend
+def test_external_monitor_defers_selection_until_first_free_call():
+    import ctypes
+
+    x = torch.arange(-4., 4., device="npu")
+    run = make_backend()(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
+    part, = run.graph_report.partitions
+    with _external_kernel_names() as names:
+        if not hasattr(ctypes.CDLL("libmspti.so"), "msptiIsTracingSessionRunning"):
+            pytest.skip("MSPTI has no session status query")
+        outputs = [run(x)]
+        deferred = part.backend_decision
+        assert part.compiled and "another profiler is active" in deferred.reason
+        for _ in range(3):
+            outputs.append(run(x))
+            assert part.backend_decision is deferred
+    # The external monitor sees one validation launch and one per user call.
+    assert names.count(part.kernels[0].name) == len(outputs) + 1
+    for output in outputs:
+        torch.testing.assert_close(output, x.relu())
+    torch.testing.assert_close(run(-x), (-x).relu())
+    assert part.backend_decision.candidate_device_ms
+    assert part.compiled_calls + part.native_calls == len(outputs) + 1
+
+
+@tilelang.testing.requires_ascend
+def test_native_copy_without_compute_kernels_keeps_validated_plan():
+    x = torch.arange(1024., device="npu").reshape(1024, 1)
+    gm = torch.fx.symbolic_trace(lambda x: torch.cat([x], 0))
+    # Confirm that capture works and this runtime implements the copy without compute.
+    with _external_kernel_names() as control:
+        x.relu()
+    with _external_kernel_names() as native:
+        expected = gm(x)
+    if not control or native:
+        pytest.skip("Requires a working monitor and a copy-only native implementation")
+
+    run = make_backend()(gm, (x,))
+    part, = run.graph_report.partitions
+    torch.testing.assert_close(run(x), expected, check_stride=True)
+    decision = part.backend_decision
+    assert "no native compute kernels to compare" in decision.reason
+    assert not decision.baseline_device_ms
+    for value in (-x, x, -x):
+        torch.testing.assert_close(run(value), gm(value), check_stride=True)
+        assert part.backend_decision is decision
+    assert part.compiled_calls == 4
 
 
 @tilelang.testing.requires_ascend

@@ -224,7 +224,7 @@
           </div>
           <div>
             <dt>内核编译与缓存复用</dt>
-            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区按最近访问顺序保留最多 8 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。设备测速不可用时暂用已校验方案，后续同规格调用限频重试。交替传入两种对齐类别时可分别复用，仍会核对计划所需的精度模式、视图分派和动态索引范围。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
+            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区按最近访问顺序保留最多 8 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。计时暂时失败时保留已校验方案，按<a href="ascend-walkthrough.zh.md#native-comparison">计时规则</a>延后重试。交替传入两种对齐类别时可分别复用，仍会核对计划所需的精度模式、视图分派和动态索引范围。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/compat/tilelang.py">编译入口</a><a href="../tests/ascend/test_pto_cache.py">PTO 缓存测试</a></dd>
           </div>
         </dl>

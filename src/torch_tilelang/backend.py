@@ -17,6 +17,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
 from .capabilities.views import is_dtype_query
+from .compat import profiler
 from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
@@ -159,6 +160,16 @@ class _CompiledPartition(torch.nn.Module):
         reshape_dispatch: tuple[tuple[int, bool], ...] = ()
         retry_interval: int = 0
         remaining: int = 0
+
+        def retry_due(self):
+            if not self.retry_interval:
+                return False
+            if self.remaining:
+                self.remaining -= 1
+                return False
+            # An external session can span many matching calls. Leave the
+            # retry due so the first call after it ends can measure again.
+            return not profiler.profiling_active()
 
     def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, *, reference=None):
         super().__init__()
@@ -306,7 +317,7 @@ class _CompiledPartition(torch.nn.Module):
                     continue
             if plan.reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch):
                 continue
-            if plan.retry_interval and not plan.remaining:
+            if plan.retry_due():
                 # Retry on the next matching call. Repeated failures back
                 # off per signature. A real compile error leaves the old plan intact.
                 fresh = self._new_plan(signature, args)
@@ -316,8 +327,6 @@ class _CompiledPartition(torch.nn.Module):
                 self._plans.pop(index)
                 self._plans.insert(0, fresh)
                 return fresh, False
-            if plan.remaining:
-                plan.remaining -= 1
             if index:
                 self._plans.insert(0, self._plans.pop(index))
             return plan, True

@@ -242,6 +242,15 @@ class SelectedRunner:
     def __getattr__(self, name):
         return getattr(self.runner, name)
 
+    def measure(self, plans, inputs, measure, **kwargs):
+        """Accumulate retry requests across all stages of partition selection."""
+        try:
+            with torch.no_grad():
+                return measure(plans, inputs, compute_device(inputs), MEASUREMENT_ROUNDS, **kwargs)
+        except MeasurementUnavailableError as error:
+            self.measurement_pending |= error.retryable
+            raise
+
 
 def _clear_win(samples):
     """Only shorten a repeatable win, well outside the selection noise margin."""
@@ -275,13 +284,6 @@ def _kernel_decision(base, candidate, *, same_graph=False):
     elif statistics.median(gains) < MIN_SPEEDUP or min(gains) < MIN_SPEEDUP - TIMING_TOLERANCE:
         return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
-
-
-def _measure_plans(runners, args, measure):
-    with torch.no_grad():
-        samples = measure(runners, args, compute_device(args), MEASUREMENT_ROUNDS)
-    record("samples", runners, samples)
-    return samples
 
 
 def _preferred_kernels(groups, primary, alternate):
@@ -337,13 +339,10 @@ class KernelComparison:
                 # For larger graphs use one short trace to propose a mix.
                 # Only actual whole-graph measurements decide the winner.
                 try:
-                    with torch.no_grad():
-                        pilot = profiler.capture_kernel_plans(
-                            (runner, alternative), args, compute_device(args), MEASUREMENT_ROUNDS,
-                            accept_short=lambda _: True,
-                        )
+                    pilot = self.selected.measure(
+                        (runner, alternative), args, profiler.capture_kernel_plans, accept_short=lambda _: True,
+                    )
                 except MeasurementUnavailableError as error:
-                    self.selected.measurement_pending = True
                     record("event", "schedule pilot", error=str(error))
                     continue
                 choices = _preferred_kernels(groups, *pilot.launch_samples)
@@ -359,7 +358,9 @@ class KernelComparison:
         if self.candidate is not None:
             runners.append(self.candidate)
         plans = [*runners, *(runner for _, runner in self.alternatives)]
-        samples = _measure_plans([*plans, *trials], args, measure)
+        all_plans = [*plans, *trials]
+        samples = self.selected.measure(all_plans, args, measure)
+        record("samples", all_plans, samples)
         # All variants compete against the same starting plan. Comparing
         # against the last winner would compound the threshold at every step.
         times = list(samples[:len(runners)])
@@ -390,7 +391,6 @@ class KernelComparison:
             try:
                 self.measure([], args, profiler.measure_kernel_plans)
             except MeasurementUnavailableError as error:
-                self.selected.measurement_pending = True
                 self.selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
                 self.candidate = None
                 self.alternatives.clear()
@@ -403,14 +403,18 @@ def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> Sel
         validate_runner(candidate, baseline if reference is None else reference, example_inputs)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
+    selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
+    plans = [baseline, candidate]
     try:
-        samples = _measure_plans([baseline, candidate], example_inputs, profiler.measure_kernel_plans)
+        samples = selected.measure(plans, example_inputs, profiler.measure_kernel_plans)
     except MeasurementUnavailableError as error:
-        selected = SelectedRunner(baseline, FusionDecision(False, f"measurement unavailable: {error}"))
-        selected.measurement_pending = True
-        return selected
-    decision = _kernel_decision(*samples)
-    return SelectedRunner(candidate if decision.accepted else baseline, decision)
+        selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
+    else:
+        record("samples", plans, samples)
+        selected.fusion_decision = _kernel_decision(*samples)
+        if selected.fusion_decision.accepted:
+            selected.runner = candidate
+    return selected
 
 
 def compare_native(selected, reference, inputs, device, *, pool=None):
@@ -425,13 +429,11 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
             plans.append(alternative)
     plans.append(native)
     try:
-        with torch.no_grad():
-            capture = profiler.capture_kernel_plans(
-                plans, inputs, device, MEASUREMENT_ROUNDS,
-                accept_short=lambda times: any(_clear_win(times[i:] + times[:i]) for i in range(len(times))),
-            )
+        capture = selected.measure(
+            plans, inputs, profiler.capture_kernel_plans,
+            accept_short=lambda times: any(_clear_win(times[i:] + times[:i]) for i in range(len(times))),
+        )
     except MeasurementUnavailableError as error:
-        selected.measurement_pending = True
         decision = FusionDecision(False, f"measurement unavailable: {error}")
     else:
         native.kernel_names = capture.names[-1]

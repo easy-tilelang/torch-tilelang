@@ -182,6 +182,47 @@ def test_missing_mspti_uses_npu_trace(fake_capture, monkeypatch):
     assert profiler.capture_kernel_plans(*fake_capture) == "trace"
 
 
+def test_active_profiler_prevents_warmup_and_capture(fake_capture, monkeypatch):
+    def run():
+        pytest.fail("cannot warm up or time kernels during external profiling")
+
+    run.kernel_count = 1
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
+    with pytest.raises(MeasurementUnavailableError, match="another profiler") as exc:
+        profiler.capture_kernel_plans((run,), *fake_capture[1:])
+    assert exc.value.retryable
+
+
+def test_no_native_launches_require_complete_compiled_evidence(fake_capture, monkeypatch):
+    # Rotate both compiled schedules and a reference with no compute launches.
+    records = []
+    for i in range(3):
+        for version in profiler._round_order(3, i):
+            if version != 2:
+                for _ in range(16):
+                    records.append(SimpleNamespace(name=f"k{version}", type="KERNEL_AIVEC", device_id=0, stream_id=3,
+                                                   start=len(records), end=len(records) + 1))
+    monitor = _Monitor(records)
+    monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
+    monkeypatch.setattr(profiler, "_measure_trace", lambda *a: pytest.fail("unexpected trace export"))
+
+    def native():
+        pass
+
+    native.kernel_count = None
+    plans, inputs, device, repeats = fake_capture
+    with pytest.raises(MeasurementUnavailableError, match="no native compute kernels") as exc:
+        profiler.capture_kernel_plans((*plans, native), inputs, device, repeats, accept_short=lambda _: True)
+    assert not exc.value.retryable
+    assert monitor.stopped == 1
+
+    # The same total count with a damaged compiled sequence is inconclusive.
+    records[-1].name = "unexpected"
+    with pytest.raises(MeasurementUnavailableError, match="inconsistent") as exc:
+        profiler._measure_mspti(lambda: None, (1, 1, None), repeats, 16)
+    assert exc.value.retryable
+
+
 @pytest.mark.parametrize("counts", [(2, None), (None, 1)])
 def test_infer_one_plan_count_from_repeated_hardware_sequence(counts):
     capture = profiler._kernel_samples(_paired_trace(), counts, 3, 2)

@@ -1,7 +1,9 @@
 """Keep missing profiling evidence distinct from device execution failures."""
 
+import ctypes
 import logging
 import math
+import os
 from threading import Lock
 from typing import NamedTuple
 
@@ -10,6 +12,33 @@ from ..errors import MeasurementUnavailableError
 logger = logging.getLogger(__name__)
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
+
+
+class _MonitorBusy(MeasurementUnavailableError):
+    """Do not start a competing profiler while another subscriber owns capture."""
+
+
+class _NoNativeKernels(MeasurementUnavailableError):
+    """The reference has no compute time to compare for this specialization."""
+
+    retryable = False
+
+
+def profiling_active() -> bool:
+    """Check ownership without registering a callback or loading MSPTI."""
+    import torch
+
+    if torch.autograd._profiler_enabled():
+        return True
+    try:
+        # KernelMonitor.start can succeed and replace an existing callback.
+        # CANN exposes the read-only session query only through its C API.
+        running = ctypes.CDLL("libmspti.so", mode=os.RTLD_NOLOAD).msptiIsTracingSessionRunning
+    except (AttributeError, OSError):
+        # No library loaded, or an older CANN with only start-time status.
+        return False
+    active = ctypes.c_uint8()
+    return running(ctypes.byref(active)) == 0 and bool(active.value)
 
 
 def _round_order(count, index):
@@ -53,6 +82,8 @@ def _kernel_samples(events, counts, repeats, batches):
 
 def _samples(kernels, counts, repeats, batches):
     """Sum individual kernel durations, excluding all inter-launch gaps."""
+    if any(count is not None and count <= 0 for count in counts):
+        raise MeasurementUnavailableError("invalid compiled kernel count")
     # A Torch FX region has no static launch count. Each plan runs the same
     # number of times, so one unknown can be recovered from this capture.
     # Check every invocation's sequence below before trusting that split.
@@ -62,7 +93,7 @@ def _samples(kernels, counts, repeats, batches):
             raise MeasurementUnavailableError("ambiguous NPU kernel count")
         observed = total - sum(c for c in counts if c is not None)
         counts = tuple(observed if c is None else c for c in counts)
-    if min(counts) <= 0 or len(kernels) != sum(counts) * repeats * batches:
+    if min(counts) < 0 or len(kernels) != sum(counts) * repeats * batches:
         raise MeasurementUnavailableError("missing or extra NPU kernels")
     if len({e.stream for e in kernels}) != 1:
         raise MeasurementUnavailableError("ambiguous multi-stream NPU trace")
@@ -73,6 +104,8 @@ def _samples(kernels, counts, repeats, batches):
     for index in range(repeats):
         for version in _round_order(len(counts), index):
             count = counts[version]
+            if not count:
+                continue
             totals = [0.] * count
             for _ in range(batches):
                 group = kernels[cursor:cursor + count]
@@ -91,12 +124,12 @@ def _samples(kernels, counts, repeats, batches):
                     totals[position] += duration
             for series, total in zip(launches[version], totals):
                 series.append(total / (1_000_000 * batches))
+    # Only a complete, repeatable compiled trace distinguishes a reference
+    # without compute launches from a broken capture. Never score it as free.
+    if 0 in counts:
+        raise _NoNativeKernels("no native compute kernels to compare")
     samples = tuple(tuple(map(sum, zip(*plan))) for plan in launches)
     return KernelCapture(tuple(names), samples, tuple(tuple(map(tuple, plan)) for plan in launches))
-
-
-class _MonitorBusy(MeasurementUnavailableError):
-    """Do not start a competing profiler while another subscriber owns capture."""
 
 
 def _monitor():
@@ -176,6 +209,8 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
         torch.npu.synchronize()
 
     with _capture_lock, torch.npu.device(device):
+        if profiling_active():
+            raise _MonitorBusy("another profiler is active")
         for _ in range(10):
             for runner in runners:
                 runner(*inputs)
@@ -186,7 +221,7 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None)
                 if accept_short(pilot.samples):
                     return pilot
             return _measure_mspti(lambda: run(64), counts, repeats, 64)
-        except _MonitorBusy:
+        except (_MonitorBusy, _NoNativeKernels):
             raise
         except MeasurementUnavailableError as error:
             logger.debug("Using NPU trace fallback: %s", error)

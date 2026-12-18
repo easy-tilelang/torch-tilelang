@@ -162,9 +162,8 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         decision = result.fusion_decision
         record("event", "rewrite", rules=[r.option for r in plan], applied=labels, decision=decision)
         if decision.accepted:
-            result.fusion_decision = replace(decision, reason=f"{label}: {decision.reason}")
-            result.measurement_pending = selected.measurement_pending
-            selected = result
+            selected.runner = result.runner
+            selected.fusion_decision = replace(decision, reason=f"{label}: {decision.reason}")
             if len(plan) == len(active):
                 break
         else:
