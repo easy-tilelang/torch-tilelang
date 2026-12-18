@@ -59,7 +59,13 @@ def test_competing_elementwise_schedules_are_validated_before_native(tmp_path, t
 
 
 @tilelang.testing.requires_ascend
-def test_single_kernel_compares_both_launches_with_native_in_one_capture(monkeypatch):
+@pytest.mark.parametrize("fn,expected", [
+    pytest.param(lambda x: F.gelu(x), [(1, 1, None)], id="single"),
+    # Independent outputs leave the graph unchanged. Only GELU has an alternate
+    # schedule, so compare the two plans once before the native comparison.
+    pytest.param(lambda x: (F.gelu(x), x + x), [(2, 2), (2, None)], id="independent"),
+])
+def test_each_schedule_is_measured_once_before_plan_reuse(monkeypatch, fn, expected):
     from torch_tilelang.compat import profiler
 
     device = torch.device("npu:0")
@@ -75,8 +81,7 @@ def test_single_kernel_compares_both_launches_with_native_in_one_capture(monkeyp
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", observe)
     x = torch.randn(cores + 1, 256, dtype=torch.bfloat16, device=device)
-    fn = torch.fx.symbolic_trace(lambda x: F.gelu(x))
-    run = make_backend()(fn, (x,))
+    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
     for v in (x, -x, x):
         torch.testing.assert_close(run(v), fn(v), rtol=0, atol=0, check_stride=True)
-    assert captures == [(1, 1, None)]
+    assert captures == expected

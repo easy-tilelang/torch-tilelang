@@ -83,23 +83,19 @@ def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags,
     ("accepted", [1, 1, 2, 1, 1], None),
     ("rejected", [2] * 5, 1),
     ("unavailable", [1] * 5, None),
-    ("initial_only", [1] * 5, None),
     ("not_run", [1] * 5, None),
 ])
 def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monkeypatch, outcome, profile_wall, ratio):
     def select(runners, inputs, device, repeats):
         assert repeats == MEASUREMENT_ROUNDS and len(runners) > 1
-        if outcome == "initial_only":
-            assert [runner.kernel_count for runner in runners[:2]] == [4, 4]
-            assert any(runner.kernel_count < 4 for runner in runners[2:])
-        if outcome in ("unavailable", "initial_only"):
+        # Four independent calls leave generic fusion unchanged. Only the
+        # baseline and the actual grouped variants should reach this trace.
+        assert runners[0].kernel_count == 4
+        assert all(runner.kernel_count < 4 for runner in runners[1:])
+        if outcome == "unavailable":
             raise MeasurementUnavailableError("incomplete trace")
         trial_ms = 1 if outcome == "accepted" else 3
-        return [((2 if runner.kernel_count == 4 else trial_ms),) * repeats for runner in runners]
-
-    def measure_initial(runners, inputs, device, repeats):
-        assert [runner.kernel_count for runner in runners] == [4, 4]
-        return [(2,) * repeats, (1,) * repeats]
+        return [(2,) * repeats] + [(trial_ms,) * repeats] * (len(runners) - 1)
 
     def capture(run, counts, repeats, batches):
         assert counts == (2, 1) and batches == 64
@@ -126,11 +122,6 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
 
     if outcome == "not_run":
         monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 1)
-    if outcome == "initial_only":
-        # Defer the initial candidate to the grouped trace, then resolve it separately on failure.
-        monkeypatch.setattr("torch_tilelang.backend.compute_device", candidates.compute_device)
-        monkeypatch.setattr("torch_tilelang.backend.autocast_dtype", lambda _: None)
-        monkeypatch.setattr(profiler, "measure_kernel_plans", measure_initial)
     monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     measure = benchmark.measure_kernel_plans
 
@@ -146,14 +137,11 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
     assert report["plans"]["baseline"]["partition"]["fusion_decision"] is None
     profile = report["plans"]["optimized"]["partition"]
     decision = profile["fusion_decision"]
-    assert decision["accepted"] == (outcome in ("accepted", "initial_only"))
-    if outcome == "initial_only":
-        assert decision["baseline_device_ms"] == [2] * MEASUREMENT_ROUNDS
-        assert decision["candidate_device_ms"] == [1] * MEASUREMENT_ROUNDS
+    assert decision["accepted"] == (outcome == "accepted")
     assert profile["kernel_count"] == (1 if outcome == "accepted" else 4)
     if outcome == "not_run":
         assert report["selection_measurement"] == {"status": "not_run"}
-    elif outcome in ("unavailable", "initial_only"):
+    elif outcome == "unavailable":
         assert report["selection_measurement"] == {"status": "unavailable", "reason": "incomplete trace"}
     else:
         assert report["selection_measurement"] == {"status": "measured", "rounds": MEASUREMENT_ROUNDS}

@@ -136,7 +136,10 @@ def _build_fusion_runner(mod, config, pool):
     from .fusion import linear_relu_candidate, make_fusion_candidate
 
     try:
-        return build_runner(make_fusion_candidate(mod), config, kernel_pool=pool), None
+        fused = make_fusion_candidate(mod)
+        if fused is mod:
+            return None, None
+        return build_runner(fused, config, kernel_pool=pool), None
     except Exception as error:
         # A different producer (e.g. a reduction) can block whole-partition
         # fusion even though all the GEMM epilogues are schedulable.
@@ -271,6 +274,8 @@ class _CompiledPartition(torch.nn.Module):
             logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
             selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
         else:
+            if candidate is None:
+                return KernelComparison(SelectedRunner(baseline, FusionDecision(False, "no fusion groups")))
             selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
             try:
                 validate_runner(candidate, self.reference, args)
