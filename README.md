@@ -48,7 +48,7 @@ with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果，按内核选择逐元素调度，实测融合收益，并与同一分区的 Torch 原生实现比较。FX 图缺少中间张量信息时，后端会尝试[推导形状、类型和布局](docs/ascend-walkthrough.zh.md#planning-facts)，让已知不支持的调用留在 Torch，相邻算子仍可编译。交替使用多种输入规格时，每个分区最多复用 8 个[执行计划](docs/ascend-walkthrough.zh.md#partition-plans)。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
+首次调用时，后端按 FX 执行顺序划分连续区域，校验编译结果，按内核选择逐元素调度，实测融合收益，并与同一分区的 Torch 原生实现比较。FX 图缺少中间张量信息时，后端会尝试[推导形状、类型和布局](docs/ascend-walkthrough.zh.md#planning-facts)，让已知不支持的调用留在 Torch，相邻算子仍可编译。交替使用多种输入规格时，每个分区最多复用 16 个[执行计划](docs/ascend-walkthrough.zh.md#partition-plans)。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
 
 通过 `options` 可设置以下参数。
 

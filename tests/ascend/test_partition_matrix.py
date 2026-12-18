@@ -61,8 +61,9 @@ def test_warm_partition_outputs_and_selection(fn, shapes, dtype):
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("layout", [False, True], ids=["shape", "alignment"])
-def test_eight_hot_plans_and_one_eviction(monkeypatch, layout):
+def test_partition_plan_reuse_and_eviction(monkeypatch, layout):
     from itertools import product
+    from torch_tilelang.backend import _CompiledPartition
     from torch_tilelang.compat import profiler
 
     capture = profiler.capture_kernel_plans
@@ -77,16 +78,28 @@ def test_eight_hot_plans_and_one_eviction(monkeypatch, layout):
         n = 228 * 256
         x, y = [torch.randn(n + 8, dtype=torch.bfloat16, device="npu") for _ in range(2)]
         examples = [(x[i:i+n].view(-1, 256), y[j:j+n].view(-1, 256)) for i, j in product((0, 1, 4), repeat=2)]
+        hot_count = len(examples)
         fn = torch.add
     else:
-        examples = [(torch.randn(n, 256, dtype=torch.bfloat16, device="npu"),) for n in range(57, 66)]
+        hot_count = _CompiledPartition._PLAN_LIMIT
+        examples = [(torch.randn(57 + i, 256, dtype=torch.bfloat16, device="npu"),) for i in range(hot_count + 1)]
         fn = F.gelu
     gm = torch.fx.symbolic_trace((lambda x, y: fn(x, y)) if layout else (lambda x: fn(x)))
     run = make_backend()(gm, examples[0])
-    for order, misses in ((range(8), 8), (range(8), 0), ([8], 1), (range(9), 9)):
+
+    def check(order, misses):
         calls.clear()
         for i in order:
             args = examples[i]
             torch.testing.assert_close(run(*args), fn(*args), check_stride=True, rtol=0, atol=0)
         assert len(calls) == misses
         assert all(seq in ((1, None), (1, 1, None)) for seq in calls)
+
+    check(range(hot_count), hot_count)
+    check(range(hot_count), 0)
+    if not layout:
+        # Refresh the first shape so inserting one more evicts the second.
+        check([0], 0)
+        check([hot_count], 1)
+        check([0], 0)
+        check([1], 1)

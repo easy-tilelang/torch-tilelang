@@ -149,7 +149,7 @@ def _build_fusion_runner(mod, config, pool):
 
 
 class _CompiledPartition(torch.nn.Module):
-    _PLAN_LIMIT = 8
+    _PLAN_LIMIT = 16
 
     @dataclass(slots=True)
     class _Plan:
