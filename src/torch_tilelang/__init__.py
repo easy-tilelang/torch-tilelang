@@ -1,4 +1,4 @@
-"""Experimental Torch-managed Ascend graph compilation.
+"""PyTorch graph compilation with TileLang.
 
 Install this package to expose ``backend="tilelang"`` through
 Torch Dynamo's package entry-point discovery. Import this module for the

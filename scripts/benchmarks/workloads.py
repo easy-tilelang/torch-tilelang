@@ -1,4 +1,4 @@
-"""Static Transformer subgraphs and correctness checks for the ordered NPU benchmark."""
+"""Static subgraphs and correctness checks for the NPU benchmarks."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ class Workload:
 def make_workload(name: str, *, device, dtype, seed: int) -> Workload:
     """Build two reproducible batches with a shared set of FFN parameters."""
     if dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError("Transformer benchmarks require bfloat16 or float16 inputs")
+        raise ValueError("Subgraph benchmarks require bfloat16 or float16 inputs")
     generator = torch.Generator(device="cpu").manual_seed(seed)
 
     def sample(shape, scale=1.0):
@@ -71,7 +71,7 @@ def make_workload(name: str, *, device, dtype, seed: int) -> Workload:
         scores = torch.bmm(inputs[0], inputs[1]) * 0.125
         second_scores = torch.bmm(second_inputs[0], second_inputs[1]) * 0.125
         return Workload(name, _attention, inputs, second_inputs, "softmax", _softmax, (scores,), (second_scores,))
-    raise ValueError(f"Unknown Transformer workload {name!r}")
+    raise ValueError(f"Unknown subgraph workload {name!r}")
 
 
 def _snapshot_reports(name, reports, expected_backend):
@@ -119,10 +119,10 @@ def _snapshot_reports(name, reports, expected_backend):
     }
 
 
-def compile_and_validate(workload: Workload, config: GraphConfig, *, probe: bool = False, native_gelu: bool = False):
+def compile_and_validate(workload: Workload, config: GraphConfig, *, probe: bool = False):
     """Validate both inputs and snapshot their coverage before entering timed calls."""
     name = workload.probe_name if probe else workload.name
-    if name == "ffn" and (native_gelu or workload.inputs[0].dtype == torch.float16):
+    if name == "ffn" and workload.inputs[0].dtype == torch.float16:
         name = "ffn_native_gelu"
     model = workload.probe_model if probe else workload.model
     batches = (workload.probe_inputs, workload.second_probe_inputs) if probe else (workload.inputs, workload.second_inputs)

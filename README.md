@@ -1,92 +1,45 @@
 # torch-tilelang
 
-**用 PyTorch 表达计算，让编译器把适合一起执行的算子融合成高效的设备内核。**
+`torch-tilelang` 是基于 TileLang 的通用 PyTorch 图编译框架。它从 PyTorch 计算图中选出可以编译的部分，尝试融合算子并生成设备内核。其余调用仍由 PyTorch 按原顺序执行。
 
-`torch-tilelang` 是面向昇腾 NPU 推理的实验性 PyTorch `torch.compile` 后端。它从用户的 PyTorch 计算图中选出受支持的子图，通过 TileLang 编译为设备内核，并与其余 PyTorch 操作一起执行。目前主要支持静态形状的前向推理。
+已有的 PyTorch 函数 `compute` 可以用 `torch.compile(compute, backend="tilelang")` 接入，无需手写设备内核。
 
-[安装与验证](docs/install.zh.md) · [编译流程走读](docs/ascend-walkthrough.zh.md) · [项目路线图](docs/roadmap.zh.md) · [文档索引](docs/README.md)
+## 从三个算子看它做了什么
 
-## 为什么做算子融合
+以 `torch.relu(x + bias) * bias` 为例。先给 `x` 加上 `bias`，经过 ReLU 后再乘以同一个 `bias`。
 
-垂直融合让连续算子共享片上中间结果，减少全局内存读写。水平融合让独立、相似的计算共享一次内核启动，减少启动开销。
+- **分区**决定哪些计算一起编译。对支持的输入，这三个算子进入同一个分区。
+- **融合**决定哪些计算能共享一次内核启动。这个例子有机会把三次启动合为一次，省去两个中间张量的写回。
 
-## 四种 `torch.compile` 后端有什么区别
+首次调用时，后端用 PyTorch 校验计算结果，再比较候选方案的设备计算内核累计耗时。后续调用符合相同输入规格和运行条件时，可以复用选好的方案。
 
-| 维度 | [`inductor`（默认）](https://docs.pytorch.org/docs/stable/generated/torch.compile.html) | [`npu`](https://gitcode.com/Ascend/torchair/blob/master/docs/zh/overview.md) | [`npugraph_ex`](https://gitcode.com/Ascend/torchair/blob/master/docs/zh/npugraph_ex/quick_start.md) | `tilelang` |
-| --- | --- | --- | --- | --- |
-| 技术路线 | 通用图编译 | 昇腾图编译 | 图捕获与回放 | 设备内核编译 |
-| 核心技术 | TorchInductor | TorchAir + GE | ACL Graph + FX | TVM Relax + TileLang |
-| 优化重点 | 算子融合与代码生成 | 图优化与执行 | 减少主机调度开销 | 算子融合与设备调度 |
+## 什么时候适合用
 
-## 为什么选择 torch-tilelang
+推理中有连续的小算子、广播运算或归约时，可以从一段典型计算开始验证。若大部分时间花在编译器无法展开的自定义算子上，融合机会主要在它前后的计算。
 
-- 用标准 PyTorch 表达计算，无需手写 TileLang 内核。
-- 根据计算语义融合算子、消除冗余计算，按输入规格和硬件能力选择调度方案。
-- 自动校验候选方案，按 NPU 计算内核的累计耗时选择执行方案。
-- 通过[编译诊断](docs/ascend-walkthrough.zh.md#一键查看编译诊断)从内核名称反查 FX 节点、调度前后的 TIR 和融合决策。
+**当前阶段**聚焦静态形状的前向推理，尚未支持训练、反向传播和通用动态形状。项目在昇腾 NPU 上调测，已接入 AscendC 和 PTO 两种编译目标。GPU 属于后续可探索的方向，当前版本尚未接入。
 
-## 什么场景适合尝试 torch-tilelang
+## 阅读顺序
 
-| 使用场景 | 建议优先评估的后端 |
+| 篇目 | 读完能做什么 |
 | --- | --- |
-| 静态推理中有大量可融合的小算子 | `tilelang`、`inductor` |
-| 自动生成 TileLang 内核，或扩展融合与调度规则 | `tilelang` |
-| 主要耗时集中在厂商自定义算子 | `npu`、`npugraph_ex` |
-| 设备经常等待主机下发任务 | `npugraph_ex` |
-| 训练或反向传播 | `inductor` |
+| 01 · [安装与首次运行](docs/01_install.md) | 在 NPU 上跑通上面的例子，生成编译报告 |
+| 02 · [使用与诊断](docs/02_usage.md) | 看懂报告，把后端接入已有代码 |
+| 03 · [编译原理](docs/03_compilation.md) | 从 PyTorch 计算图追到内核，理解方案选择和复用 |
+| 04 · [项目路线图](docs/04_roadmap.md) | 了解已知限制、后续优先级和验收标准 |
 
-## 如何使用
+<a id="references"></a>
 
-按[安装手册](docs/install.zh.md)准备好昇腾环境和支持 Ascend 的 TileLang 后，即可对已有的 PyTorch 模块使用 `backend="tilelang"`。以下假设 `model` 和输入张量 `inputs` 已放在同一张 NPU 上。
+## 参考资料
 
-```python
-import torch
+| 想了解什么 | 从这里查 |
+| --- | --- |
+| 如何配置环境和编译目标 | [工具链检查](docs/01_install.md#toolchain) · [后端选项](docs/02_usage.md#options) |
+| 哪些输入和算子可以编译 | [输入范围](docs/02_usage.md#scope) · [算子支持表](docs/operators.md#operators) |
+| 如何从内核追到 PyTorch 代码 | [读编译报告](docs/02_usage.md#diagnostics) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
+| 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [历史实验结论](docs/benchmarks.md#findings) |
+| 哪个模块负责哪一步 | [交互式编译流程](docs/architecture.html#pipeline) · [模块依赖图](docs/architecture.html#modules) |
+| 如何扩展算子 | [准入规则](docs/operators.md#operator-registry) · [新增算子](docs/operators.md#add-operator) · [验证命令](docs/01_install.md#verification) |
+| 哪些边界需要特别验证 | [已知限制与复验方法](docs/04_roadmap.md#known-limits) · [真机用例](tests/ascend/) |
 
-compiled = torch.compile(model.eval(), backend="tilelang")
-
-with torch.inference_mode():
-    output = compiled(*inputs)
-```
-
-首次调用时，后端按 FX 执行顺序划分连续区域，用原生 Torch 校验编译结果，默认只在 TileLang 的调度和融合方案之间实测选优。FX 图缺少中间张量信息时，后端会尝试[推导形状、类型和布局](docs/ascend-walkthrough.zh.md#planning-facts)，让已知不支持的调用留在 Torch，相邻算子仍可编译。交替使用多种输入规格时，每个分区最多复用 16 个[执行计划](docs/ascend-walkthrough.zh.md#partition-plans)。具体范围见[算子支持表](docs/architecture-v2.zh.html#operators)。
-
-通过 `options` 可设置以下参数。
-
-| 参数 | 默认值 | 用法 |
-| --- | --- | --- |
-| `target` | `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | `"pto"` 选择 PTO，`"ascendc"` 选择 AscendC。[编译目标](docs/install.zh.md#5-后端选择) |
-| `debug` | `False` | `True` 写入 `./torch_tilelang_debug`，也可给出目录字符串。[编译报告](docs/ascend-walkthrough.zh.md#一键查看编译诊断) |
-| `compare_native` | `False` | 传入 `options={"compare_native": True}`，让可安全重复执行的分区额外与原生 Torch 比较耗时。计时有效且 TileLang 未达到[收益阈值](docs/ascend-walkthrough.zh.md#native-comparison)时，执行原生 Torch 分区。 |
-
-## torch-tilelang 架构设计
-
-```mermaid
-flowchart TD
-    A["PyTorch 程序"] --> B["TorchDynamo 捕获 FX 计算图"]
-    B --> C["补充中间张量规格，检查算子与读写依赖，按序分区"]
-    C --> D["可编译分区"]
-    C --> E["保留原生调用"]
-    D --> L{"输入签名和运行条件匹配已有计划？"}
-    L -->|是| I
-    L -->|否| F["按实际操作数复核准入，转换为 TVM Relax 和 TIR"]
-    F -->|明确超出支持范围| J["用 Torch 执行该分区的原始 FX"]
-    F --> G["应用昇腾调度，通过 TileLang 编译内核"]
-    G --> H["校验数值，实测调度与融合候选"]
-    H --> M{"开启 compare_native 且分区可安全重放？"}
-    M -->|否，默认| I["按图中依赖执行，分区间传递 PyTorch 张量"]
-    M -->|是| K["对比整个分区的 TileLang 与 Torch 耗时"]
-    K -->|选中 Torch| J
-    K -->|保留 TileLang| I
-    E --> I
-    J --> I
-```
-
-**分区决定哪些计算交给编译器，融合决定哪些计算可以共享一次内核启动。** 一个分区可以生成多个内核。
-
-用户自定义的 Python 函数或模块，只要能被捕获并展开成受支持的 PyTorch 算子，就可以参与编译。对于图中仍为不透明调用的自定义算子，框架保留其原有实现。后端在原位置执行这些调用，并分别编译其前后满足条件的连续区域。
-
-## 如何判断优化是否有效
-
-传入 `options={"debug": True}`，打开首次调用时打印的 `index.html`。在「设备计算耗时」中查看每个分区的原始 TileLang 基线、最终方案、内核数和加速比。计时不可用时，报告会标明原因。参见[采样、并发与重试规则](docs/ascend-walkthrough.zh.md#selection-timing)。
-
-比较不同后端时，固定设备、输入和计算精度，先以 Eager 校验输出，再分别预热并重复测量。每次推理累加设备内核耗时，各组取中位数。**相对 Eager 的设备加速比 = Eager 中位数 ÷ 对应后端中位数**。这个指标不包含主机提交任务的间隙。评估图回放等调度优化时，还需单独测量端到端延迟。
+用浏览器打开本地的[架构图解](docs/architecture.html)，可以切换编译阶段、查看模块依赖和预览源码。保留仓库目录结构，方便从图中跳转到相关文档和测试。

@@ -1,4 +1,4 @@
-"""Torch Dynamo entry point for the experimental Ascend graph compiler."""
+"""Torch Dynamo entry point for the TileLang graph compiler."""
 
 from __future__ import annotations
 

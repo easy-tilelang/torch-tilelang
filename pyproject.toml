@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "torch-tilelang"
 version = "0.1.0.dev0"
-description = "A torch.compile backend powered by TileLang, initially supporting Ascend"
+description = "Graph compilation and operator fusion for PyTorch with TileLang"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]

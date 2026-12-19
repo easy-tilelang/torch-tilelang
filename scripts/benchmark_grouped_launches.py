@@ -17,7 +17,6 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-import torch_tilelang
 from torch_tilelang import GraphConfig, autotune, make_backend
 from torch_tilelang.candidates import _rewrite_graph
 from torch_tilelang.config import _ScheduleConfig
@@ -27,13 +26,9 @@ from torch_tilelang.compat.profiler import measure_kernel_plans
 from torch_tilelang.errors import MeasurementUnavailableError
 
 if __package__:
-    from .benchmark_transformer_revisions import software_versions, source_hash
-    from .kernel_replay import capture_launches, preallocated
-    from .transformer_timing import _paired_ratio, benchmark_callables
+    from .benchmarks import environment, kernel_replay, timing
 else:
-    from benchmark_transformer_revisions import software_versions, source_hash
-    from kernel_replay import capture_launches, preallocated
-    from transformer_timing import _paired_ratio, benchmark_callables
+    from benchmarks import environment, kernel_replay, timing
 
 
 _TABLES, _ROWS, _COLUMNS, _BAG_SIZE = 4, 1024, 16, 5
@@ -135,7 +130,7 @@ def partition(reports):
 
 
 def capture_group(call, part, width):
-    launches, outputs = capture_launches(call)
+    launches, outputs = kernel_replay.capture_launches(call)
     if (len(launches) != part.kernel_count or len(launches) * width != _TABLES
             or any(len(args) != 4 * width or kernel.prim_func.attrs["tl.graph_schedule"] != "grouped_embedding_bag"
                    for kernel, args in launches)):
@@ -157,7 +152,7 @@ def run(device, target, bags, shared, rounds):
         call, reports, _ = plans[name]
         groups[name], outputs[name] = capture_group(call, partition(reports), width)
     cores = cores_per_table(groups)
-    replay = {name: preallocated(launches) for name, launches in groups.items()}
+    replay = {name: kernel_replay.preallocated(launches) for name, launches in groups.items()}
     plans["baseline"] = prepare(inputs, config, width=0)
     plans["optimized"], selection = prepare_optimized(inputs, config)
 
@@ -174,12 +169,12 @@ def run(device, target, bags, shared, rounds):
 
     # Report the arithmetic mean of all replays, independent of the selection statistic.
     samples = measure_kernel_plans(list(replay.values()), (), device, rounds, raw=True)
-    timing = benchmark_callables({
+    measurements = timing.benchmark_callables({
         "preallocated": replay,
         "end_to_end": {name: plans[name][0] for name in _WIDTHS},
         "selection": {"eager": eager, "baseline": plans["baseline"][0], "optimized": plans["optimized"][0]},
     }, device, repeats=rounds)
-    timing["protocol"].update(
+    measurements["protocol"].update(
         preparation_order=list(plans),
         first_call_scope="first call in this process, sharing compiler caches with earlier plans",
         selection_rounds=MEASUREMENT_ROUNDS,
@@ -189,7 +184,7 @@ def run(device, target, bags, shared, rounds):
         round_statistic={"kernel_ms": "mean", "event_ms": "median", "wall_ms": "median"},
         across_rounds="median",
     )
-    scopes = {name: scope["variants"] for name, scope in timing["scopes"].items()}
+    scopes = {name: scope["variants"] for name, scope in measurements["scopes"].items()}
     for name, values in zip(replay, samples, strict=True):
         scopes["preallocated"][name].update(kernel_ms=values, median_kernel_ms=median(values))
 
@@ -200,11 +195,11 @@ def run(device, target, bags, shared, rounds):
                   "num_cores": fixed.num_cores, "vector_width": fixed.vector_width},
         "plans": {name: {"first_call_ms": first, "partition": asdict(partition(reports))}
                   for name, (_, reports, first) in plans.items()},
-        "protocol": timing["protocol"], "timing": scopes, "selection_measurement": selection,
+        "protocol": measurements["protocol"], "timing": scopes, "selection_measurement": selection,
         "wall_speedup": {
-            "split_over_merged": _paired_ratio(scopes["end_to_end"]["split"], scopes["end_to_end"]["merged"], "wall"),
+            "split_over_merged": timing.paired_ratio(scopes["end_to_end"]["split"], scopes["end_to_end"]["merged"], "wall"),
             "baseline_over_optimized": (
-                _paired_ratio(scopes["selection"]["baseline"], scopes["selection"]["optimized"], "wall")
+                timing.paired_ratio(scopes["selection"]["baseline"], scopes["selection"]["optimized"], "wall")
                 if selection["status"] == "measured" else None
             ),
         },
@@ -225,10 +220,9 @@ def main():
     device = torch.device("npu:0")
     torch.npu.set_device(device)
     data = run(device, args.target, args.bags, args.shared_indices, args.rounds)
-    data.update(target=args.target, versions=software_versions(), device=torch.npu.get_device_name(device),
+    data.update(**environment.benchmark_metadata(), target=args.target, device=torch.npu.get_device_name(device),
                 cpu_affinity=sorted(os.sched_getaffinity(0)),
-                visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), omp_num_threads=os.environ.get("OMP_NUM_THREADS"),
-                source_sha256=source_hash(Path(torch_tilelang.__file__).resolve().parents[1]))
+                visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), omp_num_threads=os.environ.get("OMP_NUM_THREADS"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
 

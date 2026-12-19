@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="torch-tilelang 中文项目导览。通过项目全景图、编译流程和源码依赖，了解 PyTorch 推理图如何在 Ascend NPU 上执行。">
-  <title>项目架构导览 · torch-tilelang</title>
+  <meta name="description" content="torch-tilelang 架构图解。以昇腾 NPU 为例，从 PyTorch 计算图追踪到 TileLang 内核，了解编译流程和模块依赖。">
+  <title>架构图解 · torch-tilelang</title>
   <style>
     :root {
       --ink: #172a29;
@@ -15,7 +15,6 @@
       --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
       --paper: #f7f8f5;
       --mint: #abf2cd;
-      --gold: #f1c57e;
     }
     * { box-sizing: border-box; }
     html { scroll-padding-top: 90px; }
@@ -31,7 +30,7 @@
     .skip { position: fixed; left: 1rem; top: -5rem; z-index: 20; background: white; padding: .5rem 1rem; }
     .skip:focus { top: .5rem; }
     .topbar { position: sticky; top: 0; z-index: 5; background: #fcfdfa; border-bottom: 1px solid var(--line); }
-    .topbar-inner, .brand, .topbar nav, .hero-actions, .section-heading h2, .map-key, .map-top, .node-title, .source-link, .scope, .trace-shapes { display: flex; align-items: center; }
+    .topbar-inner, .brand, .topbar nav, .hero-actions, .section-heading h2, .map-key, .map-top, .node-title, .scope { display: flex; align-items: center; }
     .topbar-inner { justify-content: space-between; min-height: 65px; gap: 1.5rem; }
     .brand { gap: .65rem; color: var(--ink); text-decoration: none; font-size: 1.14rem; font-weight: 750; letter-spacing: -.04em; white-space: nowrap; }
     .brand svg { width: 2rem; height: 2rem; }
@@ -59,6 +58,8 @@
     .section-heading h2 { gap: .68rem; font-size: clamp(1.48rem, 2.25vw, 2rem); letter-spacing: -.045em; line-height: 1.3; }
     .section-icon { color: var(--teal); width: 1.4rem; height: 1.4rem; }
     .section-heading p { color: var(--muted); margin-top: .4rem; }
+    .section-heading a { white-space: nowrap; }
+    .flow-example { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
     .map { border: 1px solid #c8d6ce; border-radius: 13px; overflow: hidden; background: white; }
     .map-top { justify-content: space-between; gap: .5rem 1rem; padding: .73rem 1.35rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
     .map-top strong { font-weight: 650; font-size: .93rem; display: flex; align-items: center; gap: .55rem; }
@@ -90,20 +91,6 @@
     .chip-target { display: flex; align-items: center; gap: .45rem; border-top: 1px solid #dcded1; padding-top: .55rem; color: #806024; font-weight: 600; font-size: .93rem; }
     .scope { gap: .6rem 1.3rem; flex-wrap: wrap; padding: .75rem 1.35rem; font-size: .89rem; border-top: 1px solid var(--line); background: #fafbf8; color: var(--muted); }
     .scope strong { color: var(--teal); }
-    .scope code { font-size: .86rem; }
-    .example-layout { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); border: 1px solid var(--line); border-radius: 13px; overflow: hidden; background: white; }
-    .code-window { min-width: 0; color: #e6f2ed; background: #173d37; }
-    .code-title { display: flex; align-items: center; gap: .6rem; padding: .8rem 1.25rem; border-bottom: 1px solid #517066; color: #c5e3d5; font: .89rem/1.5 var(--mono); }
-    .code-window pre { margin: 0; padding: 1.15rem 1.25rem; line-height: 1.8; font-size: .94rem; overflow-x: auto; }
-    .tok-kw { color: #f0c385; }
-    .tok-fn { color: #b5efd1; }
-    .tok-str { color: #ffe1a5; }
-    .trace { padding: 1.3rem 1.5rem; }
-    .trace h3 { font-size: 1.13rem; }
-    .trace-shapes { gap: .5rem; margin: .6rem 0; flex-wrap: wrap; }
-    .trace-shapes code { font-size: .9rem; padding: .15rem .5rem; border-radius: 4px; background: #edf5ef; color: var(--teal); }
-    .trace p { color: var(--muted); margin-block: .65rem; }
-    .source-link { gap: .4rem; width: fit-content; font-weight: 600; font-size: .92rem; }
     #source-preview {
       position: fixed; z-index: 12; display: flex; flex-direction: column;
       width: min(44rem, calc(100% - 24px)); max-height: min(29rem, calc(100% - 24px));
@@ -140,8 +127,6 @@
       .preview-heading, .preview-footer { padding: .5rem .7rem; }
     }
     @media print { #source-preview { display: none; } }
-    .related { display: flex; align-items: baseline; gap: .65rem 1.5rem; flex-wrap: wrap; padding-block: 1.15rem; }
-    .related a { font-size: .94rem; }
     .page-footer { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .5rem 1rem; margin-top: 2rem; border-top: 1px solid var(--line); padding-block: 1.3rem 1.7rem; color: var(--muted); font-size: .9rem; }
     @media (max-width: 900px) {
       .wrap { width: 92%; }
@@ -166,9 +151,9 @@
       .map-node { padding: .85rem 1rem; }
       .wire { width: 0; height: 20px; border: 0; border-left: 1.5px solid #689987; justify-self: center; }
       .wire::after { top: auto; bottom: 2px; right: -2.7px; transform: rotate(135deg); }
-      .example-layout { grid-template-columns: 1fr; }
       .scope, .map-top { padding-inline: 1rem; }
       .scope { gap: .3rem .85rem; }
+      .scope strong { width: 100%; }
     }
     @media print {
       .topbar { position: static; }
@@ -177,55 +162,50 @@
       .hero { print-color-adjust: exact; }
       .hero-diagram { max-height: 200px; }
       .content-section { padding-top: 1.5rem; }
-      .map, .example-layout { break-inside: avoid; }
+      .map { break-inside: avoid; }
     }
 
-    #pipeline .flow-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-    #pipeline .flow-steps { display: flex; gap: 24px; padding: 20px; margin: 0; background: #f7f8f5; border-bottom: 1px solid var(--line); overflow-x: auto; }
-    #pipeline .flow-step { position: relative; flex: 1 0 0; min-width: 90px; display: grid; align-content: center; gap: 4px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; text-decoration: none; color: var(--ink); }
-    #pipeline .flow-step:not(:last-child)::after { content: "→"; color: #758980; position: absolute; left: calc(100% + 1px); width: 22px; text-align: center; top: 50%; transform: translateY(-50%); font: 16px/1 var(--mono); }
-    #pipeline .flow-step small { color: var(--muted); font: .8rem/1.4 var(--mono); }
-    #pipeline .flow-step b { font-size: 15px; line-height: 1.5; font-weight: 650; white-space: nowrap; }
-    #pipeline .flow-step:hover { border-color: #76a395; }
-    #pipeline .flow-step[aria-selected="true"] { border-color: #126856; color: #fff; background: #126856; }
-    #pipeline .flow-step[aria-selected="true"] small { color: #d4f1e6; }
-    #pipeline :is(.flow-step, .flow-panel, .flow-sources a):focus-visible { outline: 2px solid var(--teal); outline-offset: 3px; }
-    #pipeline .flow-panel { padding: clamp(18px, 3vw, 30px); scroll-margin-top: 90px; }
-    #pipeline .flow-panel + .flow-panel { border-top: 1px solid var(--line); }
-    #pipeline .flow-ready .flow-panel { border-top: 0; }
-    #pipeline .flow-panel[hidden] { display: none; }
-    #pipeline .flow-panel h3 { margin: 0 0 10px; color: var(--ink); font-size: clamp(19px, 2vw, 23px); line-height: 1.4; }
-    #pipeline .flow-panel p { margin: 0; color: var(--muted); font-size: 16px; line-height: 1.75; overflow-wrap: anywhere; }
-    #pipeline .flow-panel code { font: .87em/1.5 var(--mono); color: var(--ink); }
-    #pipeline .flow-example { margin: 16px 0; padding: 0 16px; border: 1px solid #c6ddcf; border-radius: 8px; background: #f4f8f4; }
-    #pipeline .flow-example summary { margin-inline: -16px; padding: 12px 16px; color: var(--teal); font-weight: 650; cursor: pointer; }
-    #pipeline .flow-example[open] { padding-bottom: 14px; }
-    #pipeline .flow-example pre { margin: .5rem 0; padding: .6rem .8rem; border-radius: 5px; background: white; white-space: pre-wrap; overflow-wrap: anywhere; }
-    #pipeline .flow-example table { margin: .6rem 0; width: min(100%, 30rem); border-collapse: collapse; background: white; font-variant-numeric: tabular-nums; }
-    #pipeline .flow-example :is(th, td) { padding: .22rem .45rem; border-bottom: 1px solid var(--line); text-align: right; }
-    #pipeline .flow-example th:first-child { text-align: left; }
-    #pipeline .partition-note { margin-block: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: #f2f7f2; min-width: 0; }
-    #pipeline .partition-note summary { cursor: pointer; color: var(--teal); font-size: 16px; font-weight: 650; }
-    #pipeline .partition-note[open] summary { margin-bottom: 8px; }
-    #pipeline .partition-note pre { margin: 12px 0; padding: 12px; overflow-x: auto; background: white; border-radius: 5px; font-size: 14px; line-height: 1.75; }
-    #pipeline .flow-io { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); margin: 18px 0; gap: 12px; }
-    #pipeline .flow-io > div { border-left: 2px solid #c6ddcf; padding-left: 10px; }
-    #pipeline .flow-io dt { color: var(--muted); font-size: 12px; line-height: 1.6; }
-    #pipeline .flow-io dd { margin: 2px 0 0; color: var(--ink); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
-    #pipeline .flow-panel .flow-edge { padding: 10px 12px; border-left: 2px solid #d6b767; background: #faf8f0; color: #534c39; font-size: 14px; }
-    #pipeline .flow-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 15px; margin-top: 16px; color: var(--muted); font-size: 13px; }
-    #pipeline .flow-sources a { color: var(--teal); font: 13px/1.6 var(--mono); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
-    @media (max-width: 680px) {
-      #pipeline .flow-steps { gap: 19px; padding: 14px; }
-      #pipeline .flow-step { flex: 0 0 auto; min-width: 85px; padding: 7px 9px; }
-      #pipeline .flow-step:not(:last-child)::after { width: 17px; }
-      #pipeline .flow-io { grid-template-columns: 1fr; }
+    .flow-card { background: white; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+    .flow-steps { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1.5rem; padding: 1rem; background: #f1f5f1; border-bottom: 1px solid var(--line); }
+    .flow-step { position: relative; display: grid; gap: .15rem; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: 8px; background: white; text-decoration: none; color: var(--ink); }
+    .flow-step:not(:last-child)::after { content: "→"; color: #698478; position: absolute; left: 100%; width: 1.5rem; text-align: center; top: 50%; transform: translateY(-50%); }
+    .flow-step small { color: var(--muted); font: .8rem/1.4 var(--mono); }
+    .flow-step b { font-size: .94rem; font-weight: 650; }
+    .flow-step:hover { border-color: var(--teal); }
+    .flow-step[aria-selected="true"] { border-color: var(--teal); color: white; background: var(--teal); }
+    .flow-step[aria-selected="true"] small { color: #d4f1e6; }
+    .flow-panel { padding: 1.4rem; scroll-margin-top: 6rem; }
+    .flow-panel:focus-visible { outline-offset: -4px; }
+    .flow-panel + .flow-panel { border-top: 1px solid var(--line); }
+    .flow-ready .flow-panel { border-top: 0; }
+    .flow-io { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem; margin: 0; }
+    .flow-io > div { position: relative; background: #f7f8f5; border-radius: 8px; padding: .8rem 1rem; }
+    .flow-io > div:nth-child(2) { background: #e7f4eb; }
+    .flow-io > div + div::before { position: absolute; content: "→"; top: 50%; right: 100%; transform: translateY(-50%); width: 2.5rem; text-align: center; color: var(--teal); font-size: 1.3rem; }
+    .flow-io dt { color: var(--muted); font-size: .82rem; }
+    .flow-io dd { margin: .15rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+    .flow-io code { font-size: .93em; }
+    .flow-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem 1rem; margin-top: 1rem; color: var(--muted); font-size: .88rem; }
+    .flow-sources [data-preview] { font-family: var(--mono); overflow-wrap: anywhere; }
+    .flow-sources .guide, .dep-note a { margin-left: auto; font-weight: 600; }
+    @media (max-width: 840px) {
+      .flow-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; padding: .75rem; }
+      .flow-step { padding: .5rem; text-align: center; }
+      .flow-step::after { display: none; }
+      .flow-panel { padding: 1rem; }
+    }
+    @media (max-width: 640px) {
+      .flow-io { grid-template-columns: 1fr; gap: 1.4rem; }
+      .flow-io > div { display: flex; align-items: baseline; gap: .9rem; padding: .6rem .8rem; }
+      .flow-io dt { flex: none; }
+      .flow-io dd { margin: 0; font-size: .94rem; }
+      .flow-io > div + div::before { content: "↓"; top: 0; right: 50%; transform: translate(50%, -100%); font-size: 1rem; line-height: 1.4rem; }
+      .flow-sources .guide { width: 100%; }
     }
     @media print {
-      #pipeline .flow-panel[hidden] { display: block; }
-      #pipeline .flow-example::details-content { content-visibility: visible; }
-      #pipeline .flow-steps { display: none; }
-      #pipeline .flow-panel { break-inside: avoid; }
+      .flow-panel[hidden] { display: block; }
+      .flow-steps { display: none; }
+      .flow-panel { break-inside: avoid; }
     }
 
     .dep-map { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: white; }
@@ -261,7 +241,8 @@
     .dep-node button:hover { color: var(--teal); }
     .dep-node a { z-index: 1; font: .85rem/1.55 var(--mono); color: #305d4e; }
     .dep-note { gap: .8rem; margin: 0; padding: .73rem 1.15rem; border-top: 1px solid var(--line); background: #edf5ef; color: var(--ink); font-size: .94rem; }
-    .dep-note strong { flex: none; color: var(--teal); }
+    .dep-note strong, .dep-note a { flex: none; color: var(--teal); }
+    .dep-note span { overflow-wrap: anywhere; }
     .dep-details { border-top: 1px solid var(--line); }
     .dep-details summary { padding: .72rem 1.15rem; color: var(--teal); font-weight: 600; cursor: pointer; }
     .dep-group { display: grid; grid-template-columns: minmax(10rem, .8fr) minmax(0, 2fr); gap: 1rem; padding: .8rem 1.15rem; border-top: 1px solid var(--line); }
@@ -269,7 +250,7 @@
     .dep-group ul { list-style: none; padding: 0; margin: 0; }
     .dep-group li { display: flex; flex-wrap: wrap; gap: .1rem .6rem; align-items: baseline; padding: .18rem 0; color: var(--muted); font-size: .92rem; }
     .dep-group li::before { content: "→"; color: var(--teal); }
-    .dep-group a { font-family: var(--mono); overflow-wrap: anywhere; }
+    .dep-group :is(a, span) { font-family: var(--mono); overflow-wrap: anywhere; }
     #modules [hidden] { display: none; }
     @media (max-width: 760px) {
       .dep-toolbar { padding: .6rem .8rem; }
@@ -279,7 +260,8 @@
       .dep-node { left: calc(5% + var(--mobile-column) * 52%); width: 38%; top: calc(var(--mobile-row) * 1rem); padding-inline: .55rem; }
       .dep-node button { font-size: .94rem; }
       .dep-node a { font-size: .81rem; }
-      .dep-note { align-items: baseline; padding-inline: .75rem; }
+      .dep-note { flex-wrap: wrap; gap: .3rem; padding-inline: .75rem; }
+      .dep-note span { order: 1; width: 100%; }
       .dep-group { grid-template-columns: 1fr; gap: .25rem; padding-inline: .85rem; }
     }
     @media (max-width: 370px) {
@@ -291,37 +273,10 @@
       .dep-edge.far { opacity: 1; }
       .dep-graph { break-inside: avoid; }
     }
-    .mechanism-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-    .mechanism-card { padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: white; min-width: 0; }
-    .mechanism-card h3 { font-size: 1.08rem; margin-bottom: 8px; }
-    .mechanism-card p { color: var(--muted); font-size: .95rem; }
-    .mechanism-card a { display: inline-block; margin-top: 10px; font-size: .88rem; }
-    .verification-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: white; }
-    .verification-row { display: grid; grid-template-columns: minmax(9rem, .65fr) minmax(0, 2fr) minmax(10rem, 1fr); gap: 16px; padding: 16px 20px; align-items: baseline; }
-    .verification-row + .verification-row { border-top: 1px solid var(--line); }
-    .verification-row h3 { font-size: 1rem; }
-    .verification-row p, .verification-row a { font-size: .92rem; overflow-wrap: anywhere; }
-    .verification-row p { color: var(--muted); }
-    .verification-commands { margin-top: 14px; border: 1px solid var(--line); border-radius: 8px; padding: 14px 20px; background: #edf5ef; }
-    .verification-commands summary { color: var(--teal); font-weight: 600; cursor: pointer; }
-    .verification-commands p { margin-top: 12px; color: var(--muted); font-size: .92rem; }
-    .verification-commands pre { overflow-x: auto; padding: 12px; background: white; border-radius: 5px; font-size: .85rem; }
-    .topbar nav { gap: clamp(.7rem, 1.6vw, 1.6rem); }
-    @media (min-width: 701px) and (max-width: 1100px) {
-      .topbar-inner { flex-wrap: wrap; gap: 0; padding-top: .4rem; }
-      .topbar nav { width: 100%; justify-content: space-between; }
-      .topbar nav a { padding-block: .45rem; }
-    }
-    @media (max-width: 700px) {
-      .topbar nav { overflow-x: auto; justify-content: flex-start; gap: 1.1rem; }
-      .topbar nav a { flex: none; }
-      .mechanism-grid { grid-template-columns: 1fr; }
-      .verification-row { grid-template-columns: 1fr; gap: 6px; }
-    }
   </style>
 </head>
 <body id="top">
-<a class="skip" href="#overview">跳到项目全景</a>
+<a class="skip" href="#overview">跳到架构总览</a>
 <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
     <symbol id="i-logo" viewBox="0 0 32 32">
@@ -344,14 +299,11 @@
 </svg>
 <header class="topbar">
   <div class="wrap topbar-inner">
-    <a class="brand" href="#top"><svg aria-hidden="true"><use href="#i-logo"/></svg>torch-tilelang <small>架构导览</small></a>
+    <a class="brand" href="#top"><svg aria-hidden="true"><use href="#i-logo"/></svg>torch-tilelang <small>架构图解</small></a>
     <nav aria-label="章节导航">
-      <a href="#overview" aria-current="location">项目全景</a>
+      <a href="#overview" aria-current="location">架构总览</a>
       <a href="#pipeline">编译流程</a>
       <a href="#modules">模块依赖</a>
-      <a href="#mechanisms">关键机制</a>
-      <a href="#verification">验证体系</a>
-      <a href="#example">示例走读</a>
     </nav>
   </div>
 </header>
@@ -359,13 +311,13 @@
   <div class="hero">
     <div class="wrap hero-inner">
       <div class="hero-copy">
-        <div class="breadcrumb"><a data-preview="index" href="README.md">开发者文档</a><span aria-hidden="true">/</span>架构导览</div>
-        <h1>从 PyTorch 图<br><span>到 Ascend 内核</span></h1>
-        <p>torch-tilelang 是 PyTorch 的推理编译后端。它从计算图中取出可编译的分区，借助 TileLang 生成内核，在昇腾 NPU 上执行。</p>
+        <div class="breadcrumb"><a href="../README.md">项目概览</a><span aria-hidden="true">/</span>架构图解</div>
+        <h1>从 PyTorch 图<br><span>到设备内核</span></h1>
+        <p>切换编译阶段查看数据流，点选模块追踪依赖，点击文件名预览源码。</p>
         <div class="hero-actions">
           <a href="#pipeline"><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>查看编译流程</a>
-          <a href="#example"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>跟读代码示例</a>
-          <a href="architecture-v2.zh.html"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>查看功能开发现状</a>
+          <a href="#modules"><svg class="icon" aria-hidden="true"><use href="#i-modules"/></svg>探索模块依赖</a>
+          <a href="03_compilation.md"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>阅读编译原理</a>
         </div>
       </div>
       <svg class="hero-diagram" viewBox="0 0 500 310" role="img" aria-labelledby="stack-title stack-desc" xmlns="http://www.w3.org/2000/svg">
@@ -542,18 +494,17 @@
   <div class="wrap">
     <section id="overview" class="content-section" aria-labelledby="overview-title">
       <div class="section-heading">
-        <h2 id="overview-title"><svg class="section-icon" aria-hidden="true"><use href="#i-layers"/></svg>项目全景</h2>
-        <p>Dynamo 提供 FX 图，TileLang 编译内核。连接两者的图执行器用 Torch 分配中间张量和输出。</p>
+        <h2 id="overview-title"><svg class="section-icon" aria-hidden="true"><use href="#i-layers"/></svg>架构总览</h2>
       </div>
-      <figure class="map" aria-label="项目全景图">
+      <figure class="map" aria-label="架构总览图">
         <figcaption class="map-top">
-          <strong>编译与执行架构</strong>
+          <strong>编译与执行架构 · 昇腾 NPU 示例</strong>
           <div class="map-key"><span><i></i>项目内部</span><span><i></i>外部组件</span></div>
         </figcaption>
         <div class="map-canvas">
           <div class="map-node external">
             <div class="node-title"><svg aria-hidden="true"><use href="#i-flame"/></svg><h3>PyTorch</h3></div>
-            <p>TorchDynamo 捕获模型计算，将 FX 图交给后端。</p>
+            <p>Dynamo 捕获 FX 图</p>
             <code class="map-tag">torch.compile</code>
           </div>
           <span class="wire" aria-hidden="true"></span>
@@ -573,107 +524,109 @@
             <div class="chip-target"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg>Ascend NPU</div>
           </div>
         </div>
-        <div class="scope"><strong>输入约束</strong><span>静态形状、浮点输入在同一 NPU</span><span>按算子支持连续切片或二维转置</span><span>索引和偏移支持 int32 / int64</span></div>
+        <div class="scope">
+          <strong>使用参考</strong>
+          <a href="02_usage.md#options">后端选项</a>
+          <a href="03_compilation.md#compile-targets">编译目标</a>
+          <a href="operators.md#operators">算子支持表</a>
+          <a href="01_install.md#verification">验证命令</a>
+        </div>
       </figure>
     </section>
 <section id="pipeline" class="content-section" aria-labelledby="pipeline-title">
   <div class="section-heading">
     <h2 id="pipeline-title"><svg class="section-icon" aria-hidden="true"><use href="#i-route"/></svg>编译流程</h2>
-    <p>五个阶段都跟踪 <code>torch.relu(x + bias) * bias</code>。输入 <code>x</code> 有 7 行、65 列，每一行共用同一组 65 个偏置值。后端自动比较原始基线与融合候选。<a data-preview="example" href="../examples/ascend/test_torch_compile.py">查看仓库示例</a></p>
+    <p class="flow-example">
+      <code>torch.relu(x + bias) * bias</code>
+      <span><a href="01_install.md#first-run">运行示例</a> · <a href="02_usage.md#diagnostics">读编译报告</a></span>
+    </p>
   </div>
   <div class="flow-card">
     <div class="flow-steps" aria-label="编译流程阶段">
-      <a id="flow-tab-capture" class="flow-step" href="#flow-capture"><small>01 / FX</small><b>捕获与分区</b></a>
-      <a id="flow-tab-import" class="flow-step" href="#flow-import"><small>02 / IR</small><b>转换中间表示</b></a>
-      <a id="flow-tab-lower" class="flow-step" href="#flow-lower"><small>03 / TIR</small><b>调度与编译</b></a>
-      <a id="flow-tab-validate" class="flow-step" href="#flow-validate"><small>04 / CHECK</small><b>校验与融合</b></a>
-      <a id="flow-tab-launch" class="flow-step" href="#flow-launch"><small>05 / NPU</small><b>执行与复用</b></a>
+      <a id="flow-tab-capture" class="flow-step" href="#flow-capture"><small>01 / FX</small><b>划分子图</b></a>
+      <a id="flow-tab-import" class="flow-step" href="#flow-import"><small>02 / IR</small><b>转换表示</b></a>
+      <a id="flow-tab-lower" class="flow-step" href="#flow-lower"><small>03 / TIR</small><b>编译内核</b></a>
+      <a id="flow-tab-validate" class="flow-step" href="#flow-validate"><small>04 / FUSE</small><b>构建候选</b></a>
+      <a id="flow-tab-select" class="flow-step" href="#flow-select"><small>05 / TIME</small><b>比较耗时</b></a>
+      <a id="flow-tab-launch" class="flow-step" href="#flow-launch"><small>06 / RUN</small><b>执行计划</b></a>
     </div>
     <article id="flow-capture" class="flow-panel">
-      <h3>从 FX 图划出可编译的分区</h3>
-      <p>Dynamo 把捕获的图交给 <code>tilelang_backend</code>。后端检查前向钩子、写入和别名。分区器按<a href="architecture-v2.zh.html#operator-registry">共享准入规则</a>检查每个 FX 调用。中间张量缺少元数据时，分区器会尝试用 Meta 张量<a href="../src/torch_tilelang/capabilities/inference.py">推导形状、类型和布局</a>。已知不支持的调用留在原位置执行。导入分区时再按实际操作数复核。</p>
-      <details class="flow-example">
-        <summary>示例 · 一行 Python 被分进哪个区？</summary>
-        <pre><code>a = x + bias
-b = relu(a)
-y = b * bias</code></pre>
-        <p>按 FX 图的依赖顺序展开，得到这三个算子。它们都受支持，所以后端把它们放进同一个分区。分区接收 <code>x</code> 和 <code>bias</code>，只把最后的 <code>y</code> 交回外层图。</p>
-      </details>
-      <details class="partition-note">
-        <summary>分区是什么意思？</summary>
-        <p><strong>把计算图中的算子分组，交给不同的执行方式处理。</strong> 例如加法、ReLU 和乘法可交给 TileLang，暂不支持的 <code>sin</code> 留在 Torch：</p>
-        <pre tabindex="0" aria-label="TileLang 分区与 Torch 算子交替执行"><code>[add → relu] → sin → [mul]
- 分区 1        Torch   分区 2
- TileLang              TileLang</code></pre>
-        <p>分区之间传递 Torch Tensor。<strong>一个分区可以包含多个 kernel</strong>；本文的 <code>add → relu → mul</code> 是一个分区，原始基线启动三个内核。</p>
-      </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>FX GraphModule、样例输入和后端选项</dd></div><div><dt>输出</dt><dd>含 <code>_CompiledPartition</code> 子模块的可调用图</dd></div></dl>
-      <p class="flow-edge">后端按 FX 执行顺序提取连续的可编译区域，原生调用和写入保留在原位置。若整图没有可编译分区或含前向钩子，则执行原图并记录原因。</p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py · partition_in_order</a><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">registry.py · check_node</a></div>
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd><code>add → relu → mul</code></dd></div>
+        <div><dt>划分子图</dt><dd>按执行顺序划分 FX 图</dd></div>
+        <div><dt>输出</dt><dd><code>tilelang_partition_0</code></dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">partition_in_order</a>
+        <a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">check_node</a>
+        <a class="guide" href="03_compilation.md#partitioning">分区规则 →</a>
+      </div>
     </article>
     <article id="flow-import" class="flow-panel">
-      <h3>把分区转换成 Relax 与 TIR</h3>
-      <p><code>import_partition</code> 用真实输入和中间值的类型、形状复核<a href="architecture-v2.zh.html#operators">算子约束</a>，并将计算和数据依赖转换为 Relax。合法化步骤把运算展开成可调度的 TIR 函数，由 <code>relax.call_tir</code> 引用。</p>
-      <details class="flow-example">
-        <summary>示例 · 同一个分区在 Relax 里长什么样？</summary>
-        <pre><code>a = call_tir(add,  (x, bias))
-b = call_tir(relu, (a,))
-y = call_tir(mul,  (b, bias))</code></pre>
-        <p>这是省略类型和输出声明的伪代码。三行描述三次调用及其数据依赖。以加法为例，对应的 TIR 函数计算 <code>a[i, j] = x[i, j] + bias[j]</code>。第 0 行和第 6 行都读取同一个 <code>bias[j]</code>，这就是广播。</p>
-      </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>一个 FX 分区及其真实 NPU 张量</dd></div><div><dt>输出</dt><dd>包含 Relax 主函数和未调度 PrimFunc 的 IRModule</dd></div></dl>
-      <p class="flow-edge">分区要求正的静态维度。float16、bfloat16、float32 输入须在同一 NPU 上。运行器按内核需要复制主机上的 int32、int64 索引和偏移向量，保留原输入的设备与存储关系。部分逐元素算子可读取非零偏移的连续切片。非原位 ReLU 和加法还可读取零偏移的标准二维转置，使用原指针计算，并返回独立的行主序结果。归约和矩阵乘的直接输入须连续且偏移为零。若实际输入或导入的算子超出支持范围，则由 PyTorch 执行该分区。<a href="architecture-v2.zh.html#features">输入布局的支持范围</a></p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py · import_partition</a><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">registry.py · require_supported</a></div>
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd>分区与实际输入</dd></div>
+        <div><dt>转换表示</dt><dd>转换为 Relax 和 TIR</dd></div>
+        <div><dt>输出</dt><dd>3 次 <code>R.call_tir</code> 调用</dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="import" href="../src/torch_tilelang/frontend.py">import_partition</a>
+        <a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">require_supported</a>
+        <a class="guide" href="03_compilation.md#input-contract">中间表示与输入约束 →</a>
+      </div>
     </article>
     <article id="flow-lower" class="flow-panel">
-      <h3>为每个内核选择 Ascend 调度</h3>
-      <p><code>build_runner</code> 收集主函数引用的 PrimFunc。执行器先根据调用顺序、张量布局和最后一次使用位置生成执行计划，再编译计划所需的内核变体。调度器根据计算和布局匹配逐元素、末轴 Softmax、归约、矩阵乘等<a href="ascend-walkthrough.zh.md#453-调度">调度规则</a>。带视图布局标记的函数需要匹配逐元素规则。匹配成功后，兼容层调用 <code>tilelang.compile</code>。</p>
-      <details class="flow-example">
-        <summary>示例 · 用加法内核看 455 个元素怎么分工</summary>
-        <p>把 <code>7 × 65</code> 个输出按行编号为 0 到 454。默认每个块容纳 1024 个元素，本例只需一个块，由一个逻辑核上的 128 个线程处理。每行 65 个元素，调度器在这里选择向量宽度 1。</p>
-        <pre><code>线程 0   →   0、128、256、384
-线程 70  →  70、198、326、454
-线程 71  →  71、199、327</code></pre>
-        <p>线程 70 写入最后一个位置 <code>a[6, 64]</code>。线程 71 下一次算出的索引是 455，边界检查让它跳过写入。ReLU 和乘法也各自生成一个逐元素内核。</p>
-      </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>未调度的 PrimFunc 和目标配置</dd></div><div><dt>输出</dt><dd>持有已编译内核及执行计划的基线 runner</dd></div></dl>
-      <p class="flow-edge">TileLang 根据 <code>target</code> 自动选择执行适配器。框架预检编译目标及<a href="ascend-walkthrough.zh.md#compile-targets">所需的代码生成能力</a>，并在<a href="ascend-walkthrough.zh.md#partition-report">分区报告</a>中记录实际适配器。基线内核缺少适用调度时，编译器抛出错误。</p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py · schedule_primfunc</a><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py · compile_kernel</a></div>
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd>3 个 TIR 函数</dd></div>
+        <div><dt>编译内核</dt><dd>分块、分配线程、编译</dd></div>
+        <div><dt>输出</dt><dd>基线方案 · 3 个内核</dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule_primfunc</a>
+        <a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compile_kernel</a>
+        <a class="guide" href="03_compilation.md#scheduling">内核调度 →</a>
+      </div>
     </article>
     <article id="flow-validate" class="flow-panel">
-      <h3>先与 eager 对验，再决定是否融合</h3>
-      <p>后端用相同输入对照 TileLang 基线与原始 Torch 分区的输出。基线至少有两个内核时，后端尝试整分区融合。若 <code>FuseOps</code> 没有生成融合分组，就跳过 <code>FuseTIR</code>，只在基线上搜索逐元素调度，避免重复校验和测速。部分融合的候选仍会参与选优。FX 改写按各自的规则匹配。默认只在通过校验的 TileLang 方案之间比较整个分区的 NPU 计算内核累计耗时。</p>
-      <details class="flow-example">
-        <summary>示例 · 手算第一行的三列，再和编译结果对照</summary>
-        <p>仓库测试使用随机张量。为方便手算，假设第一行前三个值是 <code>[-3, 1, 4]</code>，对应的偏置是 <code>[2, 3, -2]</code>。</p>
-        <table aria-label="第一行前三列的逐步计算">
-          <thead><tr><th scope="col">运算</th><th scope="col">第 0 列</th><th scope="col">第 1 列</th><th scope="col">第 2 列</th></tr></thead>
-          <tbody>
-            <tr><th scope="row">加偏置</th><td>−1</td><td>4</td><td>2</td></tr>
-            <tr><th scope="row">ReLU</th><td>0</td><td>4</td><td>2</td></tr>
-            <tr><th scope="row">乘偏置</th><td>0</td><td>12</td><td>−4</td></tr>
-          </tbody>
-        </table>
-        <p>PyTorch eager 的参考输出以 <code>[0, 12, -4]</code> 开头。后端按容差对照整个 <code>[7, 65]</code> 输出。若融合候选把第三列算成 <code>4</code>，它就会在数值校验时被淘汰，不参与后续测速。</p>
-      </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>基线 runner、原始分区和同一组输入</dd></div><div><dt>输出</dt><dd>通过校验和选优的分区执行计划</dd></div></dl>
-      <p class="flow-edge">基线结果不符或设备执行失败时直接报错。候选编译失败、校验不符或测速不可用时，保留已验证的方案。传入 <code>options={"compare_native": True}</code> 可开启<a href="ascend-walkthrough.zh.md#native-comparison">原生 Torch 耗时比较</a>，仅适用于可安全重放的分区。若计时有效且编译方案未达到收益门槛，则执行原始 Torch 分区。</p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner</a><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a></div>
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd>基线方案和原始分区</dd></div>
+        <div><dt>构建候选</dt><dd>对照 PyTorch 校验基线和候选</dd></div>
+        <div><dt>输出</dt><dd>融合候选 · 1 个内核</dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="validate" href="../src/torch_tilelang/fusion.py">validate_runner</a>
+        <a data-preview="candidate" href="../src/torch_tilelang/fusion.py">make_fusion_candidate</a>
+        <a class="guide" href="03_compilation.md#fusion-candidates">融合与校验 →</a>
+      </div>
+    </article>
+    <article id="flow-select" class="flow-panel">
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd>通过校验的方案</dd></div>
+        <div><dt>比较耗时</dt><dd>比较设备计算内核累计耗时</dd></div>
+        <div><dt>输出</dt><dd>选用融合方案或保留基线</dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">capture_kernel_plans</a>
+        <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">KernelComparison.measure</a>
+        <a class="guide" href="03_compilation.md#selection-timing">测量与选择规则 →</a>
+      </div>
     </article>
     <article id="flow-launch" class="flow-panel">
-      <h3>按计划执行，把张量交还给 Torch</h3>
-      <p><code>TorchGraphRunner</code> 在 Torch 当前 NPU 流上依次启动内核，由 Torch 为输出分配空间，并在中间值最后一次使用后释放对应的引用。</p>
-      <details class="flow-example">
-        <summary>示例 · 第二次调用只换数值，会发生什么？</summary>
-        <pre><code>y1 = compiled(x, bias)
-x2 = x.clone()
-x2[0, 0] = 1
-y2 = compiled(x2, bias)</code></pre>
-        <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
-      </details>
-      <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区按最近访问顺序保留最多 16 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。计时不可用时保留已校验方案，仅对<a href="ascend-walkthrough.zh.md#selection-timing">可重试的故障</a>延后补测。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，两类输入各自准备一次即可复用。</p>
-      <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
+      <dl class="flow-io">
+        <div><dt>输入</dt><dd><code>x [7, 65] · bias [65]</code></dd></div>
+        <div><dt>执行计划</dt><dd>命中缓存时直接复用计划</dd></div>
+        <div><dt>输出</dt><dd>PyTorch 张量 [7, 65]</dd></div>
+      </dl>
+      <div class="flow-sources">
+        <span>源码</span>
+        <a data-preview="signature" href="../src/torch_tilelang/backend.py">forward</a>
+        <a data-preview="execute" href="../src/torch_tilelang/runtime.py">_run_with_storage_formats</a>
+        <a class="guide" href="03_compilation.md#partition-plans">执行计划复用 →</a>
+      </div>
     </article>
   </div>
   <script>
@@ -729,7 +682,7 @@ y2 = compiled(x2, bias)</code></pre>
 <section id="modules" class="content-section" aria-labelledby="modules-title">
   <div class="section-heading">
     <h2 id="modules-title"><svg class="section-icon" aria-hidden="true"><use href="#i-modules"/></svg>模块依赖</h2>
-    <p>图中列出主执行路径的关键依赖，箭头由使用方指向被调用模块。点选模块名称可突出相邻关系，悬停或点按文件名可读源码。</p>
+    <p>箭头从调用方指向依赖项。点选模块名可聚焦，再次点选可恢复全图。</p>
   </div>
   <div class="dep-map">
     <div class="dep-toolbar">
@@ -745,102 +698,102 @@ y2 = compiled(x2, bias)</code></pre>
             <marker id="dep-check-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8z" fill="#96691d"/></marker>
           </defs>
         </svg>
-        <div class="dep-node entry" data-node="backend" style="--column:0; --row:11.1; --mobile-column:0; --mobile-row:2.9">
+        <div class="dep-node entry" data-node="backend" data-guide="03_compilation.md#partitioning" style="--column:0; --row:9.35; --mobile-column:0; --mobile-row:2.9">
           <button type="button" aria-pressed="false">后端入口</button><a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py</a>
         </div>
-        <div class="dep-node" data-node="config" style="--column:1; --row:2.6; --mobile-column:1; --mobile-row:2.9">
+        <div class="dep-node" data-node="config" data-guide="02_usage.md#options" style="--column:1; --row:2.6; --mobile-column:1; --mobile-row:2.9">
           <button type="button" aria-pressed="false">编译配置</button><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a>
         </div>
-        <div class="dep-node" data-node="frontend" style="--column:1; --row:7.1; --mobile-column:1; --mobile-row:7.6">
+        <div class="dep-node" data-node="frontend" data-guide="03_compilation.md#input-contract" style="--column:1; --row:7.1; --mobile-column:1; --mobile-row:7.6">
           <button type="button" aria-pressed="false">FX 图转换</button><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a>
         </div>
-        <div class="dep-node" data-node="ordered" style="--column:1; --row:11.6; --mobile-column:0; --mobile-row:7.6">
+        <div class="dep-node" data-node="ordered" data-guide="03_compilation.md#partitioning" style="--column:1; --row:11.6; --mobile-column:0; --mobile-row:7.6">
           <button type="button" aria-pressed="false">有序分区</button><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a>
         </div>
-        <div class="dep-node" data-node="runtime" style="--column:1; --row:16.7; --mobile-column:0; --mobile-row:17.6">
+        <div class="dep-node" data-node="runtime" data-guide="03_compilation.md#partition-plans" style="--column:1; --row:16.7; --mobile-column:0; --mobile-row:17.6">
           <button type="button" aria-pressed="false">图执行器</button><a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py">runtime.py</a>
         </div>
-        <div class="dep-node" data-node="registry" style="--column:2; --row:5.2; --mobile-column:1; --mobile-row:12.6">
+        <div class="dep-node" data-node="registry" data-guide="operators.md#operator-registry" style="--column:2; --row:4.6; --mobile-column:1; --mobile-row:12.6">
           <button type="button" aria-pressed="false">算子准入</button><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">registry.py</a>
         </div>
-        <div class="dep-node check" data-node="fusion" style="--column:2; --row:11.1; --mobile-column:1; --mobile-row:23.3">
+        <div class="dep-node check" data-node="fusion" data-guide="03_compilation.md#fusion-candidates" style="--column:2; --row:9.35; --mobile-column:1; --mobile-row:23.3">
           <button type="button" aria-pressed="false">数值校验与融合</button><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a>
         </div>
-        <div class="dep-node" data-node="schedule" style="--column:2; --row:16.7; --mobile-column:0; --mobile-row:23.3">
+        <div class="dep-node" data-node="schedule" data-guide="03_compilation.md#scheduling" style="--column:2; --row:16.7; --mobile-column:0; --mobile-row:23.3">
           <button type="button" aria-pressed="false">调度分派</button><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a>
         </div>
-        <div class="dep-node" data-node="compiler" style="--column:2; --row:22.8; --mobile-column:1; --mobile-row:17.6">
+        <div class="dep-node" data-node="compiler" data-guide="03_compilation.md#compile-targets" style="--column:2; --row:22.8; --mobile-column:1; --mobile-row:17.6">
           <button type="button" aria-pressed="false">内核编译</button><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">tilelang.py</a>
         </div>
-        <div class="dep-node check" data-node="profiler" style="--column:3; --row:3.1; --mobile-column:1; --mobile-row:29.3">
+        <div class="dep-node check" data-node="profiler" data-guide="03_compilation.md#selection-timing" style="--column:3; --row:3.1; --mobile-column:1; --mobile-row:29.3">
           <button type="button" aria-pressed="false">设备计时</button><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">profiler.py</a>
         </div>
-        <div class="dep-node check" data-node="errors" style="--column:3; --row:7.7; --mobile-column:1; --mobile-row:35.3">
+        <div class="dep-node check" data-node="errors" data-guide="03_compilation.md#selection-timing" style="--column:3; --row:7.7; --mobile-column:1; --mobile-row:35.3">
           <button type="button" aria-pressed="false">计时异常</button><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a>
         </div>
-        <div class="dep-node" data-node="elementwise" style="--column:3; --row:12.6; --mobile-column:0; --mobile-row:29.3">
+        <div class="dep-node" data-node="elementwise" data-guide="operators.md#elementwise" style="--column:3; --row:12.6; --mobile-column:0; --mobile-row:29.3">
           <button type="button" aria-pressed="false">逐元素调度</button><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a>
         </div>
-        <div class="dep-node" data-node="softmax" style="--column:3; --row:17.5; --mobile-column:0; --mobile-row:41.2">
+        <div class="dep-node" data-node="softmax" data-guide="operators.md#reductions" style="--column:3; --row:17.5; --mobile-column:0; --mobile-row:41.2">
           <button type="button" aria-pressed="false">末轴 Softmax</button><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a>
         </div>
-        <div class="dep-node" data-node="operators" style="--column:3; --row:22.4; --mobile-column:0; --mobile-row:35.3">
+        <div class="dep-node" data-node="operators" data-guide="operators.md#operators" style="--column:3; --row:22.4; --mobile-column:0; --mobile-row:35.3">
           <button type="button" aria-pressed="false">归约与矩阵乘</button><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a>
         </div>
       </div>
     </div>
-    <p class="dep-note" aria-live="polite"><strong>读图示例</strong><span>ordered.py 和 frontend.py 都使用 registry.py。分区和实际导入共用同一套算子约束。</span></p>
+    <p class="dep-note" aria-live="polite"><strong>模块说明</strong><span>点击文件名预览源码。</span><a href="03_compilation.md">编译原理 →</a></p>
     <details class="dep-details" open>
       <summary>查看关键调用及源码</summary>
       <div class="dep-group" data-from="backend">
         <h4>后端入口 · <a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py</a></h4>
         <ul>
-          <li data-to="config" data-wide="across" data-narrow="across"><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a><span>用 GraphConfig 读取编译选项。</span></li>
-          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>用 import_partition 转换可编译分区。</span></li>
-          <li data-to="ordered" data-wide="across" data-narrow="down"><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a><span>按原图顺序提取相邻的可编译节点并报告原生边界。</span></li>
-          <li data-to="runtime" data-wide="across" data-narrow="left-rail"><a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">runtime.py</a><span>用 build_runner 创建分区执行器。</span></li>
-          <li data-to="fusion" data-wide="across" data-narrow="over-right" data-check><a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>用 validate_runner 对照 PyTorch 校验分区结果。</span></li>
+          <li data-to="config" data-wide="across" data-narrow="across"><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a><span>GraphConfig</span></li>
+          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>import_partition</span></li>
+          <li data-to="ordered" data-wide="across" data-narrow="down"><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a><span>partition_in_order</span></li>
+          <li data-to="runtime" data-wide="across" data-narrow="left-rail"><a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">runtime.py</a><span>build_runner</span></li>
+          <li data-to="fusion" data-wide="across" data-narrow="over-right" data-check><a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>validate_runner</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="ordered">
         <h4>有序分区 · <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a></h4>
         <ul>
-          <li data-to="registry" data-wide="across" data-narrow="across"><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>用 check_node 判断已知的算子参数和张量规格。</span></li>
+          <li data-to="registry" data-wide="across" data-narrow="across"><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>check_node</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="frontend">
         <h4>FX 图转换 · <a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a></h4>
         <ul>
-          <li data-to="registry" data-wide="across" data-narrow="down"><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>用 require_supported 复核分区中实际操作数的规格。</span></li>
+          <li data-to="registry" data-wide="across" data-narrow="down"><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>require_supported</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="runtime">
         <h4>图执行器 · <a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py">runtime.py</a></h4>
         <ul>
-          <li data-to="schedule" data-wide="across" data-narrow="down"><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a><span>用 schedule_primfunc 为每个 PrimFunc 选择调度。</span></li>
-          <li data-to="compiler" data-wide="across" data-narrow="across"><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py</a><span>用 compile_kernel 编译调度后的函数。</span></li>
-          <li data-to="fusion" data-wide="across" data-narrow="across" data-check><a data-preview="count" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>用 kernel_count 统计内核调用，并分析归约输出。</span></li>
+          <li data-to="schedule" data-wide="across" data-narrow="down"><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a><span>schedule_primfunc</span></li>
+          <li data-to="compiler" data-wide="across" data-narrow="across"><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py</a><span>compile_kernel</span></li>
+          <li data-to="fusion" data-wide="across" data-narrow="across" data-check><a data-preview="count" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>kernel_count</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="schedule">
         <h4>调度分派 · <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a></h4>
         <ul>
-          <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>匹配逐元素计算和支持的只读输入布局。</span></li>
-          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>核对末轴 Softmax 的形状、类型和计算表达式，匹配时生成单内核。</span></li>
-          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>随后尝试末轴及三维中间轴归约、高维倒数第二轴求和、二维 GEMM 和同批次的三维 bmm。</span></li>
+          <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>schedule_elementwise</span></li>
+          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>try_schedule_softmax</span></li>
+          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>try_schedule_reduction / try_schedule_gemm</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="fusion">
         <h4>数值校验与融合 · <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a></h4>
         <ul>
-          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>交替采样基线和候选，核对执行流与启动顺序，分别累加计算内核耗时。</span></li>
-          <li data-to="errors" data-wide="across" data-narrow="right-rail" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>计时不可用时保留已校验方案，仅对可重试的异常标记补测。</span></li>
+          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>capture_kernel_plans</span></li>
+          <li data-to="errors" data-wide="across" data-narrow="right-rail" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>MeasurementUnavailableError</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="profiler">
         <h4>设备计时 · <a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a></h4>
         <ul>
-          <li data-to="errors" data-wide="down" data-narrow="down" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>用 MeasurementUnavailableError 表示无法取得计时样本。</span></li>
+          <li data-to="errors" data-wide="down" data-narrow="down" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>MeasurementUnavailableError</span></li>
         </ul>
       </div>
     </details>
@@ -854,7 +807,9 @@ y2 = compiled(x2, bias)</code></pre>
       const filter = section.querySelector('#dep-focus');
       const details = section.querySelector('.dep-details');
       const note = section.querySelector('.dep-note span');
+      const guide = section.querySelector('.dep-note a');
       const defaultNote = note.textContent;
+      const defaultGuide = guide.getAttribute('href');
       const nodes = new Map([...plot.querySelectorAll('[data-node]')].map(node => [node.dataset.node, node]));
       const groups = [...details.querySelectorAll('[data-from]')];
       const edges = [];
@@ -930,11 +885,13 @@ y2 = compiled(x2, bias)</code></pre>
           node.querySelector('button').setAttribute('aria-pressed', String(id === key));
         }
         filter.value = key;
-        section.querySelector('.dep-note strong').textContent = key ? filename(key) : '读图示例';
+        section.querySelector('.dep-note strong').textContent = key ? filename(key) : '模块说明';
+        guide.href = key ? nodes.get(key).dataset.guide : defaultGuide;
+        guide.textContent = key ? '查看说明 →' : '编译原理 →';
         const info = [];
         if (callers.length) info.push('由 ' + callers.join('、') + ' 使用');
         if (dependencies.length) info.push('直接依赖 ' + dependencies.join('、'));
-        note.textContent = key ? info.join('；') + '。' : defaultNote;
+        note.textContent = key ? info.join('。') + '。' : defaultNote;
         details.querySelector('summary').textContent = key ? '查看相关调用及源码' : '查看关键调用及源码';
       }
 
@@ -954,106 +911,9 @@ y2 = compiled(x2, bias)</code></pre>
   </script>
 
 </section>
-    <section id="mechanisms" class="content-section" aria-labelledby="mechanisms-title">
-      <div class="section-heading">
-        <h2 id="mechanisms-title"><svg class="section-icon" aria-hidden="true"><use href="#i-chip"/></svg>关键机制</h2>
-        <p>理解图编译背后的四个约束：数值、内存、性能与失败处理。</p>
-      </div>
-      <div class="mechanism-grid">
-        <article class="mechanism-card">
-          <h3>数值语义与结果校验</h3>
-          <p>首次准备分区时，后端与 Torch eager 比较输出结构、数值、零符号、步幅、存储偏移及共享关系，逐个输出按是否依赖归约选择误差容限。缓存命中后不再逐次对验。已知差异包括 FP32 正次正规数的平方根和全负零输入的归约。<a href="architecture-v2.zh.html#operators">算子边界与复现输入</a></p>
-          <a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py · validate_runner</a>
-        </article>
-        <article class="mechanism-card">
-          <h3>Torch 管理内存与执行流</h3>
-          <p>输出和中间张量由 Torch 分配。执行计划在中间值最后一次使用后释放引用；内核沿用当前 NPU 流，并通过 record_stream 记录输入的使用，保护异步执行期间的内存生命周期。</p>
-          <a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a>
-        </article>
-        <article class="mechanism-card">
-          <h3>以实测决定融合</h3>
-          <p>候选通过校验后，框架按<a href="ascend-walkthrough.zh.md#selection-timing">各阶段的采样规则</a>交替比较三轮。多流并发时只统计当前设备和流的内核。若同一流混入其他启动，框架可换流补测一次。检测到外部采集时跳过预热和计时。开启 <code>options={"debug": True}</code> 可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看基线、最终方案和加速比。</p>
-          <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a>
-        </article>
-        <article class="mechanism-card">
-          <h3>复用与可观察的降级</h3>
-          <p>每个分区可复用多个输入规格的执行计划，复用前检查签名和运行条件。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
-          <a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a>
-        </article>
-      </div>
-    </section>
-    <section id="verification" class="content-section" aria-labelledby="verification-title">
-      <div class="section-heading">
-        <h2 id="verification-title"><svg class="section-icon" aria-hidden="true"><use href="#i-layers"/></svg>验证体系</h2>
-        <p>从无设备单元测试到 NPU 长时间运行，分别验证转换、编译、执行与性能。</p>
-      </div>
-      <div class="verification-list">
-        <article class="verification-row">
-          <h3>单元与接口</h3>
-          <p>验证 FX→Relax、执行计划、张量生命周期、分区降级、融合决策和后端注册。CPU 测试通过注入 kernel 编译器覆盖执行器；部分用例仍需 Ascend 版 TileLang。</p>
-          <a href="../tests/unit/">tests/unit/</a>
-        </article>
-        <article class="verification-row">
-          <h3>调度与源码生成</h3>
-          <p>检查逐元素、末轴归约、三维中间轴归约和 GEMM 的调度结构、拒绝边界及 AscendC/PTO 源码生成。无需执行设备内核，但需要对应 codegen 和相关工具链。</p>
-          <a href="../tests/ascend/test_schedule.py">test_schedule.py</a>
-        </article>
-        <article class="verification-row">
-          <h3>NPU 端到端</h3>
-          <p>在 AscendC 和 PTO 目标下对照 Torch 验证逐元素、Softmax、RMSNorm 和 GEMM，覆盖多种 dtype、当前流和旧输出，并核对内核与分区报告的目标和执行适配器。PTO 另有跨进程磁盘缓存重载测试。</p>
-          <a data-preview="test" href="../tests/ascend/test_backend.py">test_backend.py</a>
-        </article>
-        <article class="verification-row">
-          <h3>稳定性与性能</h3>
-          <p>Soak 持续更新输入、检查结果与内存趋势，并按分区核对执行次数。基准脚本记录不同配置的耗时。验收结果按后端分别写入报告。另见<a href="benchmarks/transformer/attribution.zh.md">历史性能归因</a>，其中记录了测量版本及复现条件。</p>
-          <a href="../scripts/verify_npu.py">scripts/verify_npu.py</a>
-        </article>
-      </div>
-      <details class="verification-commands">
-        <summary>查看常用验证命令</summary>
-        <p>先按安装手册安装本项目。单元测试无需 NPU；源码生成需 Ascend 版 TileLang，设备验收另需 torch_npu、CANN 与 NPU，PTO 还需对应工具链。</p>
-        <pre tabindex="0" aria-label="分层验证命令"><code># 单元测试
-python -m pytest tests/unit -q -ra
-
-# AscendC 源码生成：排除设备执行和 PTO
-python -m pytest tests/ascend -q -ra -m "not ascend and not pto"
-
-# 完整 NPU 验收：默认 AscendC，另加 PTO 全流程
-python scripts/verify_npu.py --stage all --include-pto</code></pre>
-        <p>检查 <code>report.json</code> 中每个后端的结果、实际通过的设备用例、分区的 <code>compiled_calls</code> 和 <code>fallback_calls</code>。<code>--stage all --include-pto</code> 的退出码反映 AscendC 阶段，需要独立 PTO 退出码时用 <code>--stage pto</code>。使用普通 Python 运行验收，并核对 <code>torch_tilelang.__file__</code> 指向待验代码，避免跨 worktree 误用旧的 editable 安装。</p>
-      </details>
-      <div class="related"><strong>验证入口</strong><a data-preview="install" href="install.zh.md">安装与环境要求</a><a href="../scripts/npu_soak.py">长时间运行检查</a><a href="../scripts/benchmark_graph.py">性能对比</a><a href="../tests/ascend/test_pto_cache.py">PTO 缓存重载</a></div>
-    </section>
-    <section id="example" class="content-section" aria-labelledby="example-title">
-      <div class="section-heading">
-        <h2 id="example-title"><svg class="section-icon" aria-hidden="true"><use href="#i-code"/></svg>示例走读</h2>
-        <p>跟着仓库中的广播加法、ReLU 和乘法，观察一个分区如何执行三个算子。</p>
-      </div>
-      <div class="example-layout">
-        <div class="code-window">
-          <div class="code-title"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>test_torch_compile.py</div>
-          <pre tabindex="0" aria-label="示例的核心 Python 代码"><code><span class="tok-kw">def</span> <span class="tok-fn">model</span>(x, bias):
-    <span class="tok-kw">return</span> torch.relu(x + bias) * bias
-
-compiled = torch.<span class="tok-fn">compile</span>(
-    model, backend=<span class="tok-str">"tilelang"</span>,
-    fullgraph=<span class="tok-kw">True</span>,
-)
-torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(x, bias))</code></pre>
-        </div>
-        <div class="trace">
-          <h3>一次调用里发生了什么？</h3>
-          <div class="trace-shapes"><code>x [7, 65]</code><code>bias [65]</code></div>
-          <p><code>bias</code> 广播到 7 行。三个相邻算子都受支持，Dynamo 交付的 FX 图可划成一个 TileLang 分区。</p>
-          <p>原始基线包含三个 <code>call_tir</code>，融合后只需一个内核。两种方案都要对照 PyTorch eager 校验形状为 <code>[7, 65]</code> 的结果。本例使用默认配置，融合候选胜出时只启动一个内核，否则执行三个基线内核。</p>
-          <a class="source-link" data-preview="example" href="../examples/ascend/test_torch_compile.py"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>预览示例源码</a>
-        </div>
-      </div>
-      <div class="related"><strong>继续阅读</strong><a data-preview="install" href="install.zh.md">安装与环境验证</a><a data-preview="walkthrough" href="ascend-walkthrough.zh.md">Ascend 后端详细走读</a><a data-preview="test" href="../tests/ascend/test_backend.py">后端集成测试</a></div>
-    </section>
   </div>
 </main>
-<footer class="wrap page-footer"><span>torch-tilelang · 开发者文档</span><a href="#top">回到顶部</a></footer>
+<footer class="wrap page-footer"><a href="../README.md">项目概览</a><a href="../README.md#references">参考资料</a><a href="#top">回到顶部 ↑</a></footer>
 <script>
   // Keep the chapter navigation in sync for bookmarks and manual scrolling.
   const chapterLinks = [...document.querySelectorAll('.topbar nav a')];
@@ -1233,29 +1093,58 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "            raise GraphValidationError(\"Compiled graph changed output storage aliasing\")"
     ]
   },
+  "candidate": {
+    "file": "../src/torch_tilelang/fusion.py",
+    "symbol": "make_fusion_candidate",
+    "start": 49,
+    "lines": [
+      "    grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)",
+      "    # FuseTIR can simplify aliases even without a fusion group. Check what",
+      "    # FuseOps grouped before those changes disguise a duplicate plan.",
+      "    if not any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get(\"Primitive\")",
+      "               for fn in grouped.functions.values()):",
+      "        return mod",
+      "    fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)",
+      "    record(\"fused\", mod, grouped, fused, \"FuseOps + FuseTIR\")",
+      "    return fused"
+    ]
+  },
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
-    "symbol": "select_fusion",
-    "start": 410,
+    "symbol": "KernelComparison.measure",
+    "start": 366,
     "lines": [
-      "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
-      "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
-      "    try:",
-      "        validate_runner(candidate, baseline if reference is None else reference, example_inputs)",
-      "    except GraphValidationError as error:",
-      "        return SelectedRunner(baseline, FusionDecision(False, str(error)))",
-      "    selected = SelectedRunner(baseline, FusionDecision(False, \"baseline\"))",
-      "    plans = [baseline, candidate]",
-      "    try:",
-      "        samples = selected.measure(plans, example_inputs, profiler.measure_kernel_plans)",
-      "    except MeasurementUnavailableError as error:",
-      "        selected.fusion_decision = FusionDecision(False, f\"measurement unavailable: {error}\")",
-      "    else:",
-      "        record(\"samples\", plans, samples)",
-      "        selected.fusion_decision = _kernel_decision(*samples)",
-      "        if selected.fusion_decision.accepted:",
-      "            selected.runner = candidate",
-      "    return selected"
+      "    def measure(self, trials, args, measure):",
+      "        runners = [self.selected.runner]",
+      "        if self.candidate is not None:",
+      "            runners.append(self.candidate)",
+      "        plans = [*runners, *(runner for _, runner in self.alternatives)]",
+      "        all_plans = [*plans, *trials]",
+      "        samples = self.selected.measure(all_plans, args, measure)",
+      "        record(\"samples\", all_plans, samples)",
+      "        # All variants compete against the same starting plan. Comparing",
+      "        # against the last winner would compound the threshold at every step.",
+      "        times = list(samples[:len(runners)])",
+      "        for offset, (index, runner) in enumerate(self.alternatives, len(runners)):",
+      "            decision = _kernel_decision(samples[index], samples[offset], same_graph=True)",
+      "            record(\"event\", \"elementwise schedule\", runner=runner, decision=decision)",
+      "            if decision.accepted and statistics.median(samples[offset]) \u003c statistics.median(times[index]):",
+      "                runners[index], times[index] = runner, samples[offset]",
+      "        self.alternatives.clear()",
+      "        self.selected.runner = runners[0]",
+      "        base = times[0]",
+      "        if self.candidate is not None:",
+      "            self.candidate = runners[1]",
+      "            decision = _kernel_decision(base, times[1])",
+      "            if self.retry_reason:",
+      "                decision = replace(decision, reason=f\"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})\")",
+      "            record(\"event\", \"initial fusion\", runner=self.candidate, decision=decision)",
+      "            self.selected.fusion_decision = decision",
+      "            if decision.accepted:",
+      "                base = times[1]",
+      "                self.selected.runner = self.candidate",
+      "            self.candidate = None",
+      "        return base, *samples[len(plans):]"
     ]
   },
   "count": {
@@ -1425,89 +1314,6 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       "    \"\"\"Profiling produced no usable measurements; device failures are separate.\"\"\"",
       "",
       "    retryable = True"
-    ]
-  },
-  "example": {
-    "file": "../examples/ascend/test_torch_compile.py",
-    "symbol": "test_torch_compile",
-    "start": 17,
-    "lines": [
-      "@pytest.mark.parametrize(\"options\", [",
-      "    pytest.param({}, id=\"default\"),",
-      "    pytest.param({\"compare_native\": True}, id=\"compare-native\"),",
-      "    pytest.param({\"target\": \"pto\"}, id=\"pto\", marks=pytest.mark.pto),",
-      "])",
-      "def test_torch_compile(device, dtype, seed, options):",
-      "    # Isolate each dtype and option combination from previous Dynamo traces.",
-      "    torch.compiler.reset()",
-      "    torch.manual_seed(seed)",
-      "    x = torch.randn(7, 65, device=device, dtype=dtype)",
-      "    bias = torch.randn(65, device=device, dtype=dtype)",
-      "    compiled = torch.compile(model, backend=\"tilelang\", fullgraph=True, options=options)",
-      "    torch.testing.assert_close(compiled(x, bias), model(x, bias))"
-    ]
-  },
-  "test": {
-    "file": "../tests/ascend/test_backend.py",
-    "symbol": "test_torch_compile_uses_ascend_kernels",
-    "start": 67,
-    "lines": [
-      "    actual = compiled(x, bias)",
-      "    torch.testing.assert_close(actual, _model(x, bias))",
-      "    assert reports and reports[-1].partitions",
-      "    assert all(partition.compiled and partition.compiled_calls == 1 for partition in reports[-1].partitions)",
-      "    part, = reports[-1].partitions",
-      "    assert part.kernel_count == (1 if part.fusion_decision.accepted else 3)",
-      "    assert all(partition.fallback_calls == 0 for partition in reports[-1].partitions)",
-      "    assert_kernel_backends(kernels, target)",
-      "    for partition in reports[-1].partitions:",
-      "        assert partition.target_backend == kernels[0].backend.name",
-      "        assert partition.execution_backend == kernels[0].execution_backend"
-    ]
-  },
-  "index": {
-    "file": "README.md",
-    "symbol": "文档目录",
-    "start": 5,
-    "lines": [
-      "| 文档 | 说明 |",
-      "| --- | --- |",
-      "| [安装手册](install.zh.md) | 环境要求、editable 和 wheel 安装、Dynamo 注册、真机验证与 `InvalidBackend` 排障 |",
-      "| [Ascend 后端编译流程走读](ascend-walkthrough.zh.md) | 从加法、ReLU 与乘法示例跟踪 FX 捕获、分区、首次编译、缓存调用与回退 |",
-      "| [项目架构导览（HTML）](architecture.zh.html) | 浏览编译流程、模块依赖和 Ascend 推理示例 |",
-      "| [功能开发现状（HTML）](architecture-v2.zh.html) | 按支持程度筛选算子、布局、分区和运行时能力，查找边界与验证入口 |",
-      "| [Ascend 功能完善计划](roadmap.zh.md) | 查看已完成的里程碑、当前限制、后续优先级和验收标准 |",
-      "| [图执行归因与合并启动对照](benchmarks/launches.zh.md) | 对照实际内核调用、预分配回放与同步端到端耗时，复测融合选型 |"
-    ]
-  },
-  "install": {
-    "file": "install.zh.md",
-    "symbol": "安装并验证后端注册 · 验证命令",
-    "start": 148,
-    "lines": [
-      "python - \u003c\u003c'PY'",
-      "from importlib.metadata import distribution",
-      "from pathlib import Path",
-      "from torch._dynamo.backends.registry import lookup_backend",
-      "",
-      "dist = distribution(\"torch-tilelang\")",
-      "print(\"dist:\", dist.version)",
-      "for ep in dist.entry_points:",
-      "    if ep.group == \"torch_dynamo_backends\":",
-      "        print(ep.name, ep.value, lookup_backend(ep.name).__module__)",
-      "import torch_tilelang",
-      "print(\"loaded package:\", Path(torch_tilelang.__file__).resolve())",
-      "PY"
-    ]
-  },
-  "walkthrough": {
-    "file": "ascend-walkthrough.zh.md",
-    "symbol": "Dynamo 后端入口注册",
-    "start": 144,
-    "lines": [
-      "[project.entry-points.\"torch_dynamo_backends\"]",
-      "tilelang = \"torch_tilelang.backend:tilelang_backend\"",
-      "torch_tilelang_ascend = \"torch_tilelang.backend:tilelang_backend\""
     ]
   },
   "ordered": {
@@ -1707,7 +1513,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
       link.setAttribute('aria-controls', panel.id);
       link.setAttribute('aria-expanded', 'false');
       link.addEventListener('pointerenter', event => {
-        if (event.pointerType !== 'touch') show(link);
+        if (!narrow.matches && event.pointerType !== 'touch') show(link);
       });
       link.addEventListener('pointerleave', leave);
       link.addEventListener('focus', () => show(link));

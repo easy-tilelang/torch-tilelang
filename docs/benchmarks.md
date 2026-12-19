@@ -1,0 +1,117 @@
+# 性能验证与复现
+
+[← 返回参考资料](../README.md#references)
+
+先用相同输入对照 PyTorch 原生执行（eager），确认输出正确、目标分区实际执行且没有意外回退。再比较**每次调用中设备计算内核的累计耗时**，结合启动次数、额外拷贝和原生算子解释差异。
+
+[设备与主机耗时](#attribution) · [合并启动对照](#launches) · [算子与子图对照](#subgraphs) · [分块与融合](#schedules) · [历史实验结论](#findings)
+
+## 准备环境
+
+按[安装与首次运行](01_install.md)配置环境。在仓库根目录执行以下命令，把 `0` 换成分配给你的物理卡号。在同一终端运行所选实验，报告和调优参数会写入临时目录。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+bench_dir=$(mktemp -d)
+export TORCH_TILELANG_AUTOTUNE_CACHE="$bench_dir/schedule.db"
+echo "$bench_dir"
+```
+
+复测时固定设备、CPU 亲和性、输入规格和软件版本，避免同卡并发计时。三个基准都记录了实际加载的框架源码摘要 `source_sha256` 和 TileLang 版本 `versions.tilelang_runtime`。后者可能与安装包版本 `versions.tilelang` 不同。
+
+<a id="attribution"></a>
+
+## 时间花在设备计算还是主机提交
+
+[图执行归因脚本](../scripts/benchmark_graph_attribution.py)需要 AscendC、PTO 和 `torch_npu.profiler`。脚本在两个目标上分别测量三个 BF16 子图，包括 `x.T + bias`、`relu(x.T + bias)` 和含两次矩阵乘的前馈计算。带 ReLU 的用例强制使用单内核候选，不能据此判断默认选型。
+
+```bash
+python scripts/benchmark_graph_attribution.py --rounds 6 \
+    --output "$bench_dir/attribution.json"
+```
+
+在 `backends.<目标>.<用例>` 下按以下顺序查看结果。要核实被测包源码与当前提交一致，可追加 `--source-revision HEAD`。
+
+1. 对比 `device_profile.eager` 和 `device_profile.compiled` 的 `median_summed_task_us`。脚本单独采集各 6 次调用，每次累加设备任务耗时后取中位数，单位为微秒。用 `names_in_launch_order` 核对任务和顺序。
+2. 若设备计算更快，`timing.variants` 中的 `median_wall_ms` 却更高，再看 `isolated_host_us` 中的分区签名、运行器入口、输出分配和提交耗时。主机提交和设备执行可能重叠，不能直接相加。
+
+<a id="launches"></a>
+
+## 合并四张表的求和能否减少设备耗时
+
+[分组求和脚本](../scripts/benchmark_grouped_launches.py)使用四张独立的 FP32 表，每张 `[1024, 16]`，默认每表 128 组，每组 5 个索引。索引和偏移均为设备上的 int32。脚本会原位更新索引，再次核对输出和步幅。
+
+```bash
+python scripts/benchmark_grouped_launches.py --target ascendc --rounds 5 \
+    --output "$bench_dir/launches.json"
+```
+
+| 要验证什么 | 如何读报告 |
+| --- | --- |
+| 合并启动的影响 | 比较 `timing.preallocated` 下 `split`（每次两张表，共两次）和 `merged`（一次四张表）的 `median_kernel_ms`。两者每表核数相同，表间并行度会变化，差值不能视作一次启动的固定开销。 |
+| 框架实际选中了什么 | 查看 `plans.optimized.partition` 中的 `kernel_count` 和 `fusion_decision`。只有 `selection_measurement.status` 为 `measured` 才能确认完成了候选计时。 |
+| 完整调用的变化 | `timing.end_to_end` 对照上述两种固定分组，`timing.selection` 对照 eager、固定基线和自动选优。各方案在同一进程中共享编译缓存，`first_call_ms` 不适合比较冷启动成本。 |
+
+设备计时先预热 10 次，每轮用预分配缓冲区回放 64 次，取各轮均值的中位数。可用 `--bags` 改变每表工作量，或用 `--target pto` 切换编译目标。换用新的调优缓存复测时，底层 TileLang 编译缓存仍可能命中。
+
+<a id="subgraphs"></a>
+
+## 单个算子的变化对整图有什么影响
+
+[图基准](../scripts/benchmark_graph.py)的 `attention` 和 `ffn` 用例先用两组输入校验数值和分区，再分别测量整图和其中的算子。省略 `--bench` 可以只做校验。
+
+```bash
+for workload in attention ffn
+do
+    python scripts/benchmark_graph.py --workload "$workload" --target ascendc \
+        --dtype bfloat16 --seed 0 --bench --repeats 5 --output "$bench_dir/$workload.json"
+done
+```
+
+- `attention` 在两次批量矩阵乘之间执行缩放和末轴 Softmax。单独运行该用例时，追加 `--native-softmax-control` 可把局部测量换成 Torch Softmax 的整图对照，其中也包含分区切换的影响。
+- `ffn` 将 `[128, 256]` 输入投影到 1024 维，经过精确 GELU 后投影回 256 维并加残差。改用 `--dtype float16` 时，GELU 由 PyTorch 执行，`local_operator.graph` 为 `null`。
+
+先看 `graph` 和 `local_operator.graph`。原生 Softmax 对照用 `native_softmax_control` 代替局部报告。即使 `fusion_decision` 显示候选编译失败，分区仍可执行原有编译方案。用 [`compiled_calls` 和 `fallback_calls`](02_usage.md#partition-report) 确认实际执行路径。
+
+再对比 `timing.scopes` 下各组的耗时。`event_ms` 包含流上等待提交的间隙，`wall_ms` 包含主机调度和同步，两者都不能代替计算内核累计耗时。
+
+以上脚本测量 event 和 wall 时间时，每轮交换方案的执行顺序。样本缺失、任一侧相对极差（极差除以中位数）超过 2% 或各轮快慢方向不一致时，配对耗时比为 `null`。这项稳定性检查与编译器的[分区选优规则](03_compilation.md#selection-timing)各自独立。
+
+<a id="schedules"></a>
+
+## 如何区分分块和融合的影响
+
+同一个图基准还支持 `--workload elementwise` 和 `--workload gemm_epilogue`，可用 `--rows`、`--cols` 和矩阵乘的 `--k` 调整形状。矩阵乘需指定 `--dtype bfloat16` 或 `--dtype float16`。
+
+加上 `--bench` 后，比较 `variants` 下三组编译方案的计时。A 和 B 都不融合，只调整分块。B 和 C 对比融合前后，逐元素用例保持相同的分块和核分配。矩阵乘用例还改变了尾部调度，因此仅报告两项改动的合并收益。批量运行这两类用例可使用[验收脚本](01_install.md#verification)。
+
+<a id="findings"></a>
+
+## 历史实验结论
+
+这些观察仅适用于表中的旧版本和输入。当前版本的性能请用上面的命令复测。
+
+| 实验条件 | 当时的观察 |
+| --- | --- |
+| `8f61b00`，Ascend950DT_9574，AscendC，FP32，批量 4 | 同一分区依次融合线性投影与 ReLU、合并四表求和、按索引直接计算点积，内核启动从 20 次减至 11 次。四表合并节省的设备时间最多。整图的设备计算快于 eager，同步调用却更慢。 |
+| `c348d13 → 9386f7e`，BF16 末轴 Softmax `[4, 128, 128]` | 独立算子的内核启动从 7 次减至 1 次，所在子图从 14 次减至 8 次。计时波动超过阈值。 |
+| `9386f7e → 459f078`，BF16 精确 GELU `[128, 1024]` | GELU 参与编译后，两个投影合入同一分区。独立 GELU 慢于 eager，整图的同步耗时却在多组复测中下降。计时波动仍超过阈值。 |
+| `331ddd7`，BF16 转置视图 `[1024, 1024]` 加偏置和 ReLU | 强制融合成单内核后，设备任务累计耗时仍高于 eager。遇到类似情况，应先检查转置读取的访存方式。 |
+
+后三组使用 Ascend 950PR、CANN 9.3.0、TileLang `4b03a249`，分别测量 AscendC 和 PTO。
+
+<details>
+<summary>如何复测旧版本或找回原始数据</summary>
+
+- **四表求和**可用当前分组脚本加 `--bags 4` 复测合并启动。复现旧版整图还需要外部 `learn-lab` 仓库的 `dd33b51`。当时用 MSPTI 对同一分区的候选方案轮换计时，预热 10 批后测 5 轮，每轮每方案 64 批。
+- **Softmax 和 GELU** 采用同卡交替计时。跨版本脚本只在历史提交中保留。请在独立副本中分别检出 [Softmax](https://github.com/easy-tilelang/torch-tilelang/tree/9386f7e313e8ad7a512e5c4b0f28318ef1a47a67/scripts) 或 [GELU](https://github.com/easy-tilelang/torch-tilelang/tree/459f078b2788823b4135df8035ba5ae2371e8411/scripts) 对应的提交，按原报告中的命令与表中左侧的基线版本对照。
+- **转置读取**使用 `71c332f` 的归因脚本，将 `PYTHONPATH` 指向 `331ddd7` 的 `src`，追加 `--source-revision 331ddd7` 核对源码。
+
+[原报告、逐轮数据和复现命令](https://github.com/easy-tilelang/torch-tilelang/tree/b6f503091de89f4027e418512447c800a585d1c4/docs/benchmarks)保存在 Git 历史中。已有完整仓库历史时，可将这份快照解到上面的临时目录。
+
+```bash
+git archive b6f5030 docs/benchmarks | tar -x -C "$bench_dir"
+```
+
+</details>

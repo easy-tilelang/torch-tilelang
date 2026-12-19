@@ -1,4 +1,4 @@
-"""Steady-state timing for complete Transformer subgraphs and their operators."""
+"""Steady-state timing for graphs, individual operators, and kernel replays."""
 
 import math
 import statistics
@@ -31,7 +31,7 @@ def summarize_variant(variant):
         }
 
 
-def _paired_ratio(numerator, denominator, method):
+def paired_ratio(numerator, denominator, method):
     if not all(row["timing_validity"][method]["valid"] for row in (numerator, denominator)):
         return None
     key = method + "_ms"
@@ -97,10 +97,10 @@ def benchmark_callables(cases, device, repeats=3, *, timer=None):
         for variant in variants.values():
             summarize_variant(variant)
         if "eager" in variants and "compiled" in variants:
-            data["eager_over_compiled"] = {method: _paired_ratio(variants["eager"], variants["compiled"], method) for method in _METHODS}
+            data["eager_over_compiled"] = {method: paired_ratio(variants["eager"], variants["compiled"], method) for method in _METHODS}
         if "native_softmax" in variants:
             data["compiled_over_native_softmax"] = {
-                method: _paired_ratio(variants["compiled"], variants["native_softmax"], method) for method in _METHODS
+                method: paired_ratio(variants["compiled"], variants["native_softmax"], method) for method in _METHODS
             }
     return {
         "protocol": {

@@ -1,4 +1,4 @@
-"""Benchmark Ascend graph schedules and representative Transformer subgraphs.
+"""Benchmark Ascend graph schedules and representative subgraphs.
 
 Examples:
     python scripts/benchmark_graph.py --bench --output /tmp/ascend-graph.json
@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, replace
 from functools import partial
-from importlib.metadata import version
 import json
 from pathlib import Path
 
@@ -24,10 +23,9 @@ from torch_tilelang.runtime import build_runner
 from tilelang.profiler import do_bench
 
 if __package__:
-    from . import transformer_timing, transformer_workloads
+    from .benchmarks import environment, timing, workloads
 else:
-    import transformer_timing
-    import transformer_workloads
+    from benchmarks import environment, timing, workloads
 
 
 def model(x, bias):
@@ -52,7 +50,7 @@ def kernel_metadata(kernel):
 def summarize_measurements(result):
     """Keep noisy or missing evidence separate from a valid comparison."""
     for variant in result["variants"].values():
-        transformer_timing.summarize_variant(variant)
+        timing.summarize_variant(variant)
     rows = result["variants"]
     isolated = result["performance_attribution"]["fusion_isolated"]
     comparison = "fusion_speedup_B_over_C" if isolated else "combined_epilogue_speedup_B_over_C"
@@ -66,11 +64,11 @@ def summarize_measurements(result):
         result["fusion_speedup_B_over_C"] = None
 
 
-def benchmark_transformer(args, device):
+def benchmark_subgraph(args, device):
     config = GraphConfig(target=args.target, compare_native=False)
     with torch.no_grad():
-        workload = transformer_workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
-        compiled, graph = transformer_workloads.compile_and_validate(workload, config)
+        workload = workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
+        compiled, graph = workloads.compile_and_validate(workload, config)
         cases = {"whole_graph": {"compiled": partial(compiled, *workload.inputs), "eager": partial(workload.model, *workload.inputs)}}
         result = {
             "workload": args.workload,
@@ -79,27 +77,26 @@ def benchmark_transformer(args, device):
             "seed": args.seed,
             "device": str(device),
             "device_name": torch.npu.get_device_name(device),
-            "versions": {name: version(name) for name in ("torch", "torch-npu", "tilelang")},
             "target": config.target,
             "graph": graph,
         }
         if args.native_softmax_control:
-            control, result["native_softmax_control"] = transformer_workloads.compile_attention_control(workload, config)
+            control, result["native_softmax_control"] = workloads.compile_attention_control(workload, config)
             cases["whole_graph"]["native_softmax"] = partial(control, *workload.inputs)
         else:
             probe_graph = None
             cases[workload.probe_name] = {"eager": partial(workload.probe_model, *workload.probe_inputs)}
             native_ops = {target.removesuffix(".default").rsplit(".", 1)[-1] for target in graph["native_targets"]}
             if workload.probe_name not in native_ops:
-                probe, probe_graph = transformer_workloads.compile_and_validate(workload, config, probe=True)
+                probe, probe_graph = workloads.compile_and_validate(workload, config, probe=True)
                 cases[workload.probe_name]["compiled"] = partial(probe, *workload.probe_inputs)
             result["local_operator"] = {"name": workload.probe_name, "input_shape": list(workload.probe_inputs[0].shape), "graph": probe_graph}
-        result["timing"] = transformer_timing.benchmark_callables(cases, device, args.repeats) if args.bench else None
+        result["timing"] = timing.benchmark_callables(cases, device, args.repeats) if args.bench else None
         return result
 
 
 def write_result(result, output):
-    serialized = json.dumps(result, indent=2)
+    serialized = json.dumps({**environment.benchmark_metadata(), **result}, indent=2)
     print(serialized)
     if output:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -132,12 +129,12 @@ def main():
     args = parser.parse_args()
     if args.target is None:
         args.target = GraphConfig().target
-    transformer = args.workload in ("ffn", "attention")
+    is_subgraph = args.workload in ("ffn", "attention")
     if args.native_softmax_control and args.workload != "attention":
         parser.error("--native-softmax-control requires --workload attention")
-    args.dtype = args.dtype or ("bfloat16" if transformer else "float32")
+    args.dtype = args.dtype or ("bfloat16" if is_subgraph else "float32")
     schedule_options = (args.rows, args.cols, args.k, args.default_tile, args.candidate_tile, args.source_dir)
-    if transformer and any(value is not None for value in schedule_options):
+    if is_subgraph and any(value is not None for value in schedule_options):
         parser.error("shape, tile, and source-dir options apply only to the elementwise and gemm_epilogue workloads")
     for field, default in (("rows", 1024), ("cols", 1024), ("k", 256), ("default_tile", 1024), ("candidate_tile", 2048)):
         if getattr(args, field) is None:
@@ -150,8 +147,8 @@ def main():
         parser.error("GEMM workloads require float16 or bfloat16 inputs")
     device = torch.device(args.device)
     torch.npu.set_device(device)
-    if transformer:
-        write_result(benchmark_transformer(args, device), args.output)
+    if is_subgraph:
+        write_result(benchmark_subgraph(args, device), args.output)
         return
     torch.manual_seed(args.seed)
     dtype = getattr(torch, args.dtype)

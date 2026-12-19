@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from scripts import benchmark_grouped_launches as benchmark, kernel_replay, transformer_timing
+from scripts import benchmark_grouped_launches as benchmark
+from scripts.benchmarks import kernel_replay, timing
 from tests.unit.test_runtime import _cpu_backend
 from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, autotune, build_runner, candidates
@@ -108,6 +109,8 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
                     events.extend([profiler._Kernel((0, 0), str(plan), len(events), duration)] * counts[plan])
         return profiler._samples(events, counts, repeats, batches)
 
+    benchmark_callables = timing.benchmark_callables
+
     def paired(cases, device, repeats):
         samples = iter(profile_wall)
 
@@ -118,7 +121,7 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
                 return next(samples)
             return 2 if fn in (cases["end_to_end"]["split"], cases["selection"]["baseline"]) else 1
 
-        return transformer_timing.benchmark_callables(cases, device, repeats, timer=timer)
+        return benchmark_callables(cases, device, repeats, timer=timer)
 
     if outcome == "not_run":
         monkeypatch.setattr(candidates, "vector_core_budget", lambda *_: 1)
@@ -131,7 +134,7 @@ def test_grouped_report_distinguishes_selection_and_wall_timings(cpu_bags, monke
 
     monkeypatch.setattr(benchmark, "measure_kernel_plans", replay)
     monkeypatch.setattr(profiler, "_measure_mspti", capture)
-    monkeypatch.setattr(benchmark, "benchmark_callables", paired)
+    monkeypatch.setattr(timing, "benchmark_callables", paired)
     report = benchmark.run(torch.device("cpu"), "ascendc", bags=7, shared=False, rounds=5)
     report = json.loads(json.dumps(report, allow_nan=False))
     assert report["plans"]["baseline"]["partition"]["fusion_decision"] is None

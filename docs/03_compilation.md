@@ -1,0 +1,280 @@
+# 编译原理
+
+[← 使用与诊断](02_usage.md) · 第 3 / 4 篇 · [项目路线图 →](04_roadmap.md)
+
+回到[首次运行](01_install.md#first-run)的 `torch.relu(x + bias) * bias`。打开这次的 `index.html`，跟着文件链接看三个 FX 调用如何变成设备内核。若最终保留了三个内核，可对照「候选与调优记录」看融合在哪一步停下。
+
+框架负责图分区、候选校验和执行计划选择。具体的内核调度、代码生成和设备计时取决于目标硬件。下面以当前的昇腾 NPU 实现为例。可在[交互式架构图](architecture.html#pipeline)中切换这六个阶段，查看模块依赖和源码。
+
+```mermaid
+flowchart TD
+    A["Dynamo 捕获 FX 图"] --> B["按执行顺序分区"]
+    B --> C["可编译分区"]
+    B --> D["保留原生调用"]
+    C --> E{"有可直接复用的执行计划？"}
+    E -->|命中| J["执行分区计划"]
+    E -->|未命中| F["用实际输入复核约束"]
+    F -->|不支持| G["保留分区原始 FX"]
+    F -->|支持| H["转换为 Relax 和 TIR，调度并编译基线"]
+    H --> I["对照 PyTorch 校验，评估候选方案"]
+    I --> J
+    G --> J
+    D --> K["按原图依赖传递 PyTorch 张量"]
+    J --> K
+```
+
+<a id="partitioning"></a>
+
+## 1. 从 FX 图划出分区
+
+第一次调用 `compiled(x, bias)` 时，PyTorch 的图捕获组件 Dynamo 通过[注册入口](../pyproject.toml)把 FX 图和示例输入传给 [make_backend](../src/torch_tilelang/backend.py) 创建的后端。后端只复制图结构，保留原模块和张量，避免复制权重。
+
+点击「FX 与断点」，对照这两个文件。
+
+- **原始 FX**（`original.fx.py`）依次执行 `add → relu → mul`。
+- **分区后 FX**（`partitioned.fx.py`）将这三个调用替换为对 `tilelang_partition_0` 的一次调用。
+
+[有序分区器](../src/torch_tilelang/ordered.py)只合并相邻且满足条件的节点，遇到原生调用、写入或属性读取就断开。在上篇的 `sin` 版本中，打开「分区后 FX」可以直接看到 `torch.sin` 留在两个分区调用之间。分区之间传递的仍是 PyTorch 张量。
+
+<a id="planning-facts"></a>
+
+<details>
+<summary>缺少中间张量信息时，如何确定边界？</summary>
+
+[check_node](../src/torch_tilelang/capabilities/registry.py) 先识别调用身份和重载，再按已知的类型、形状、布局检查算子约束。普通 FX 图常缺少中间值信息。[规格推导](../src/torch_tilelang/capabilities/inference.py)用 Meta 张量模拟可信的无写入操作，保留下游可用的事实，不执行未知的用户函数。
+
+例如，对二维输入执行 `x.to(torch.float32, copy=True).sum(0).relu()`。复制由 Torch 执行，但输出仍是二维，因此分区器可以提前识别当前不支持的第 0 轴求和，把最后的 ReLU 单独交给编译器。
+
+步幅和偏移按实际读取位置推导。例如 `x[::2]` 通常不连续，后续原生 ReLU 新分配的结果却可以连续。跨设备传输由 Torch 执行，下游根据目标设备上的结果继续判断。[推导测试](../tests/ascend/test_planning_inference.py)
+
+若仍缺少部分信息，节点可暂时进入分区，导入时再用实际输入复核。检查结果和回退条件见[算子准入规则](operators.md#operator-registry)。
+
+直接传入手工构造的 FX 图时，运行前还会检查模块绑定、选项和前向钩子。替换绑定可能触发整图回退，原位更新参数的值仍可复用计划。[状态测试](../tests/unit/test_fx_state.py)
+
+</details>
+
+<a id="compile-targets"></a>
+
+<details>
+<summary>AscendC 和 PTO 在哪里分开？</summary>
+
+后端在分区前[解析编译目标](../src/torch_tilelang/compat/tilelang.py)，将解析结果写入不可变配置。两个目标共用 Ascend 调度，代码生成模块分别为 `ascend` 和 `pto`。TileLang 选择执行适配器。默认 AscendC 目标为 `{"kind":"ascend","mcpu":"dav-3510"}`。
+
+后端检查 `ascend` 目标类型、`tl.TargetIsAscend` 和当前路径需要的代码生成函数。下表中的 `<module>` 为上述模块名。
+
+| 路径 | 需要注册的函数 |
+| --- | --- |
+| 执行适配器启用 `enable_device_compile` | `target.build.tilelang_<module>` |
+| 适配器不编译设备代码，或仅用 `lower_for_source` 生成源码 | `target.build.tilelang_<module>_without_compile` |
+
+命名入口在 Dynamo 调用后端时读取[默认配置](02_usage.md#options)。手工构造 `GraphConfig` 时就会读取默认值。两者都可由调用时的同名 `options` 覆盖。
+
+</details>
+
+<a id="input-contract"></a>
+
+## 2. 从分区生成三次内核调用
+
+分区第一次收到实际张量时，[`_CompiledPartition._prepare`](../src/torch_tilelang/backend.py) 检查设备、形状、类型及布局。[`import_partition`](../src/torch_tilelang/frontend.py) 用分区实参和刚导入的中间值再次检查算子约束。此时若确定超出支持范围，整个分区使用原始 FX 执行。
+
+通过检查后，前端用 TVM 的 **Relax** 表示图中各个计算之间的依赖，用 **TIR** 描述单个计算的循环、读写和算术操作。示例中的三个运算经 `LegalizeOps` 转换为三个 TIR 函数（`PrimFunc`）。在「执行计划」中打开「融合前 Relax」（`baseline.relax.txt`），能找到三次 `R.call_tir` 调用。省略类型标注后，数据流如下。
+
+```text
+a = R.call_tir(add,      (x, bias))
+b = R.call_tir(relu,     (a,))
+y = R.call_tir(multiply, (b, bias))
+```
+
+这就是报告里的**基线**。后端先把它编译成可执行的方案，再评估融合是否值得。
+
+<details>
+<summary>没有 NPU 时，如何查看这一层？</summary>
+
+在已安装本包及兼容 TileLang 的环境里，`fx_to_relax` 可用 CPU 样例离线生成中间表示。下面的代码会打印包含三次 `R.call_tir` 的主函数。离线导入还接受带批次广播的矩阵乘等计算，能生成中间表示并不保证存在对应的设备调度。
+
+```python
+import torch
+from torch_tilelang import fx_to_relax
+
+def compute(x, bias):
+    return torch.relu(x + bias) * bias
+
+graph = torch.fx.symbolic_trace(compute)
+mod = fx_to_relax(graph, [torch.empty(7, 65), torch.empty(65)])
+print(mod["main"].script())
+```
+
+</details>
+
+<details>
+<summary>精度、矩阵乘与主机索引有哪些额外约束？</summary>
+
+- 基本输入要求见[使用范围](02_usage.md#scope)。前端按算子检查实际计算和输出类型，保留中间舍入。例如混合精度下若求和应输出 FP32，先舍入到 BF16 再调用 `.float()` 已经丢失精度。需要隐式类型转换的运算可能交给 Torch。[精度测试](../tests/unit/test_gemm_precision.py)
+- 对 FP32 矩阵乘，显式 `torch.npu.matmul.cube_math_type` 优先，只有 `KEEP_DTYPE` 允许普通 FP32 编译。没有显式设置时，开启 `allow_hf32` 会让相关分区使用 Torch。精度模式恢复后可重新选择计划。FP16、BF16 输入用 FP32 累加不受此限制。
+- 传给内核的 NPU 张量须按逻辑轴线性存储。分块存储的权重即使步幅相同，也可能只能由 Torch 读取。输入不可带延迟取负标记。
+- 成对索引和分段求和接受一维 `int32` 或 `int64` 索引、偏移。运行器仅在内核需要时复制主机向量，同一次调用内复用该副本。返回原向量或其视图时仍保留原设备和共享存储关系。
+
+</details>
+
+<a id="readonly-slice-inputs"></a>
+
+<details>
+<summary>连续切片有存储偏移，为什么仍可直接读取？</summary>
+
+内核收到的指针已经指向切片首元素。只要每个直接读取它的算子都满足[布局约束](../src/torch_tilelang/fx_ops.py)，就可以按当前地址决定访存宽度。以按四个元素对齐的存储为例，`base[1:129]` 需要标量访存，`base[4:132]` 在其他条件也满足时可以使用四路向量访存。
+
+部分逐元素算子可以直接读这样的切片，归约和矩阵乘等仍有额外限制。重叠只读输入可共享存储，新计算结果使用独立存储。[切片测试](../tests/ascend/test_backend.py)
+
+</details>
+
+<a id="readonly-matrix-transpose"></a>
+
+<details>
+<summary>矩阵转置如何避免复制并保留视图语义？</summary>
+
+对形状 `(M, N)`、步幅 `(1, M)`、零偏移且两维均大于 1 的输入，非原位 ReLU 和加法可以直接读取转置视图。运行器传入共享指针的紧凑物理视图 `(N, M)`，调度器把逻辑访问 `[i, j]` 改为物理访问 `[j, i]`。
+
+例如先计算 `v = x.t()`，再返回 `v, torch.relu(v)`。转置视图与输入共享存储，激活结果有自己的存储。`view` 和 `reshape` 也只有在能证明共享存储时才能作为视图进入计划。单独的视图区域由 Torch 执行。检查 NPU 结果步幅时，请在编译调用返回后读取，避免 Dynamo 捕获时依据 Meta 布局提前计算。[视图实现](../src/torch_tilelang/fx_views.py) · [别名测试](../tests/unit/test_reshape_views.py)
+
+</details>
+
+<a id="scheduling"></a>
+
+## 3. 调度和编译内核
+
+[build_runner](../src/torch_tilelang/runtime.py) 读取 Relax 主函数，给输入、中间值和输出分配槽位，记录每个值最后一次使用的位置。对计划中需要的函数，[schedule_primfunc](../src/torch_tilelang/schedules/ascend/schedule.py) 决定怎样分块、分配线程和访问内存。
+
+点击第 1 次启动旁的「完整 TIR 文件」（`launch-001.tir.txt`）。这里保存的是**最终选中的内核**。如果融合成功，看到的是包含三步计算的函数。保留基线时，看到的是加法函数。
+
+两者处理的输出都有 `7 × 65 = 455` 个元素。按当前[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)，一个 1024 元素的块就能覆盖输出。末维 65 不适合四路向量访存，128 个线程按标量处理。搜索 `threadIdx.x` 可以核对线程数，搜索 `455` 可以看到防止越界的条件。
+
+调度后，[编译适配层](../src/torch_tilelang/compat/tilelang.py) 调用 `tilelang.compile(func, target=config.target, out_idx=[])`。输出缓冲区由 PyTorch 分配。内核名中的 8 位 ID 来自编译目标和调度后的 TIR，便于在[诊断报告](02_usage.md#diagnostics)与性能工具之间查找同一内核。
+
+<details>
+<summary>其他算子如何选择调度？</summary>
+
+- 含分组求和、索引点积或交替归一化标记的函数只匹配对应的专用实现。调度器会核对计算、索引和缓冲区布局，标记冲突或不匹配时报错。
+- 普通函数先尝试逐元素调度。带切片对齐或转置读取约束的函数必须在这里匹配。其他函数可以继续尝试拼接、索引、重排、[专用 Softmax](operators.md#reductions)、归约、矩阵乘及归约前后处理。
+- [归约与矩阵乘](../src/torch_tilelang/schedules/ascend/operators.py)按形状选择并行方式。例如矩阵乘通常使用 Cube 分块，部分单列 FP32 输出可以直接计算行点积。Cube 尾块依赖 TileLang 的 `AscendInsertOOBPadding`，物理行跨度须能用有符号 32 位字节数表示。[跨度边界测试](../tests/unit/test_gemm_dma.py)
+- 基线找不到适用规则会抛出 `UnsupportedScheduleError`。新算子应先判断现有调度能否覆盖其计算，再决定是否增加规则。[扩展步骤](operators.md#add-operator)
+
+</details>
+
+<a id="fusion-candidates"></a>
+
+## 4. 构建并校验融合候选
+
+后端用同一组输入运行基线和[原始 PyTorch 分区](../src/torch_tilelang/fx_reference.py)，核对结果。原始分区只重放内部的纯计算，不重复执行上游写入或随机操作。
+
+基线通过后，[通用融合](../src/torch_tilelang/fusion.py)用 `FuseOps` 查找可合并的计算组，`FuseTIR` 将组内计算合成一个函数。示例中加法和 ReLU 的结果都只被下一步读取，因此逐元素调度可以把它们内联到乘法里，省去两个中间张量的写回。这种沿数据依赖合并计算的方式叫**垂直融合**。融合候选的图级调用简化为一行。
+
+```text
+y = R.call_tir(fused_add_relu_multiply, (x, bias))
+```
+
+这个候选仍需经过调度、编译、校验和计时。打开「最终 Relax」（`selected.relax.txt`）核对结果。只有融合获选时，这里才会从三次调用变成一次。
+
+多个互不依赖的同类计算也可能共享一次启动，这叫**水平融合**。例如，多张表各自做分段求和，后端可以把这些计算放进一个内核，仍按原顺序返回各表的结果。
+
+<details>
+<summary>一次校验能保证什么？</summary>
+
+[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。若存在动态索引检查，先运行带检查的计划，防止非法索引先进入原生实现。
+
+前端还会保留计算语义。例如对 `x * 0` 保留零操作数，避免把包含 NaN 的结果化简为全零。低精度逐元素运算保留中间舍入，归约使用 FP32 累加。累加顺序可能与 PyTorch 不同。
+
+首次校验只覆盖当前输入值。对强相消、次正规数和负零等敏感输入，应独立对照 PyTorch 验证。[数值用例](../tests/ascend/test_numeric_semantics.py) · [已知限制](04_roadmap.md#known-limits)
+
+</details>
+
+<details>
+<summary>除了合并相邻算子，后端还会尝试哪些候选？</summary>
+
+| 候选 | 如何产生 |
+| --- | --- |
+| 通用融合 | 基线有至少两个内核时尝试。没有形成融合组就跳过重复构建。整分区融合编译失败时还可尝试局部的线性投影与 ReLU 融合。 |
+| 调度替换 | 比较同一张图的分块方案。两个可调内核可以分别或同时替换，更多内核先短采样提出混合方案。每张图最多增加三个调度候选，再对完整分区校验和计时。 |
+| FX 改写 | [REWRITES](../src/torch_tilelang/candidates.py) 登记匹配条件、导入选项和标记。多条规则命中时先评估组合，未成功再逐项比较。 |
+
+当前的 FX 改写包括三类。
+
+- **分组求和**把输入已就绪的多个独立 FP32 求和型 EmbeddingBag 放到同一个内核。要求 `include_last_offset=False`，各表可以有不同的宽度、索引和偏移。遇到依赖或不兼容的调用结束当前组，按原顺序返回结果。[水平分组](../src/torch_tilelang/horizontal.py)
+- **索引点积**对 `torch.bmm(x, y.transpose(1, 2))[:, i, j]` 直接计算指定位置的点积。要求连续右操作数的转置只供紧随其后的矩阵乘读取，FP32 乘积只用于这次索引。收缩维度须为 2 至 32，两个索引向量等长，长度不超过每批输出矩阵的元素数。[转置折叠](../src/torch_tilelang/fx_views.py) · [索引改写](../src/torch_tilelang/frontend.py)
+- **交替归一化**沿最后两轴交替计算 `x = x / (x.sum(dim, keepdim=True) + eps)`。通过 `torch.compile` 进入分区时，输入至少三维。要求紧凑 FP32 输入，末两维各为 2 至 8 且乘积不超过 32。每组 2 至 64 步，使用相同的正标量 `eps`，其值在 FP32 正规数范围内，中间值没有其他消费者。[归约支持范围](../src/torch_tilelang/capabilities/reduction.py) · [匹配约束](../src/torch_tilelang/ops/normalization.py)
+
+</details>
+
+<a id="selection-timing"></a>
+
+## 5. 怎样判定候选更快
+
+报告顶部的加速比是两个耗时中位数的比值。选方案时还要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。
+
+| 比较 | [采用候选的条件](../src/torch_tilelang/fusion.py) |
+| --- | --- |
+| 同图更换调度 | 每轮降幅均超过 2% |
+| 融合或改写图结构 | 三轮降幅中位数至少 5%，每轮至少 3% |
+| 开启原生比较，以 Torch 为对照 | 三轮降幅平均值至少 3%，每轮至少 1% 才采用 TileLang |
+
+<a id="native-comparison"></a>
+
+**原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划、包含动态索引检查的计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
+
+<details>
+<summary>采样次数、并发和重试</summary>
+
+常规搜索用 MSPTI 每轮采集 4 批，每批执行 8 次，轮换方案顺序后取各批平均耗时的中位数。多内核方案按整份计划排序，保留同一批次中每次启动的贡献。
+
+混合调度预选、原生比较和水平调优缓存验证可先每轮采集 16 次。预选仅用于提出混合方案。原生比较要求同一方案每轮领先其余方案超过 7% 才提前结束。缓存验证还要求缓存方案胜出，且各方案的轮间极差均不超过各自中位数的 2%。后两种比较未能提前结束时，每轮另采 8 批，每批 8 次。
+
+外部采集正在运行时，后端跳过选优计时。多流记录若无法可靠分离，不采用本次样本。单流混入其他线程的启动时，可以切换流补测。缺少 MSPTI 等情况会尝试 `torch_npu.profiler`。设备执行或同步异常直接抛出。
+
+临时测量故障可在下次匹配时重试，连续失败时重试间隔逐步增加到 32 次匹配。各输入规格独立计数。无法区分多流记录或原生分区只有复制操作时不重试。[并发与重试测试](../tests/ascend/test_partition_reuse.py)
+
+</details>
+
+<a id="partition-plans"></a>
+
+## 6. 第二次调用会复用什么
+
+再次调用 `compiled(x, bias)` 时，如果只改变输入数值，后端通常可以直接执行上次选中的计划，跳过编译、参考校验和计时。
+
+如果把 `x` 从 7 行改成 8 行，示例中的 `dynamic=False` 可能让 Dynamo 重新捕获一张图，新图会创建自己的分区。在**同一张 FX 图内**，每个分区按最近使用顺序最多保留 [16 个静态执行计划](../tests/unit/test_partition_cache.py)。新规格需要单独准备，切回旧规格时仍可能命中先前的计划。
+
+<details>
+<summary>复用计划时怎样检查输入、管理设备流上的存储？</summary>
+
+[计划选择](../src/torch_tilelang/backend.py)还会区分类型、设备、梯度和混合精度状态、步幅、存储偏移是否为零、地址对齐类别及物理布局。例如同样长的两个连续切片可能需要不同的访存宽度。矩阵乘精度和视图分派只在计划依赖它们时检查。准备成功后才更新缓存。实测胜出的 Torch 计划和能力回退也可按相同条件复用。
+
+即使命中计划，动态索引仍会[逐次检查范围](../src/torch_tilelang/guards.py)，因为同一向量中的值可能已经改变。成对索引允许轴范围内的负下标。分段求和要求行号非负、偏移从零开始且非递减，并且不超过索引总数。
+
+[TorchGraphRunner](../src/torch_tilelang/runtime.py) 在当前设备流上登记输入，按计划分配输出、启动内核，并在每个中间值最后一次使用后释放对应槽位。`record_stream` 保护存储生命周期，跨流读写依赖仍需调用方用事件或 `wait_stream` 保证。
+
+</details>
+
+<a id="zero-kernel-plan"></a>
+
+<details>
+<summary>为什么有的计划显示已编译，内核数却是零？</summary>
+
+以普通 FX 图里的 `x.to(y.relu().dtype)` 为例，转换只需要 ReLU 结果的类型，计算本身可以消去。若两边类型相同，转换也会消去，最终返回 `x`。
+
+这样的分区仍经过首次校验，保留必要的视图和索引检查，跳过融合与计时。报告显示 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。[真机用例](../tests/ascend/test_capability_execution.py)
+
+</details>
+
+<details>
+<summary>除了执行计划，哪些编译结果可以复用？</summary>
+
+| 作用范围 | 复用内容 |
+| --- | --- |
+| 一次分区搜索 | [KernelPool](../src/torch_tilelang/runtime.py) 按编译配置与 TIR 结构复用已编译内核。搜索结束即释放，底层 TileLang 仍有自己的编译缓存。 |
+| 水平融合调优 | [调优器](../src/torch_tilelang/autotune.py)搜索组宽、核数、线程数及可用的向量宽度。内存与 SQLite [各保存最多 128 组参数](../src/torch_tilelang/schedule_cache.py)。命中后仍须校验和实测，失效时重新搜索。 |
+
+调优参数键包含计算图、输入规格、设备、编译目标、依赖版本与默认调度。默认数据库在 `$XDG_CACHE_HOME/torch_tilelang/autotune.sqlite3`，未设置时使用 `~/.cache` 作为缓存根目录。`TORCH_TILELANG_AUTOTUNE_CACHE` 可指定其他文件，空字符串关闭磁盘缓存。
+
+</details>
+
+---
+
+**下一篇 · [项目路线图 →](04_roadmap.md)**　看两组首次校验未覆盖的输入，再了解动态批量和其他扩展的验收目标。

@@ -1,6 +1,6 @@
 """Attribute end-to-end latency of three warmed BF16 Ascend graph workloads.
 
-    ASCEND_RT_VISIBLE_DEVICES=5 OMP_NUM_THREADS=1 taskset -c 112-115 \
+    ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 \
       python scripts/benchmark_graph_attribution.py --output /tmp/attribution.json
 """
 
@@ -21,22 +21,15 @@ import time
 from unittest.mock import patch
 
 import torch
-import torch_tilelang
 from torch_tilelang import GraphConfig, build_runner, make_backend
 from torch_tilelang.backend import _signature
 from torch_tilelang.fusion import make_fusion_candidate
 from torch_tilelang.runtime import TorchGraphRunner
 
 if __package__:
-    from .benchmark_transformer_revisions import software_versions, source_hash
-    from .kernel_replay import capture_launches, preallocated
-    from .transformer_timing import benchmark_callables
-    from .transformer_workloads import make_workload
+    from .benchmarks import environment, kernel_replay, timing, workloads
 else:
-    from benchmark_transformer_revisions import software_versions, source_hash
-    from kernel_replay import capture_launches, preallocated
-    from transformer_timing import benchmark_callables
-    from transformer_workloads import make_workload
+    from benchmarks import environment, kernel_replay, timing, workloads
 
 
 _DEVICE_PROFILE_CALLS = 6
@@ -48,7 +41,7 @@ def add_relu(view, bias):
 
 def workload(name, device):
     if name == "ffn":
-        case = make_workload(name, device=device, dtype=torch.bfloat16, seed=0)
+        case = workloads.make_workload(name, device=device, dtype=torch.bfloat16, seed=0)
         return case.model, (case.inputs, case.second_inputs)
     generator = torch.Generator().manual_seed(0)
     batches = []
@@ -105,7 +98,7 @@ def capture_partition(fn):
         return run(runner, args, linear_storage_by_id)
 
     with patch.object(TorchGraphRunner, "_run_with_storage_formats", capture_runner):
-        launches, _ = capture_launches(fn)
+        launches, _ = kernel_replay.capture_launches(fn)
     if len(runners) != 1:
         raise RuntimeError(f"Expected one warmed partition execution, captured {len(runners)}")
     return launches, *runners[0]
@@ -135,7 +128,7 @@ def host_probes(launches, runner, inputs, linear_storage_by_id, rounds):
     def signature():
         return _signature(inputs, transpose_views=runner.has_transpose_views, linear_storage_by_id={})
 
-    probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": preallocated(launches)}
+    probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": kernel_replay.preallocated(launches)}
     results = {name: [host_round(fn) for _ in range(rounds)] for name, fn in probes.items()}
     # Retain the actual input validation, stream recording and slot setup.
     # Returning the first input makes this a host-only control invocation.
@@ -220,7 +213,7 @@ def run(name, target, device, rounds):
         variants["eager"]()
         variants["compiled"]()
     torch.npu.synchronize()
-    timing = benchmark_callables({name: variants}, device, repeats=rounds)
+    measurements = timing.benchmark_callables({name: variants}, device, repeats=rounds)
     profile = {variant: profile_device(fn) for variant, fn in variants.items()}
     validate_device_profile(profile["compiled"], part)
     return {
@@ -229,7 +222,7 @@ def run(name, target, device, rounds):
         "native_fx_nodes": len(report.native_nodes),
         "kernel_symbols": [str(kernel.prim_func.attrs["global_symbol"]) for kernel, _ in launches],
         "adapters": sorted({type(kernel.adapter).__name__ for kernel, _ in launches}),
-        "timing": timing["scopes"][name], "timing_protocol": timing["protocol"],
+        "timing": measurements["scopes"][name], "timing_protocol": measurements["protocol"],
         "isolated_host_us": host_probes(launches, runner, inputs, formats, rounds), "device_profile": profile,
     }
 
@@ -267,7 +260,7 @@ def verify_revision(revision, digest):
         subprocess.run(["git", "archive", "-o", archive, commit, "src/torch_tilelang"], cwd=root, check=True)
         with tarfile.open(archive) as sources:
             sources.extractall(tmp, filter="data")
-        if source_hash(Path(tmp) / "src") != digest:
+        if environment.source_hash(Path(tmp) / "src") != digest:
             raise ValueError("Loaded torch_tilelang sources differ from --source-revision")
     return commit
 
@@ -286,8 +279,7 @@ def main():
         parser.error("--rounds must be at least three")
     device = torch.device("npu:0")
     torch.npu.set_device(device)
-    source = Path(torch_tilelang.__file__).resolve().parents[1]
-    data = {"source_sha256": source_hash(source), "versions": software_versions(), "seed": 0, "dtype": "bfloat16",
+    data = {**environment.benchmark_metadata(), "seed": 0, "dtype": "bfloat16",
             "device": torch.npu.get_device_name(0), "physical_device": int(physical),
             "cpu_affinity": sorted(os.sched_getaffinity(0)), "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
             "host_samples_per_round": 51, "device_profile_calls": _DEVICE_PROFILE_CALLS, "backends": {}}
