@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 
@@ -310,9 +311,8 @@ class TorchGraphRunner:
     def execution_backend(self) -> str | None:
         return self.backend_context.execution_backend.name if self.backend_context is not None else None
 
-    @property
+    @cached_property
     def kernel_reports(self):
-        """Read ABI metadata only when the backend reports the selected plan."""
         return tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
 
     def _build_execution_plan(self, kernels, transposed_returns, guards):

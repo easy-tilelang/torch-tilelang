@@ -168,7 +168,7 @@ def test_slices_reuse_runner_within_alignment_class(target, monkeypatch):
     compiled = torch.compile(torch.add, backend=backend, fullgraph=True, dynamic=False)
     base = torch.arange(160, dtype=torch.float16, device="npu")
     bias = torch.ones(128, dtype=base.dtype, device=base.device)
-    for offset in (4, 8, 12, 1, 5, 9, 0):
+    for offset in (4, 1, 8, 5, 0, 9, 12):
         x = base[offset:offset + 128]
         torch.testing.assert_close(compiled(x, bias), x + bias)
 

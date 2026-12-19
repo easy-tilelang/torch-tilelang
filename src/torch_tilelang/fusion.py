@@ -37,7 +37,7 @@ class GraphValidationError(RuntimeError):
 
 
 def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
-    """Group pure call_tir producers before target scheduling.
+    """Group pure call_tir producers, returning the original module if no group forms.
 
     This deliberately uses the TVM revision shipped with TileLang instead of
     importing the reference PR's copied FuseTIR or scheduled-block canonicalizer.
@@ -46,6 +46,11 @@ def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
     retains its independently compiled baseline.
     """
     grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)
+    # FuseTIR can simplify aliases even without a fusion group. Check what
+    # FuseOps grouped before those changes disguise a duplicate plan.
+    if not any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get("Primitive")
+               for fn in grouped.functions.values()):
+        return mod
     fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)
     record("fused", mod, grouped, fused, "FuseOps + FuseTIR")
     return fused
