@@ -160,6 +160,38 @@ def make_simt_kernel(
     return make_core_kernel(func, vf, core_var, grid)
 
 
+def decode_index(linear, shape):
+    """Recover row-major coordinates for a flat element index."""
+    coords = []
+    for extent in reversed(shape):
+        coords.append(linear % extent)
+        linear = linear // extent
+    coords.reverse()
+    return coords
+
+
+def make_tiled_simt_kernel(func, config, size, emit, *, prefix):
+    """Distribute scalar outputs across cores. emit(index) returns a statement and its local buffers."""
+    tile_size, threads, num_cores = schedule_limits(config)
+    num_tiles = (size + tile_size - 1) // tile_size
+    grid = min(num_cores, num_tiles)
+    tiles_per_core = (num_tiles + grid - 1) // grid
+    lane_steps = (tile_size + threads - 1) // threads
+
+    core = tirx.Var(f"{prefix}_core", "int32")
+    thread = tirx.Var(f"{prefix}_thread", "int32")
+    tile_loop = tirx.Var(f"{prefix}_tile", "int32")
+    lane_loop = tirx.Var(f"{prefix}_lane", "int32")
+    tile = tile_loop * grid + core
+    lane = lane_loop * threads + thread
+    linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
+    statement, allocations = emit(linear)
+    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), statement, None)
+    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
+    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
+    return make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
+
+
 def make_simt_vf(body, thread_var, threads, allocations, index):
     """Build a VF with its own captures, thread axes and local buffers."""
     vf_body = tirx.AttrStmt(tirx.StringImm("simtvf"), "tl.simtvf_scope", 1, body)
@@ -600,12 +632,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None)
     tile_index = tirx.Cast("uint32", tile_loop) if padded_size > index_limit else tile_loop
     tile = tile_index * grid + core
     linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
-    remaining = linear
-    decoded = []
-    for extent in reversed(shape):
-        decoded.append(remaining % extent)
-        remaining = remaining // extent
-    decoded.reverse()
+    decoded = decode_index(linear, shape)
     if vector_width > 1:
         # Chunks are aligned and fit in the final axis. Decode their shared
         # outer coordinates once so broadcast loads have scalar GM addresses.

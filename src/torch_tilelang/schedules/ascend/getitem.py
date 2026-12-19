@@ -12,7 +12,7 @@ from tvm import tirx
 
 from ...config import schedule_limits
 from ...ops.indexing import match_gather, match_indexed_dot, normalize_index
-from .elementwise import make_simt_kernel
+from .elementwise import make_simt_kernel, make_tiled_simt_kernel
 
 
 def try_schedule_getitem(func: tirx.PrimFunc, config=None):
@@ -23,33 +23,14 @@ def try_schedule_getitem(func: tirx.PrimFunc, config=None):
     data, first, second, output = buffers
     batch, count = map(int, output.shape)
 
-    tile_size, threads, num_cores = schedule_limits(config)
+    def emit(linear):
+        row, position = linear // count, linear % count
+        i_index = normalize_index(tirx.BufferLoad(first, [position]), int(data.shape[1]))
+        j_index = normalize_index(tirx.BufferLoad(second, [position]), int(data.shape[2]))
+        value = tirx.BufferLoad(data, [row, i_index, j_index])
+        return tirx.BufferStore(output, value, [row, position]), ()
 
-    size = batch * count
-    num_tiles = (size + tile_size - 1) // tile_size
-    grid = min(num_cores, num_tiles)
-    tiles_per_core = (num_tiles + grid - 1) // grid
-    lane_steps = (tile_size + threads - 1) // threads
-
-    core = tirx.Var("gi_core", "int32")
-    thread = tirx.Var("gi_thread", "int32")
-    tile_loop = tirx.Var("gi_tile", "int32")
-    lane_loop = tirx.Var("gi_lane", "int32")
-
-    tile = tile_loop * grid + core
-    lane = lane_loop * threads + thread
-    linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
-    row = linear // count
-    position = linear % count
-
-    i_index = normalize_index(tirx.BufferLoad(first, [position]), int(data.shape[1]))
-    j_index = normalize_index(tirx.BufferLoad(second, [position]), int(data.shape[2]))
-    value = tirx.BufferLoad(data, [row, i_index, j_index])
-    store = tirx.BufferStore(output, value, [row, position])
-    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
-    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads)
+    scheduled = make_tiled_simt_kernel(func, config, batch * count, emit, prefix="gi")
 
     from .operators import _finish
 

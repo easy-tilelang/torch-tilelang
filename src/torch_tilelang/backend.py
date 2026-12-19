@@ -18,7 +18,7 @@ from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
 from .capabilities.views import is_dtype_query
 from .compat import profiler
-from .compat.tilelang import KernelReport
+from .compat.tilelang import KernelReport, resolve_graph_context, resolved_config
 from .config import GraphConfig
 from .diagnostics import Diagnostics, record
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
@@ -32,7 +32,7 @@ from .fx_reference import PLAIN_TENSORS, PartitionSources, can_profile_reference
 from .fx_views import materialize_views, rewrite_bmm_transposes
 from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
 from .ordered import NativeNodeReport, partition_in_order
-from .runtime import KernelPool, _resolve_graph_context, _resolved_config, build_runner
+from .runtime import KernelPool, build_runner
 
 logger = logging.getLogger(__name__)
 
@@ -188,10 +188,6 @@ class _CompiledPartition(torch.nn.Module):
         self.diagnostics = None
         self._compile_lock = threading.Lock()
 
-    def _import(self, args):
-        device = validate_inputs(args, allow_storage_offset=True, allow_transpose=True, transpose_views=self._has_transpose_views)
-        return device, import_partition(self.original, args)
-
     def _prepare_dispatch(self, args):
         from .guards import check_native_guards, guard_native_accesses
 
@@ -206,7 +202,7 @@ class _CompiledPartition(torch.nn.Module):
         # Preserve early bounds errors before unrelated user side effects.
         with torch.no_grad():
             try:
-                _, mod = self._import(args)
+                mod = import_partition(self.original, args, require_npu=True)
             except UnsupportedGraphError as error:
                 return reference, str(error), None
             check_native_guards(mod, args)
@@ -218,11 +214,12 @@ class _CompiledPartition(torch.nn.Module):
         # A supported FX region can still receive an unsupported runtime layout
         # or matmul mode. A capability rejection is distinct from a timing win.
         try:
-            device, mod = self._import(args)
+            mod = import_partition(self.original, args, require_npu=True)
         except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
 
+        device = compute_device(args)
         pool = KernelPool(device)
         baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
@@ -448,8 +445,8 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         debug = local_config.debug
         if debug:
             local_config = replace(local_config, debug=False)
-        context = _resolve_graph_context(local_config)
-        local_config = _resolved_config(local_config, context)
+        context = resolve_graph_context(local_config)
+        local_config = resolved_config(local_config, context)
         if not debug:
             return compile_graph(gm, example_inputs, local_config, context)
         try:
@@ -527,7 +524,3 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
 
 
 tilelang_backend = make_backend()
-
-
-def _require_ascend_backend(config: GraphConfig | None = None) -> None:
-    _resolve_graph_context(config or GraphConfig())

@@ -22,7 +22,7 @@ from tvm import tirx
 from ...config import _ScheduleConfig, schedule_limits
 from ...horizontal import core_ranges
 from ...ops.embedding_bag import bag_end, match_embedding_bag, match_grouped_bags
-from .elementwise import make_core_kernel, make_simt_kernel, make_simt_vf
+from .elementwise import make_core_kernel, make_simt_vf, make_tiled_simt_kernel
 
 
 def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
@@ -33,30 +33,10 @@ def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     indices, offsets, weight, output = buffers
     batch, dim = map(int, output.shape)
 
-    tile_size, threads, num_cores = schedule_limits(config)
+    def emit(linear):
+        return _bag_body(indices, offsets, weight, output, linear // dim, linear % dim)
 
-    size = batch * dim
-    num_tiles = (size + tile_size - 1) // tile_size
-    grid = min(num_cores, num_tiles)
-    tiles_per_core = (num_tiles + grid - 1) // grid
-    lane_steps = (tile_size + threads - 1) // threads
-
-    core = tirx.Var("eb_core", "int32")
-    thread = tirx.Var("eb_thread", "int32")
-    tile_loop = tirx.Var("eb_tile", "int32")
-    lane_loop = tirx.Var("eb_lane", "int32")
-
-    tile = tile_loop * grid + core
-    lane = lane_loop * threads + thread
-    linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
-    row = linear // dim
-    column = linear % dim
-
-    body_stmt, allocations = _bag_body(indices, offsets, weight, output, row, column)
-    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), body_stmt, None)
-    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
+    scheduled = make_tiled_simt_kernel(func, config, batch * dim, emit, prefix="eb")
 
     from .operators import _finish
 
