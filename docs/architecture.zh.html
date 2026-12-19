@@ -672,7 +672,7 @@ y2 = compiled(x2, bias)</code></pre>
         <p>沿用上一步的手算输入，第一次得到 <code>y1[0, 0] = 0</code>。第二次的设备、形状、类型、布局和梯度状态都相同，分区复用执行计划，按顺序再运行加法、ReLU 和乘法。这次得到 <code>y2[0, 0] = relu(1 + 2) × 2 = 6</code>，第一次返回的 <code>y1</code> 仍保留原值。</p>
       </details>
       <dl class="flow-io"><div><dt>输入</dt><dd>已选 runner 和本次调用的张量</dd></div><div><dt>输出</dt><dd>由 Torch 持有的结果张量或张量元组</dd></div></dl>
-      <p class="flow-edge">每个分区保留最近一次签名及其 runner。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，每次切换都会重新准备和校验分区。</p>
+      <p class="flow-edge">每个分区保留最近使用的至多 16 份执行计划。签名记录形状、类型、设备、步幅、偏移是否为零、地址对齐类别、物理存储是否线性、梯度状态和 autocast 目标类型等。复用 runner 还要求签名一致，并通过计划依赖的矩阵精度模式和输入视图分派检查。例如，交替传入偏移为 1 和 4 的同形连续切片，当地址对齐类别不同时，两类输入各准备一次，随后切换时直接复用。</p>
       <div class="flow-sources"><span>对应源码</span><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py · TorchGraphRunner</a><a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a></div>
     </article>
   </div>
@@ -972,12 +972,12 @@ y2 = compiled(x2, bias)</code></pre>
         </article>
         <article class="mechanism-card">
           <h3>以实测决定融合</h3>
-          <p>候选先通过正确性校验，再用三轮交替采样比较设备计算耗时。设置 <code>options={"debug": True}</code> 后，可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看原始基线、最终方案和加速比。</p>
+          <p>没有融合分组时跳过重复候选。实际候选先通过正确性校验，再用三轮交替采样比较设备计算耗时。设置 <code>options={"debug": True}</code> 后，可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">调试报告</a>查看原始基线、最终方案和加速比。</p>
           <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py · select_fusion</a>
         </article>
         <article class="mechanism-card">
           <h3>复用与可观察的降级</h3>
-          <p>每个分区保留最近一次输入签名和 runner，签名和运行条件仍匹配时复用执行计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
+          <p>分区按输入签名和运行条件<a href="ascend-walkthrough.zh.md#partition-plans">复用执行计划</a>，缓存满时淘汰最久未用的计划。内核编译缓存由 TileLang 提供。graph_report 记录编译状态、内核数、降级原因与融合决策。基线编译、校验和设备执行错误直接传播。</p>
           <a data-preview="signature" href="../src/torch_tilelang/backend.py">backend.py · _CompiledPartition</a>
         </article>
       </div>
@@ -1094,7 +1094,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 435,
+    "start": 457,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -1111,7 +1111,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 297,
+    "start": 319,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1146,7 +1146,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 377,
+    "start": 380,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1167,7 +1167,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 556,
+    "start": 559,
     "lines": [
       "                    if value.device == device:",
       "                        value.record_stream(stream)",
@@ -1183,7 +1183,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 567,
+    "start": 570,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1205,7 +1205,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "validate": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "validate_runner",
-    "start": 192,
+    "start": 197,
     "lines": [
       "        guarded = getattr(runner, \"has_runtime_guards\", False)",
       "        if guarded:",
@@ -1234,7 +1234,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "select_fusion",
-    "start": 304,
+    "start": 309,
     "lines": [
       "def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> SelectedRunner:",
       "    \"\"\"Compare a rewrite against an already validated partition plan.\"\"\"",
@@ -1253,7 +1253,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "count": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "kernel_count",
-    "start": 79,
+    "start": 84,
     "lines": [
       "def kernel_count(mod: tvm.IRModule) -> int:",
       "    \"\"\"Count actual call sites, rather than unused PrimFunc definitions.\"\"\"",
@@ -1320,13 +1320,13 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 523,
+    "start": 564,
     "lines": [
-      "    tile_size, threads, num_cores = schedule_limits(config)",
+      "    size = math.prod(shape)",
+      "    tile_size, threads, num_cores = _launch_shape(expression, size, config)",
       "    vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)",
       "    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:",
       "        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))",
-      "    size = math.prod(shape)",
       "    num_tiles = (size + tile_size - 1) // tile_size",
       "    grid = min(num_cores, num_tiles)",
       "    tiles_per_core = (num_tiles + grid - 1) // grid",

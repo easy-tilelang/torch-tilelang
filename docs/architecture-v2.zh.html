@@ -219,12 +219,12 @@
           </div>
           <div>
             <dt>结果校验与实测融合</dt>
-            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。独立的 FX 改写按各自的规则匹配。候选通过校验后，再按分区的设备内核累计耗时交替比较三轮，收益达到阈值才可替换当前方案。</dd>
+            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合，未形成分组时跳过重复候选。独立的 FX 改写按各自的规则匹配。候选通过校验后，再按分区的设备内核累计耗时交替比较三轮，收益达到阈值才可替换当前方案。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a></dd>
           </div>
           <div>
             <dt>内核编译与缓存复用</dt>
-            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区在 Python 层仅保留最近一个输入签名及其 runner，交替传入两种对齐类别会重复准备和校验。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
+            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区可<a href="ascend-walkthrough.zh.md#partition-plans">复用最近 16 份执行计划</a>，交替传入两种对齐类别只需各准备一次。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/compat/tilelang.py">编译入口</a><a href="../tests/ascend/test_pto_cache.py">PTO 缓存测试</a></dd>
           </div>
         </dl>
@@ -242,7 +242,7 @@
           </div>
           <div>
             <dt>逐元素、广播与转换</dt>
-            <dd>覆盖四则运算、部分一元函数和浮点类型转换。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
+            <dd>覆盖四则运算、部分一元函数和浮点类型转换。编译时按数据量、计算量和设备向量核数<a href="ascend-walkthrough.zh.md#453-调度">确定分块</a>，不增加调度测速。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/frontend.py">算子转换</a><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">调度测试</a></dd>
           </div>
           <div>

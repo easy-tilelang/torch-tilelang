@@ -1553,6 +1553,25 @@ def test_backend_skips_generic_fusion_for_a_single_kernel(monkeypatch):
     assert not part.fusion_decision.accepted and not part.fusion_decision.baseline_device_ms
 
 
+def test_unchanged_fusion_skips_duplicate_build_and_timing(monkeypatch):
+    from torch_tilelang.compat import profiler
+
+    compiled = []
+
+    def compile_kernel(func, config):
+        compiled.append(func)
+        return _cpu_kernel_compiler(func, config)
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", lambda *_: pytest.fail("timed an unchanged graph"))
+    gm = torch.fx.symbolic_trace(lambda x, y: (x.relu(), x + y))
+    args = (torch.randn(2, 4), torch.randn(2, 4))
+    run = _cpu_backend(monkeypatch, compiler=compile_kernel)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    part, = run.graph_report.partitions
+    assert part.compiled and part.kernel_count == len(compiled) == 2
+    assert not part.fusion_decision.accepted and part.fusion_decision.reason == "no fusion groups"
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
     import torch_tilelang.fusion as fusion

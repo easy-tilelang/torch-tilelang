@@ -11,7 +11,9 @@ from tilelang import tvm
 
 from torch_tilelang import GraphConfig, fx_to_relax, runtime, schedule_cache
 from torch_tilelang import autotune as at
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang.fusion import FusionDecision, KernelComparison, SelectedRunner
+from torch_tilelang.schedules.ascend import schedule_primfunc
 
 
 def test_store_updates_atomically_and_bounds_entries(tmp_path, monkeypatch):
@@ -51,6 +53,9 @@ def test_key_separates_ir_layout_target_and_cache_version(monkeypatch):
     assert key != at._key(replace(plan, default=at.Schedule(3, 16, 128)), args)
     mod = fx_to_relax(torch.fx.symbolic_trace(lambda x: torch.relu(x)), args)
     assert key != at._key(replace(plan, mod=mod), args)
+    with monkeypatch.context() as patch:
+        patch.setattr(at, "device_vector_cores", lambda _: 48)
+        assert key != at._key(plan, args)
     monkeypatch.setattr(at, "_CACHE_VERSION", -1)
     assert key != at._key(plan, args)
 
@@ -71,6 +76,26 @@ def test_kernel_pool_checks_equivalence_even_on_hash_collision(monkeypatch):
     assert pool.compile(same.with_attr("tl.horizontal_threads", 64), config) is not kernel
     assert pool.compile(same, replace(config, target="pto")) is not kernel
     assert (pool.hits, pool.misses) == (1, 3)
+
+
+def test_device_bound_kernel_pool_specializes_only_default_schedules(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    mod = fx_to_relax(gm, [torch.empty(96, 1024)])
+    func = next(f for f in mod.functions.values() if isinstance(f, tvm.tirx.PrimFunc))
+    device = SimpleNamespace(type="npu")
+    props = SimpleNamespace(vector_core_num=48)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_properties=lambda _: props), raising=False)
+    monkeypatch.setattr(runtime, "_compile_kernel", schedule_primfunc)
+    config = GraphConfig()
+    pool = runtime.KernelPool(device)
+    scheduled = pool.compile(func, config)
+    assert scheduled.body.node.thread_tag == "blockIdx.x" and int(scheduled.body.value) == 48
+    assert pool.compile(func, config) is scheduled
+    fixed = _ScheduleConfig(num_cores=16)
+    assert int(pool.compile(func, fixed).body.value) == 16
+    assert int(runtime.KernelPool().compile(func, config).body.value) == 32
+    props.vector_core_num = None
+    assert int(runtime.KernelPool(device).compile(func, config).body.value) == 32
 
 
 def test_compile_failure_is_retryable(monkeypatch):

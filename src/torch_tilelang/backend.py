@@ -133,7 +133,10 @@ def _build_fusion_runner(mod, config, pool):
     from .fusion import linear_relu_candidate, make_fusion_candidate
 
     try:
-        return build_runner(make_fusion_candidate(mod), config, kernel_pool=pool), None
+        fused = make_fusion_candidate(mod)
+        if fused is mod:
+            return None, None
+        return build_runner(fused, config, kernel_pool=pool), None
     except Exception as error:
         # A different producer (e.g. a reduction) can block whole-partition
         # fusion even though all the GEMM epilogues are schedulable.
@@ -146,6 +149,8 @@ def _build_fusion_runner(mod, config, pool):
 
 
 class _CompiledPartition(torch.nn.Module):
+    _PLAN_LIMIT = 16
+
     @dataclass(frozen=True, slots=True)
     class _Plan:
         signature: tuple | None
@@ -162,7 +167,7 @@ class _CompiledPartition(torch.nn.Module):
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._view_inputs, self._access_view_inputs = _view_dependencies(original.graph)
-        self._plan = None
+        self._plans = []
         self._reported_plan = None
         self._target_backend = report.target_backend
         self.diagnostics = None
@@ -203,7 +208,7 @@ class _CompiledPartition(torch.nn.Module):
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
 
-        pool = KernelPool()
+        pool = KernelPool(device)
         baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
             baseline._check_device(device)
@@ -244,6 +249,8 @@ class _CompiledPartition(torch.nn.Module):
             logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
             selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
         else:
+            if candidate is None:
+                return SelectedRunner(baseline, FusionDecision(False, "no fusion groups")), None
             selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
             try:
                 validate_runner(candidate, self.reference, args)
@@ -275,13 +282,28 @@ class _CompiledPartition(torch.nn.Module):
         if signature is None:
             # User dispatch can change without any change in the tensor layout.
             return self._new_plan(None, args), False
-        plan = self._plan
-        if (plan is None or plan.signature != signature
-                or (plan.matmul_mode is not None and npu_matmul_mode(compute_device(args)) != plan.matmul_mode)
-                or any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch)):
-            self._plan = self._new_plan(signature, args)
-            return self._plan, False
-        return plan, True
+        # Lowering determines which extra guards matter for a given signature.
+        mode = None
+        for index, plan in enumerate(self._plans):
+            if plan.signature != signature:
+                continue
+            if plan.matmul_mode is not None:
+                if mode is None:
+                    mode = npu_matmul_mode(compute_device(args))
+                if mode != plan.matmul_mode:
+                    continue
+            if plan.reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch):
+                continue
+            if index:
+                self._plans.insert(0, self._plans.pop(index))
+            return plan, True
+
+        # A failed preparation must not evict a usable plan.
+        plan = self._new_plan(signature, args)
+        self._plans.insert(0, plan)
+        if len(self._plans) > self._PLAN_LIMIT:
+            self._plans.pop()
+        return plan, False
 
     def _publish_plan(self, plan):
         runner = plan.runner

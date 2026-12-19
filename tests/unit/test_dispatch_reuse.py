@@ -18,6 +18,7 @@ def test_eliminated_view_still_controls_output_dtype(monkeypatch, method):
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x, y), cast(x, y))
     first = part.fusion_decision
+    torch.testing.assert_close(run(x, y[:3]), cast(x, y[:3]))
     calls = []
 
     def custom(*shape):

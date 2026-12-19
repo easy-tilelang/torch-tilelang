@@ -169,18 +169,32 @@ def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch
     assert result.fusion_decision.baseline_device_ms == (8,)*3
 
 
-def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch):
+@pytest.mark.parametrize("unavailable", [False, True], ids=["rejected", "unavailable"])
+def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch, unavailable):
+    from torch_tilelang.compat import profiler
+
     plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(4, 32, 128))
     baseline = SimpleNamespace(kernel_count=6)
     intermediate = SimpleNamespace(kernel_count=4)
     trial = SimpleNamespace(kernel_count=3)
     stage = _comparison(baseline, intermediate)
     monkeypatch.setattr(at, "validate_runner", lambda *args, **kwargs: None)
-    monkeypatch.setattr(at, "measure_kernel_plans", lambda runners, *args: [(10,)*3, (8,)*3] + [(7.9,)*3]*(len(runners)-2))
+
+    def measure(runners, *args):
+        assert runners[:2] == [baseline, intermediate]
+        if unavailable and len(runners) > 2:
+            raise MeasurementUnavailableError("incomplete trace")
+        return [(10,)*3, (8,)*3] + [(7.9,)*3]*(len(runners)-2)
+
+    monkeypatch.setattr(at, "measure_kernel_plans", measure)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
     args = (torch.ones(1),)
     result, _ = at.tune(plan, stage, args, None, lambda _: (trial, ()))
     assert not result.fusion_decision.accepted
-    assert result.runner is stage.finish(args).runner is intermediate
+    selected = stage.finish(args)
+    assert selected.runner is intermediate and selected.fusion_decision.accepted
+    if not unavailable:
+        assert result.runner is intermediate
 
 
 def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
