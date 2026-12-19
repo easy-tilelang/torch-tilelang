@@ -120,7 +120,10 @@ def environment(output, physical_device):
         "tvm_revision": capture(["git", "rev-parse", "HEAD"], dependency / "3rdparty/tvm"),
     }
     for package in ("torch", "torch-npu", "tilelang", "torch-tilelang", "pytest"):
-        result["versions"][package] = metadata.version(package)
+        try:
+            result["versions"][package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            result["versions"][package] = None
     for name, command in (("driver", ["npu-smi", "info"]), ("bisheng", ["bisheng", "--version"]),
                           ("ptoas", ["ptoas", "--version"])):
         result["toolchain"][name] = capture(command)
@@ -173,13 +176,17 @@ def pytest_collection_modifyitems(items):
             item.user_properties.append(("npu_runtime_backend", backend))
 
 
-def run_command(output, name, command, timeout=1800, device_snapshots=False, validator=None, required_runtime_backend=None):
+def run_command(output, name, command, timeout=1800, device_snapshots=False, validator=None, required_runtime_backend=None,
+                *, cwd=None, target=None):
     start = time.monotonic()
+    cwd = cwd or ROOT
     # Stages exercise the package default (AscendC) or select PTO explicitly.
     # Keep the caller's default target from redirecting a named hardware check.
     child_env = os.environ.copy()
     child_env.pop("TILELANG_DEFAULT_TARGET", None)
-    record = {"name": name, "command": command, "cwd": str(ROOT), "started_at": now(),
+    if target:
+        child_env["TILELANG_DEFAULT_TARGET"] = target
+    record = {"name": name, "command": command, "cwd": str(cwd), "started_at": now(),
               "visible_devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"]}
     if device_snapshots:
         record["device_before"] = capture(["npu-smi", "info", "-t", "proc-mem", "-i", record["visible_devices"]])
@@ -190,7 +197,7 @@ def run_command(output, name, command, timeout=1800, device_snapshots=False, val
             if device_snapshots and (problem := device_problem(record["device_before"], record["health_before"])):
                 raise RuntimeError(problem)
             with subprocess.Popen(
-                command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=child_env
+                command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=child_env
             ) as process:
                 record["pid"] = process.pid
                 try:
@@ -226,7 +233,7 @@ def run_command(output, name, command, timeout=1800, device_snapshots=False, val
         record["skips"] = [dict(module=case.get("classname"), case=case.get("name"), reason=case.find("skipped").get("message"))
                            for case in results.iter("testcase") if case.find("skipped") is not None]
         record["acceptance_passed"] = record["exit_code"] == 0 and counts["passed"] > 0 and not any(
-            row["module"].startswith(("tests.ascend.", "examples.ascend.")) for row in record["skips"]
+            row["module"].startswith("tests.ascend.") for row in record["skips"]
         )
         if required_runtime_backend:
             marker = f"properties/property[@name='npu_runtime_backend'][@value='{required_runtime_backend}']"
@@ -343,6 +350,22 @@ def validate_benchmark(path, backend):
     return {"acceptance_passed": True}
 
 
+def example_commands():
+    root = ROOT / "examples/ascend"
+    commands = []
+    for script in sorted(root.rglob("*.py")):
+        path = script.relative_to(root)
+        if not script.is_file() or any(part.startswith((".", "_")) for part in path.parts):
+            continue
+        # The classification CLI defaults to eager inference.
+        options = ["--backend=tilelang"] if path == Path("end_to_end/classification.py") else []
+        name = "example-" + "-".join(path.with_suffix("").parts)
+        commands.append((name, [sys.executable, str(script), *options]))
+    if not commands:
+        raise SystemExit(f"No examples found in {root}")
+    return commands
+
+
 def run_soak(output, name, python, args, pto=False):
     options = ["--target", "pto"] if pto else []
     backend = "pto" if pto else "ascend"
@@ -380,7 +403,8 @@ def run_benchmarks(output, python, pto=False):
 
 
 def backend_report(output, records, scope):
-    tests = [r for r in records if r["name"] in ("ascendc", "examples", "pto-codegen", "pto-runtime", "pto-cache")]
+    tests = [r for r in records if r["name"] in ("ascendc", "pto-codegen", "pto-runtime", "pto-cache")
+             or r["name"].startswith(("example-", "pto-example-"))]
     soak = next((r for r in records if r["name"] in ("soak", "pto-soak")), None)
     summary_path = output / "benchmarks-summary.json"
     has_benchmarks = any("elementwise-" in r["name"] or "gemm_epilogue-" in r["name"] for r in records)
@@ -442,7 +466,8 @@ def main():
         if selected("regression"):
             ascendc.append(pytest(directory, "ascendc", ["tests"], "-m", "not pto"))
         if selected("examples"):
-            ascendc.append(pytest(directory, "examples", ["examples/ascend"], "-m", "not pto", "--device", "npu:0", "--seed", "0"))
+            for name, command in example_commands():
+                ascendc.append(run_command(directory, name, command, cwd=directory))
         if selected("soak"):
             ascendc.append(run_soak(directory, "soak", python, args))
         if selected("benchmarks"):
@@ -473,9 +498,11 @@ def main():
         if full:
             stage("pto-codegen", lambda: pytest(directory, "pto-codegen", ["tests/ascend"], "-m", "pto and not ascend",
                                                 require_runtime=False))
-            stage("pto-runtime", lambda: pytest(directory, "pto-runtime", ["tests/ascend", "examples/ascend"], "-m", "pto and ascend",
+            stage("pto-runtime", lambda: pytest(directory, "pto-runtime", ["tests/ascend"], "-m", "pto and ascend",
                                                "--ignore=tests/ascend/test_pto_cache.py"))
             stage("pto-cache", lambda: pytest(directory, "pto-cache", ["tests/ascend/test_pto_cache.py"], "-m", "pto"))
+            for name, command in example_commands():
+                stage(f"pto-{name}", lambda: run_command(directory, f"pto-{name}", command, cwd=directory, target="pto"))
         if full or args.stage == "pto-soak":
             stage("pto-soak", lambda: run_soak(directory, "pto-soak", python, args, pto=True))
         if full or args.stage == "pto-benchmarks":

@@ -1,8 +1,7 @@
-"""Train a small classifier on synthetic data and run inference.
+"""在 CPU 上用合成数据训练分类器，在 NPU 上对照原生和编译后的推理结果。
 
-    python examples/ascend/end_to_end/test_torch_compile_classification.py
-    python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=npugraph_ex
-    python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/classification.py
+    python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 """
 
 import argparse
@@ -12,12 +11,11 @@ from torch import nn
 
 
 BATCH_SIZE = 256
-SUPPORTED_DTYPES = ("float32",)
 
 
-def train_classifier(seed):
-    """Train on CPU using independent samples from the same 16 class centers."""
-    torch.manual_seed(seed)
+def train_classifier():
+    """从同一组类别中心分别采样训练集和测试集。"""
+    torch.manual_seed(42)
     centers = torch.randn(16, 64)
 
     def sample(size):
@@ -90,31 +88,20 @@ def infer(model, batches, labels, args):
     print(f"{backend}  |  " + "  |  ".join(f"{k} {v}" for k, v in metrics.items()))
 
 
-def run(args, device, seed=42, dtype=torch.float32):
-    threads = torch.get_num_threads()
-    allow_hf32 = torch.npu.matmul.allow_hf32
-    try:
-        torch.set_num_threads(2)
-        torch.npu.matmul.allow_hf32 = False
-        print(f"{torch.npu.get_device_name(device)} ({device})  |  batch={BATCH_SIZE}  |  正在准备推理数据和权重…", flush=True)
-        model, inputs, labels = train_classifier(seed)
-        batches = [x.to(device=device, dtype=dtype) for x in inputs.split(BATCH_SIZE)]
-        infer(model.to(device=device, dtype=dtype), batches, labels, args)
-    finally:
-        torch.npu.matmul.allow_hf32 = allow_hf32
-        torch.set_num_threads(threads)
-
-
-def test_torch_compile_classification(device, dtype, seed):
-    run(parse_args(["--backend=tilelang"]), device, seed, dtype)
-
-
 if __name__ == "__main__":
     args = parse_args()
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
+    import torch_npu  # noqa: F401 - 注册 NPU 设备
+
+    if not torch.npu.is_available():
         raise SystemExit("未检测到可用的昇腾 NPU，请检查 torch_npu 和设备可见性。")
     device = torch.device(args.device)
     if device.type != "npu":
         raise SystemExit("--device 需要指定 NPU，例如 npu:0")
     torch.npu.set_device(device)
-    run(args, device)
+    torch.npu.matmul.allow_hf32 = False  # 使用 FP32 精度对照推理结果
+    torch.set_num_threads(2)
+
+    print(f"{torch.npu.get_device_name(device)} ({device})  |  batch={BATCH_SIZE}  |  正在准备推理数据和权重…", flush=True)
+    model, inputs, labels = train_classifier()
+    batches = [x.to(device) for x in inputs.split(BATCH_SIZE)]
+    infer(model.to(device), batches, labels, args)

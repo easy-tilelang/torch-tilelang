@@ -89,7 +89,7 @@ def step(cache, overlapping):
 
 **可融合的归约**　对于三维及以上紧凑输入 `[..., R, C]`，当 R 为 2 至 8、C 至少为 32，且 FP32 权重形状为 `[..., R, 1]`、前导维完全匹配时，[加权求和](../tests/ascend/test_penultimate_weighted_sum.py) `(values.float() * weights).sum(-2)` 可融合为一个内核。沿末两轴交替归一化也有[专用实现](../src/torch_tilelang/schedules/ascend/normalization.py)。
 
-[归约约束](../src/torch_tilelang/capabilities/reduction.py) · [归约调度](../src/torch_tilelang/schedules/ascend/operators.py) · [Softmax 定义](../src/torch_tilelang/softmax.py) · [Softmax 示例](../examples/ascend/operators/test_torch_compile_softmax.py) · [RMSNorm 示例](../examples/ascend/operators/test_torch_compile_rmsnorm.py) · [边界测试](../tests/ascend/test_operators.py)
+[归约约束](../src/torch_tilelang/capabilities/reduction.py) · [归约调度](../src/torch_tilelang/schedules/ascend/operators.py) · [Softmax 定义](../src/torch_tilelang/softmax.py) · [Softmax 测试](../tests/ascend/test_softmax_backend.py) · [RMSNorm 与归约测试](../tests/ascend/test_backend.py) · [边界测试](../tests/ascend/test_operators.py)
 
 <a id="indexing"></a>
 
@@ -121,7 +121,7 @@ def step(cache, overlapping):
 | `F.linear(x, weight, bias)` | 输入 `[..., K]` 至少二维，权重为 `[N,K]`，输出 `[..., N]` | 三维及以上输入要求无偏置、K 大于 1，且能用视图合并前导维。带偏置的高维投影由 PyTorch 执行 |
 
 - `mm`、`matmul` 和 `bmm` 要求新分配输出并使用默认输出类型。传入非空 `out` 或 `out_dtype` 时留给 PyTorch。autocast 需要隐式转换、FP32 乘法使用 HF32 等情况见[矩阵精度约束](03_compilation.md#input-contract)。
-- Cube 路径用 FP32 累加，输出转回输入类型。输入的物理行跨度最多为 2³¹−1 字节。尾块依赖 TileLang 的 `AscendInsertOOBPadding`，沿 K 补零并只写回有效位置。匹配的二维矩阵乘可以[融合偏置和 ReLU](../examples/ascend/operators/test_torch_compile_gemm_bias_relu.py)。
+- Cube 路径用 FP32 累加，输出转回输入类型。输入的物理行跨度最多为 2³¹−1 字节。尾块依赖 TileLang 的 `AscendInsertOOBPadding`，沿 K 补零并只写回有效位置。匹配的二维矩阵乘可以融合偏置和 ReLU。
 - 在 `torch.bmm(a, b.transpose(1, 2))` 中，若 `b` 连续、转置只供紧随其后的矩阵乘读取且 K 大于 1，后端可[折叠转置](../src/torch_tilelang/fx_views.py)。二维 FP32 线性投影的快速路径及 K 大于 1 的无偏置 FP16、BF16 投影也能直接读取 `[N,K]` 权重。
 
 [矩阵运算约束](../src/torch_tilelang/capabilities/matrix.py) · [GEMM 调度](../src/torch_tilelang/schedules/ascend/operators.py) · [矩阵乘与融合测试](../tests/ascend/test_backend.py)
@@ -178,6 +178,6 @@ def step(cache, overlapping):
 | --- | --- |
 | [单元测试](../tests/unit/) | [准入与复核](../tests/unit/test_capabilities.py)覆盖有无 FX 元数据、输入规格变化和独立导入。部分测试需要启用 Ascend 的 TileLang |
 | 目标源码 | [调度测试](../tests/ascend/test_schedule.py)和[归约与矩阵乘测试](../tests/ascend/test_operators.py)检查 AscendC 和 PTO 的代码生成及拒绝条件 |
-| 真机执行 | 参考[最小示例](../examples/ascend/operators/test_torch_compile.py)与 PyTorch eager 对照，核对编译目标、内核数和回退次数。混合图还要在 `graph_report.partitions` 中检查对应分区的 `targets` 是否包含新算子，避免把其他节点启动的内核计入 |
+| 真机执行 | 参考[首次编译示例](../examples/ascend/operators/quickstart.py)与 PyTorch eager 对照，核对编译目标、内核数和回退次数。混合图还要在 `graph_report.partitions` 中检查对应分区的 `targets` 是否包含新算子，避免把其他节点启动的内核计入 |
 
 [真机验收脚本](../scripts/verify_npu.py) · [编译流程](architecture.html#pipeline) · [模块依赖图](architecture.html#modules) · [项目路线图](04_roadmap.md) · [回到算子支持表](#operators)

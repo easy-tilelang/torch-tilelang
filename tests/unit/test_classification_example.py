@@ -5,7 +5,7 @@ import json
 import pytest
 import torch
 
-from examples.ascend.end_to_end import test_torch_compile_classification as demo
+from examples.ascend.end_to_end import classification as demo
 from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
 from torch_tilelang import diagnostics
 from torch_tilelang.compat import profiler

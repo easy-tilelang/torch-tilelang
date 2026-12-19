@@ -152,8 +152,36 @@ def test_default_output_is_unique_and_outside_checkout(tmp_path, monkeypatch):
     assert (first / "tmp").is_dir()
 
 
-def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch):
-    monkeypatch.setattr(verify_npu, "ROOT", tmp_path / "torch-tilelang")
+@pytest.fixture
+def example(tmp_path, monkeypatch):
+    checkout = tmp_path / "torch-tilelang"
+    script = checkout / "examples/ascend/operators/demo.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    monkeypatch.setattr(verify_npu, "ROOT", checkout)
+    return script
+
+
+def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, example):
+    example.write_text("raise SystemExit(3)\n")
+    example.with_name("_helper.py").write_text("raise AssertionError\n")
+    classifier = example.parents[1] / "end_to_end/classification.py"
+    classifier.parent.mkdir()
+    classifier.write_text("import sys\nassert sys.argv[1:] == ['--backend=tilelang']\n")
+    output = tmp_path / "reports"
+    monkeypatch.setattr(verify_npu, "environment", lambda *args: None)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(sys, "argv", ["verify_npu.py", "--stage", "examples", "--physical-device", "0", "--output", str(output)])
+    with pytest.raises(SystemExit) as result:
+        verify_npu.main()
+    assert result.value.code == 1
+    report = json.loads((output / "report.json").read_text())["backends"]["ascendc"]
+    assert report["correctness"] == "failed"
+    assert {r["command"][1]: r["exit_code"] for r in report["commands"]} == {str(classifier): 0, str(example): 3}
+    assert all(r["cwd"] == str(output / "ascendc") for r in report["commands"])
+
+
+def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch, example):
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "6")
     monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(sys, "argv", ["verify_npu.py"])
@@ -173,11 +201,10 @@ def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch):
         verify_npu.main()
     assert result.value.code == 0
     assert [name for name, _ in phases] == [
-        "environment", "ascendc", "examples", "soak", "elementwise-0", "elementwise-1", "elementwise-2",
+        "environment", "ascendc", "example-operators-demo", "soak", "elementwise-0", "elementwise-1", "elementwise-2",
         "gemm_epilogue-0", "gemm_epilogue-1", "gemm_epilogue-2",
     ]
-    examples = phases[2][1]
-    assert "examples/ascend" in examples and examples[examples.index("-m", 2) + 1] == "not pto"
+    assert phases[2][1] == [sys.executable, str(example)]
     soak = phases[3][1]
     assert float(soak[soak.index("--seconds") + 1]) == 1800
     assert int(soak[soak.index("--min-calls") + 1]) == 10000
@@ -186,7 +213,7 @@ def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def driver(monkeypatch, tmp_path):
+def driver(monkeypatch, tmp_path, example):
     output = tmp_path / "results"
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
     monkeypatch.setattr(verify_npu, "select_device", lambda requested, allocated: 2)
@@ -196,6 +223,8 @@ def driver(monkeypatch, tmp_path):
 
     def invoke(stage, fail=None, include_pto=False):
         def command(directory, name, argv, **kwargs):
+            if name.startswith("pto-example-"):
+                assert kwargs["target"] == "pto"
             calls.append((name, argv, directory))
             return {"name": name, "exit_code": int(name == fail), "acceptance_passed": name != fail}
         monkeypatch.setattr(verify_npu, "run_command", command)
@@ -211,22 +240,22 @@ def test_complete_pto_workflow_uses_pto_for_soak_and_six_benchmarks(driver):
     code, report, calls = driver("pto")
     names = [name for name, _, _ in calls]
     assert code == 0
-    assert names[:4] == ["pto-codegen", "pto-runtime", "pto-cache", "pto-soak"]
+    assert names[:5] == ["pto-codegen", "pto-runtime", "pto-cache", "pto-example-operators-demo", "pto-soak"]
     runtime = calls[1][1]
-    assert "examples/ascend" in runtime and runtime[runtime.index("-m", 2) + 1] == "pto and ascend"
-    assert names[4:] == [f"pto-{work}-{i}" for work in ("elementwise", "gemm_epilogue") for i in range(3)]
+    assert "examples/ascend" not in runtime and runtime[runtime.index("-m", 2) + 1] == "pto and ascend"
+    assert names[5:] == [f"pto-{work}-{i}" for work in ("elementwise", "gemm_epilogue") for i in range(3)]
     assert report["backends"]["pto"]["scope"] == "full"
     assert "ascendc" not in report["backends"]
-    for _, argv, directory in calls[3:]:
+    for _, argv, directory in calls[4:]:
         assert directory.name == "pto"
         assert argv[argv.index("--target") + 1] == "pto"
         assert argv.count("pto") == 1
-    soak = calls[3][1]
+    soak = calls[4][1]
     assert soak[soak.index("--seconds") + 1] == "1800"
     assert soak[soak.index("--min-calls") + 1] == "10000"
 
 
-@pytest.mark.parametrize("failed", ["pto-codegen", "pto-runtime", "pto-cache", "pto-soak"])
+@pytest.mark.parametrize("failed", ["pto-codegen", "pto-runtime", "pto-cache", "pto-example-operators-demo", "pto-soak"])
 def test_failed_pto_stage_blocks_every_dependent_stage(driver, failed):
     code, report, calls = driver("pto", fail=failed)
     names = [name for name, _, _ in calls]

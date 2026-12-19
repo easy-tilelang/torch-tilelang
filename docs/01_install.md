@@ -22,32 +22,17 @@ python -m pip install --no-deps -e .
 
 ## 2. 运行示例并生成报告
 
-在同一终端运行下面的命令。输入有 7 行，每行共用一个长度为 65 的偏置向量。`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状，`debug=True` 让后端保存编译报告并在满足条件时[对比原生 PyTorch 与编译方案的耗时](02_usage.md#diagnostics)。
+在仓库根目录运行[首次编译示例](../examples/ascend/operators/quickstart.py)。所有示例都可以直接用 Python 运行，无需安装 pytest。
 
 ```bash
-python - <<'PY'
-import torch
-import torch_npu
-
-def compute(x, bias):
-    return torch.relu(x + bias) * bias
-
-torch.manual_seed(0)
-x = torch.randn(7, 65, device="npu:0", dtype=torch.float32)
-bias = torch.randn(65, device="npu:0", dtype=torch.float32)
-compiled = torch.compile(
-    compute, backend="tilelang", fullgraph=True, dynamic=False,
-    options={"debug": True},
-)
-
-with torch.inference_mode():
-    actual = compiled(x, bias)
-    torch.testing.assert_close(actual, compute(x, bias))
-    print(actual.shape)
-PY
+python examples/ascend/operators/quickstart.py
 ```
 
-**看到 `torch.Size([7, 65])` 就表示本次输出通过了 PyTorch 数值对照。** 终端会提前打印两个路径，请等数值对照通过后再打开本次的 `index.html`。如果页面显示「等待首次执行」，刷新即可。`graphs.html` 用于搜索多份报告。
+示例中的 `compute` 函数计算 `torch.relu(x + bias) * bias`。输入有 7 行，共用一个长度为 65 的偏置向量。
+
+调用 `torch.compile` 时，`backend="tilelang"` 指定编译后端，`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状。启用 `debug=True` 后，后端会保存编译报告并在满足条件时[对比原生 PyTorch 与编译方案的耗时](02_usage.md#diagnostics)。
+
+**看到「数值校验通过」和 `torch.Size([7, 65])` 后，打开终端打印的 `index.html`。** 保留这份报告，下一篇会用它检查融合。`graphs.html` 用于搜索多份报告。
 
 输出正确却找不到报告时，请检查当前目录的写入权限。如果出现 `InvalidBackend` 或设备错误，按下方对应步骤排查。
 
@@ -146,7 +131,7 @@ python -m pip install --no-deps "$wheel_dir"/torch_tilelang-*.whl
 <details>
 <summary>开发验证命令</summary>
 
-从仓库根目录运行。用 pytest 验证[算子与子图](../examples/ascend/operators/)和[整网推理](../examples/ascend/end_to_end/)时，两类示例共用 `--device`、`--dtype` 和 `--seed`。测试依赖需单独安装。部分单元测试和源码生成测试需要启用 Ascend 的 TileLang。检查 pytest 的收集数、通过数和跳过原因。
+从仓库根目录运行。测试依赖需单独安装。部分单元测试和源码生成测试需要启用 Ascend 的 TileLang。检查 pytest 的收集数、通过数和跳过原因。
 
 ```bash
 python -m pip install 'pytest>=8' ruff
@@ -156,9 +141,9 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/unit -q -ra
 python -m pytest tests/ascend -q -ra -m "not ascend and not pto"
 python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 
-# 真机示例，分别验证 AscendC 和 PTO
-TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m "not pto" --device npu:0
-python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
+# 用 AscendC 验收全部示例，再用 PTO 运行首次编译示例
+python scripts/verify_npu.py --stage examples
+TILELANG_DEFAULT_TARGET=pto python examples/ascend/operators/quickstart.py
 
 # 检查两种目标下的实际内核、分区与执行报告
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
@@ -166,7 +151,7 @@ python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_as
 
 `python scripts/verify_npu.py --stage regression` 运行 AscendC 回归。改为 `--stage all` 会一并运行示例、[长时间稳定性测试](../scripts/npu_soak.py)和[分块与融合基准](benchmarks.md#schedules)。只跑基准可选 `--stage benchmarks` 或 `--stage pto-benchmarks`，需要 `npu-smi` 确认设备状态。PTO 独立验收使用 `--stage pto`，因为 `--stage all --include-pto` 的总退出码只反映 AscendC 结果。请在普通 Python 模式下运行，避免 `-O` 移除断言。
 
-示例的 `--device` 使用逻辑编号，[验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。自定义报告目录 `--output` 应在源码目录外。
+[验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。自定义报告目录 `--output` 应在源码目录外。
 
 </details>
 

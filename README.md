@@ -35,7 +35,7 @@
 | 想了解什么 | 从这里查 |
 | --- | --- |
 | 如何配置环境和编译目标 | [工具链检查](docs/01_install.md#toolchain) · [后端选项](docs/02_usage.md#options) |
-| 如何对比整网推理效果 | [运行分类示例](docs/02_usage.md#end-to-end) · [示例源码](examples/ascend/end_to_end/test_torch_compile_classification.py) |
+| 有哪些可直接运行的示例 | [首次编译](examples/ascend/operators/quickstart.py) · [混合分区](examples/ascend/operators/partition.py) · [整网分类](examples/ascend/end_to_end/classification.py) |
 | 哪些输入和算子可以编译 | [输入范围](docs/02_usage.md#scope) · [算子支持表](docs/operators.md#operators) |
 | 如何从内核追到 PyTorch 代码 | [读编译报告](docs/02_usage.md#diagnostics) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
 | 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [历史实验结论](docs/benchmarks.md#findings) |
