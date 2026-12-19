@@ -146,6 +146,8 @@ print(mod["main"].script())
 
 点击第 1 次启动旁的「完整 TIR 文件」（`launch-001.tir.txt`）。这里保存的是**最终选中的内核**。如果融合成功，看到的是包含三步计算的函数。保留基线时，看到的是加法函数。
 
+要追踪生成过程，依次查看「融合前完整 IR」（`baseline.ir.txt`）、「调度前 IR」（`selected.ir.txt`）、调度后 TIR 和同一次启动的「设备源码文件」。报告直接从选中的编译产物读取 AscendC（`.asc`）或 PTO（`.py`）源码。读取失败时，页面会显示原因，已有的 IR 仍可查看。
+
 两者处理的输出都有 `7 × 65 = 455` 个元素。按当前[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)，一个 1024 元素的块就能覆盖输出。末维 65 不适合四路向量访存，128 个线程按标量处理。搜索 `threadIdx.x` 可以核对线程数，搜索 `455` 可以看到防止越界的条件。
 
 调度后，[编译适配层](../src/torch_tilelang/compat/tilelang.py) 调用 `tilelang.compile(func, target=config.target, out_idx=[])`。输出缓冲区由 PyTorch 分配。内核名中的 8 位 ID 来自编译目标和调度后的 TIR，便于在[诊断报告](02_usage.md#diagnostics)与性能工具之间查找同一内核。
@@ -208,7 +210,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 ## 5. 怎样判定候选更快
 
-报告顶部的加速比是两个耗时中位数的比值。选方案时还要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。
+分区选优要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。报告顶部的[整图性能对比](02_usage.md#diagnostics)在选优完成后单独采集，结果只用于诊断。
 
 | 比较 | [采用候选的条件](../src/torch_tilelang/fusion.py) |
 | --- | --- |

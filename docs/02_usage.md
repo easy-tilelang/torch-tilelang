@@ -10,11 +10,18 @@
 
 | 在报告里找 | 如何判断 |
 | --- | --- |
-| 设备计算耗时 | 看 `tilelang_partition_0` 这一行。基线有 3 个内核，「最终 Kernel 数」为 1 表示融合成功，仍为 3 表示分开执行。 |
-| 执行计划 | 看「规格 1」下面的启动列表。融合时，`add`、`relu` 和 `mul` 都列在第 1 次启动的「FX 来源 / 模块」中。 |
+| 分区融合 | 看 `tilelang_partition_0` 这一行。基线启动 3 次，「最终启动数」为 1 表示融合成功，仍为 3 表示分开执行。 |
+| 执行计划 | 点击融合组或查看「规格 1」下的「算子融合」。融合时，`add`、`relu` 和 `mul` 都列在第 1 次启动的「FX 来源 / 算子 / 模块」中。可在同一行查看调度后 TIR 和设备源码。 |
 | 候选与调优记录 | 如果没有融合，查看「结果与原因」，区分构建失败、校验未通过、计时不可用或收益不足。 |
 
-**加速比是怎么算的？** 报告以最初的 TileLang 方案为基线。每个方案先累加分区内 NPU 计算内核的耗时，再取各轮的中位数。加速比等于基线耗时除以最终方案耗时。这个比值不能说明相对原生 PyTorch 的加速幅度，也不包含编译或主机调度时间。若显示「未测量」，仍可从启动列表确认是否融合。
+**两处加速比的基线不同。** 两者都比较 NPU 计算内核的累计耗时，排除编译时间和主机提交间隙。加速比大于 1 表示最终方案更快。
+
+- **FX 图诊断实测**用原生 PyTorch（Eager）的耗时中位数除以最终 TileLang 方案的耗时中位数。两种实现使用同一批输入，各预热 10 次，交替测量 7 轮，每轮各执行 64 次，取每轮单次平均耗时的中位数。「算子耗时」按启动顺序列出内核，同名内核分别统计，融合内核只计一次。
+- **编译阶段设备计算耗时**用融合前的 TileLang 基线与该分区的最终方案比较。开启 [`compare_native`](#options) 后，最终方案也可能是原生 Torch。若显示「未测量」，仍可从启动列表确认是否融合。
+
+只有一个通过校验且可安全重放的 TileLang 分区覆盖整张 FX 图时，才进行整图对比。遇到分区外调用、多个分区、回退、选中原生 Torch、零内核计划、动态索引检查或自定义分派时，报告会说明跳过原因。采集不可用或内核序列无法核对时，也会保留已生成的编译产物。
+
+点击「运行日志」可搜索编译事件、选优原因和计时摘要，文本保存在同目录的 `run.log`。`report.json` 的 `run.timings` 保存整图及逐次启动的样本，`device_summary` 汇总分区耗时，各分区的原始样本保存在 `versions[].device` 中。
 
 <details>
 <summary>从性能分析工具里的内核名反查 FX 节点和代码</summary>
@@ -67,6 +74,25 @@ with torch.inference_mode():
 
 再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请额外检查[两类已知数值差异](04_roadmap.md#known-limits)。
 
+<a id="end-to-end"></a>
+
+### 运行整网分类示例
+
+在仓库根目录运行[分类脚本](../examples/ascend/end_to_end/test_torch_compile_classification.py)。脚本用固定随机种子生成数据，在 CPU 上训练三层全连接网络，再在 NPU 上做 FP32 推理。无需下载数据或安装 pytest。
+
+```bash
+python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=tilelang --debug
+```
+
+先看终端的准确率、最大绝对误差和 1,024 条样本中与 Eager 预测一致的条数。再看内核启动次数和加速比，打开终端打印的 `index.html` [核对融合效果](#diagnostics)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
+
+| 命令行参数 | 行为 |
+| --- | --- |
+| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager，显示准确率。 |
+| `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。用相同权重和输入对照 Eager 校验输出。 |
+| `--debug` 或 `--debug=./reports` | 使用 TileLang 时启用性能对比、日志和报告。其他后端保留原执行方式并提示跳过诊断。 |
+| `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
+
 <a id="options"></a>
 
 ## 4. 按需设置后端选项
@@ -76,7 +102,7 @@ with torch.inference_mode():
 | 后端选项 | 默认值 | 何时设置 |
 | --- | --- | --- |
 | `target` | 读取 `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | 显式传 `"ascendc"` 或 `"pto"` 可覆盖环境设置。先检查[对应工具链](01_install.md#toolchain)。 |
-| `debug` | `False` | `True` 写入 `./torch_tilelang_debug`，也可传入输出目录字符串。 |
+| `debug` | `False` | `True` 开启[整图性能对比与诊断报告](#diagnostics)，默认在 `./torch_tilelang_debug` 下为每次图编译创建单独目录。也可传入输出目录字符串。 |
 | `compare_native` | `False` | 传 `True` 让可安全重复执行的分区与原生 Torch 比较耗时。计时有效且 TileLang 收益不足时采用 Torch。[比较条件](03_compilation.md#native-comparison) |
 
 目标不可用、基线编译或校验失败、设备执行异常都会直接报错。可选的优化方案若构建失败、校验不符或收益不足，后端会保留已验证的方案。遇到 `No Ascend graph schedule applies` 时，用 `debug=True` 重新运行，在报告中找到「构建失败」的方案。如果有「失败方案 IR」链接，打开它可查看未能调度的函数。

@@ -1,7 +1,7 @@
-"""Check a parameterized 2-D GEMM + bias + ReLU module through torch.compile.
+"""Check last-axis Softmax through the installed torch.compile backend.
 
 Run directly or with pytest; --device, --dtype and --seed are optional:
-    python examples/ascend/test_torch_compile_gemm_bias_relu.py
+    python examples/ascend/operators/test_torch_compile_softmax.py
 """
 
 import sys
@@ -10,23 +10,12 @@ import pytest
 import torch
 
 
-pytestmark = pytest.mark.ascend
-SUPPORTED_DTYPES = ("float16", "bfloat16")
+SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
 
 
-class GemmBiasRelu(torch.nn.Module):
-    def __init__(self, inner, width):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(inner, width) * 0.125)
-        self.bias = torch.nn.Parameter(torch.randn(width) * 0.125)
-
-    def forward(self, x):
-        return torch.relu(x @ self.weight + self.bias)
-
-
-def test_torch_compile_gemm_bias_relu(device, dtype, seed):
+def test_torch_compile_softmax(device, dtype, seed):
     torch.manual_seed(seed)
-    model = GemmBiasRelu(64, 64).eval().to(device=device, dtype=dtype)
+    model = torch.nn.Softmax(dim=-1).eval().to(device=device, dtype=dtype)
     compiled = torch.compile(
         model,
         backend="tilelang",
@@ -36,11 +25,12 @@ def test_torch_compile_gemm_bias_relu(device, dtype, seed):
     rtol, atol = {
         torch.float16: (1e-2, 1e-2),
         torch.bfloat16: (2e-2, 2e-2),
+        torch.float32: (1e-4, 1e-4),
     }[dtype]
     inputs = [
-        torch.randn(32, 64, device=device, dtype=dtype) * 0.125,
-        torch.zeros(32, 64, device=device, dtype=dtype),
-        torch.randn(32, 64, device=device, dtype=dtype) * 2,
+        torch.randn(7, 128, device=device, dtype=dtype) * 0.125,
+        torch.zeros(7, 128, device=device, dtype=dtype),
+        torch.randn(7, 128, device=device, dtype=dtype) * 2,
     ]
     previous = []
     with torch.no_grad():

@@ -10,6 +10,8 @@ from typing import NamedTuple
 from ..errors import MeasurementUnavailableError
 
 logger = logging.getLogger(__name__)
+WARMUP_CALLS = 10
+CALLS_PER_ROUND = 64
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
 
@@ -267,7 +269,7 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None,
     with _capture_lock, torch.npu.device(device):
         if profiling_active():
             raise _MonitorBusy("another profiler is active")
-        for _ in range(10):
+        for _ in range(WARMUP_CALLS):
             for runner in runners:
                 runner(*inputs)
         torch.npu.synchronize()
@@ -276,7 +278,7 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None,
         groups = 4 if accept_short is None else 8
         batch_size = 8
         if raw:
-            groups, batch_size = 1, 64
+            groups, batch_size = 1, CALLS_PER_ROUND
         try:
             if accept_short is not None:
                 pilot = collect(_measure_mspti, repeats, 16)

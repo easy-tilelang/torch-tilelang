@@ -22,7 +22,7 @@ python -m pip install --no-deps -e .
 
 ## 2. 运行示例并生成报告
 
-在同一终端运行下面的命令。输入有 7 行，每行共用一个长度为 65 的偏置向量。`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状，`debug=True` 让后端保存编译报告。
+在同一终端运行下面的命令。输入有 7 行，每行共用一个长度为 65 的偏置向量。`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状，`debug=True` 让后端保存编译报告并在满足条件时[对比原生 PyTorch 与编译方案的耗时](02_usage.md#diagnostics)。
 
 ```bash
 python - <<'PY'
@@ -146,7 +146,7 @@ python -m pip install --no-deps "$wheel_dir"/torch_tilelang-*.whl
 <details>
 <summary>开发验证命令</summary>
 
-从仓库根目录运行。[真机示例](../examples/ascend/test_torch_compile.py)覆盖多种精度和后端选项。测试依赖需单独安装。部分单元测试和源码生成测试需要启用 Ascend 的 TileLang。检查 pytest 的收集数、通过数和跳过原因。
+从仓库根目录运行。用 pytest 验证[算子与子图](../examples/ascend/operators/)和[整网推理](../examples/ascend/end_to_end/)时，两类示例共用 `--device`、`--dtype` 和 `--seed`。测试依赖需单独安装。部分单元测试和源码生成测试需要启用 Ascend 的 TileLang。检查 pytest 的收集数、通过数和跳过原因。
 
 ```bash
 python -m pip install 'pytest>=8' ruff
@@ -157,8 +157,8 @@ python -m pytest tests/ascend -q -ra -m "not ascend and not pto"
 python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 
 # 真机示例，分别验证 AscendC 和 PTO
-TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/test_torch_compile.py -m "not pto" --device npu:0
-python -m pytest -q -ra examples/ascend/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
+TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m "not pto" --device npu:0
+python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
 
 # 检查两种目标下的实际内核、分区与执行报告
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels

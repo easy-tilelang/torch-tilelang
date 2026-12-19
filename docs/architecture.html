@@ -954,7 +954,7 @@
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 499,
+    "start": 501,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -971,7 +971,7 @@
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 359,
+    "start": 361,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -1174,8 +1174,9 @@
       "    \"\"\"Options for torch.compile(backend=\"tilelang\") and make_backend.",
       "",
       "    The target defaults to TILELANG_DEFAULT_TARGET or AscendC on dav-3510.",
-      "    Set debug to True or an output directory to save an offline report.",
-      "    Set compare_native=True to time eligible partitions against native Torch.",
+      "    Set debug to True or an output directory to save logs and an offline",
+      "    report, including an eager comparison for eligible single-partition graphs.",
+      "    Set compare_native=True to include native Torch in partition selection.",
       "    \"\"\"",
       "",
       "    target: str = field(default_factory=lambda: os.environ.get(\"TILELANG_DEFAULT_TARGET\", DEFAULT_ASCEND_TARGET))",
@@ -1253,7 +1254,7 @@
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
     "symbol": "capture_kernel_plans",
-    "start": 249,
+    "start": 251,
     "lines": [
       "def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None, raw=False) -> KernelCapture:",
       "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
@@ -1276,7 +1277,7 @@
       "    with _capture_lock, torch.npu.device(device):",
       "        if profiling_active():",
       "            raise _MonitorBusy(\"another profiler is active\")",
-      "        for _ in range(10):",
+      "        for _ in range(WARMUP_CALLS):",
       "            for runner in runners:",
       "                runner(*inputs)",
       "        torch.npu.synchronize()",
@@ -1285,7 +1286,7 @@
       "        groups = 4 if accept_short is None else 8",
       "        batch_size = 8",
       "        if raw:",
-      "            groups, batch_size = 1, 64",
+      "            groups, batch_size = 1, CALLS_PER_ROUND",
       "        try:",
       "            if accept_short is not None:",
       "                pilot = collect(_measure_mspti, repeats, 16)",
