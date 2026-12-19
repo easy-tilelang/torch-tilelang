@@ -81,7 +81,7 @@ def test_plain_fx_native_index_cast_keeps_gather(target):
 def test_plain_fx_native_signatures_keep_compiled_consumer(target, fn, native, consumer):
     gm = torch.fx.symbolic_trace(fn)
     x = torch.linspace(-3, 3, 24, device="npu").view(4, 6)
-    run = make_backend(GraphConfig(target=target, compare_native=False))(gm, (x,))
+    run = make_backend(GraphConfig(target=target))(gm, (x,))
     for value in (x, -x):
         torch.testing.assert_close(run(value), fn(value), check_stride=True)
     assert [n.target.removesuffix(".default").rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == native
@@ -95,7 +95,7 @@ def test_plain_fx_native_signatures_keep_compiled_consumer(target, fn, native, c
 def test_plain_fx_native_cast_input_rechecks_consumer(target):
     gm = torch.fx.symbolic_trace(lambda x, option: x.to(option, copy=True).sum(0).relu())
     x = torch.arange(-12, 12, device="npu", dtype=torch.float32).reshape(4, 6)
-    run = make_backend(GraphConfig(target=target, compare_native=False))(gm, (x, x.device))
+    run = make_backend(GraphConfig(target=target))(gm, (x, x.device))
     for option in (x.device, torch.float16, torch.float32):
         torch.testing.assert_close(run(x, option), gm(x, option))
     assert [n.target for n in run.graph_report.native_nodes] == ["to", "sum"]
@@ -121,7 +121,7 @@ def test_plain_fx_softmax_uses_tensor_dtype_in_compiled_partition(target):
     gm = torch.fx.symbolic_trace(lambda x, y: x.softmax(-1, dtype=y.dtype).relu())
     x = torch.linspace(-2, 2, 28, device="npu").reshape(4, 7)
     y = torch.ones(1, device="npu", dtype=torch.float16)
-    run = make_backend(GraphConfig(target=target, compare_native=False))(gm, (x, y))
+    run = make_backend(GraphConfig(target=target))(gm, (x, y))
     for value, other in ((x, y), (-x, y.float()), (x, y)):
         torch.testing.assert_close(run(value, other), gm(value, other), rtol=1e-3, atol=1e-5)
     part, = run.graph_report.partitions
@@ -175,7 +175,7 @@ def test_dynamo_keyword_matrix_and_softmax_operands(target):
 def test_plain_fx_positional_device_preserves_copy(target):
     gm = torch.fx.symbolic_trace(lambda x: x.relu().to("cpu", dtype=torch.float16))
     x = torch.randn(3, 4, device="npu")
-    run = make_backend(GraphConfig(target=target, compare_native=False))(gm, (x,))
+    run = make_backend(GraphConfig(target=target))(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     native, = run.graph_report.native_nodes
     part, = run.graph_report.partitions
@@ -188,7 +188,7 @@ def test_plain_fx_zero_kernel_plan_preserves_view_and_index_guards(target):
     gm = torch.fx.symbolic_trace(lambda x, t, i, j: x.reshape(-1).to(t[:, i, j].dtype))
     x, t = torch.randn(3, 4, device="npu"), torch.randn(2, 3, 4, device="npu")
     i, j = torch.tensor([0, 1], device="npu"), torch.tensor([1, 2], device="npu")
-    run = make_backend(GraphConfig(target=target))(gm, (x, t, i, j))
+    run = make_backend(GraphConfig(target=target, compare_native=True))(gm, (x, t, i, j))
     view = run(x, t, i, j)
     torch.testing.assert_close(view, gm(x, t, i, j), check_stride=True)
     assert view.data_ptr() == x.data_ptr()
@@ -219,7 +219,7 @@ def test_plain_fx_view_layout_is_checked_by_each_consumer(target, select, compil
 
     x = torch.randn(12, 32, dtype=torch.bfloat16, device="npu")
     bias = torch.randn(select(x).shape[-1], dtype=x.dtype, device=x.device)
-    run = make_backend(GraphConfig(target=target, compare_native=False))(torch.fx.symbolic_trace(activate), (x, bias))
+    run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(activate), (x, bias))
     for value in (x, -x):
         torch.testing.assert_close(run(value, bias), activate(value, bias), check_stride=True)
     part, = run.graph_report.partitions
@@ -269,7 +269,7 @@ def test_plain_fx_autocast_respects_softmax_precision(target, dim, dtype, compil
     x = torch.randn(6, 32, dtype=torch.bfloat16, device="npu")
     bias = torch.randn(32, device=x.device, dtype=dtype or torch.float32)
     with torch.autocast("npu", dtype=torch.bfloat16):
-        run = make_backend(GraphConfig(target=target, compare_native=False))(torch.fx.symbolic_trace(activate), (x, bias))
+        run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(activate), (x, bias))
         for value in (x, -x):
             torch.testing.assert_close(run(value, bias), activate(value, bias), check_stride=True)
     part, = run.graph_report.partitions
@@ -286,7 +286,7 @@ def test_plain_fx_autocast_matrix_result_keeps_compiled_activation(target, shape
 
     x, w, b = (torch.randn(size, device="npu") for size in (shape, (32, 16), (32,)))
     with torch.autocast("npu", dtype=torch.bfloat16):
-        run = make_backend(GraphConfig(target=target, compare_native=False))(torch.fx.symbolic_trace(project), (x, w, b))
+        run = make_backend(GraphConfig(target=target))(torch.fx.symbolic_trace(project), (x, w, b))
         for value in (x, -x):
             torch.testing.assert_close(run(value, w, b), project(value, w, b), check_stride=True)
     part, = run.graph_report.partitions
@@ -303,7 +303,7 @@ def test_plain_fx_conversion_preserves_other_known_constraints(fn, native):
     x = torch.randn(12, 32, device="npu")
     if x.double().dtype != torch.float32 or x.to(device=x.device, dtype=torch.float64).dtype != torch.float64:
         pytest.skip("Requires distinct NPU dtype-only and explicit-device FP64 behavior")
-    run = make_backend(GraphConfig(compare_native=False))(torch.fx.symbolic_trace(fn), (x,))
+    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
     for value in (x, -x):
         torch.testing.assert_close(run(value), fn(value), rtol=0, atol=0, check_stride=True)
     assert [n.target.rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == native

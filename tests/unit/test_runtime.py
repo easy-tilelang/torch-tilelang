@@ -1884,7 +1884,8 @@ def _assert_ordered_calls(report, count, num_partitions=2):
 def test_public_options_keep_scheduling_internal():
     from dataclasses import fields
     assert [f.name for f in fields(GraphConfig)] == ["target", "debug", "compare_native"]
-    assert GraphConfig().compare_native is True
+    assert GraphConfig().compare_native is False
+    assert GraphConfig(compare_native=True).compare_native is True
     assert GraphConfig().debug is False
     with pytest.raises(TypeError, match="fusion"):
         GraphConfig(fusion="profile")

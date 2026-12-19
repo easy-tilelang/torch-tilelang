@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 import tilelang.testing
-from torch_tilelang import make_backend
+from torch_tilelang import GraphConfig, make_backend
 
 
 def _chain(x):
@@ -42,7 +42,7 @@ def test_warm_partition_outputs_and_selection(fn, shapes, dtype):
     reports = []
 
     def capture(gm, inputs):
-        run = make_backend()(gm, inputs)
+        run = make_backend(GraphConfig(compare_native=True))(gm, inputs)
         reports.append(run.graph_report)
         return run
 
@@ -85,7 +85,7 @@ def test_partition_plan_reuse_and_eviction(monkeypatch, layout):
         examples = [(torch.randn(57 + i, 256, dtype=torch.bfloat16, device="npu"),) for i in range(hot_count + 1)]
         fn = F.gelu
     gm = torch.fx.symbolic_trace((lambda x, y: fn(x, y)) if layout else (lambda x: fn(x)))
-    run = make_backend()(gm, examples[0])
+    run = make_backend(GraphConfig(compare_native=True))(gm, examples[0])
 
     def check(order, misses):
         calls.clear()

@@ -219,8 +219,9 @@
           </div>
           <div>
             <dt>结果校验与实测融合</dt>
-            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。基线和普通融合图可按内核组合<a href="ascend-walkthrough.zh.md#453-调度">逐元素调度</a>，独立的 FX 改写按各自的规则匹配。候选通过校验后，再按分区的设备内核累计耗时交替比较三轮，收益达到阈值才可替换当前方案。默认还将选出的方案与<a href="ascend-walkthrough.zh.md#native-comparison">同一分区的 Torch 实现比较</a>，单内核的主备调度可与原生同时比较。取得可靠样本后，只有 TileLang 相对 Torch 达到收益阈值才使用编译方案。纯内核评测可设 <code>compare_native=False</code>。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a></dd>
+            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。基线和普通融合图可按内核组合<a href="ascend-walkthrough.zh.md#453-调度">逐元素调度</a>，独立的 FX 改写按各自的规则匹配。默认只在通过校验的 TileLang 方案之间交替比较三轮，分区的设备内核累计耗时降幅达到阈值才替换当前方案。</dd>
+            <dd><code>compare_native</code> 默认为 <code>False</code>。传入 <code>options={"compare_native": True}</code> 后，后端还会对可安全重放的分区<a href="ascend-walkthrough.zh.md#native-comparison">比较 TileLang 和原生 Torch 的耗时</a>。计时有效且 TileLang 未达到收益阈值时，分区使用原生 Torch。</dd>
+            <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a><a href="../tests/ascend/test_native_selection.py">原生比较测试</a></dd>
           </div>
           <div>
             <dt>内核编译与缓存复用</dt>

@@ -38,7 +38,7 @@ _CACHE_PROBE = textwrap.dedent(
         JITKernel._compile_and_create_adapter = forbid_compile
 
     reports = []
-    backend = make_backend(GraphConfig(target='pto', compare_native=False))
+    backend = make_backend(GraphConfig(target='pto'))
 
     def capture(gm, inputs):
         runner = backend(gm, inputs)

@@ -108,8 +108,9 @@ def model(x, bias):
 | 输入 `bias` | `[65]`，NPU，与 `x` 同 dtype |
 | 编译调用 | `torch.compile(model, backend="tilelang", fullgraph=True, options=...)` |
 | 选项 default | `{}` |
+| 选项 compare-native | `{"compare_native": True}`，开启[原生比较](#native-comparison) |
 | 选项 pto | `{"target": "pto"}`，带 `pytest.mark.pto` |
-| 用例数量 | 2 选项 × 3 dtype = 6 |
+| 用例数量 | 3 组选项 × 3 dtype = 9 |
 | 断言 | `torch.testing.assert_close(compiled(x, bias), model(x, bias))` |
 
 `fullgraph=True` 要求 Dynamo 完整捕获这个函数。后端仍可按原顺序保留由 Torch 执行的节点。
@@ -125,7 +126,7 @@ def model(x, bias):
 | 1 | pytest 创建输入并构造 `torch.compile` 包装函数 | [示例与 fixtures](../examples/ascend/conftest.py) |
 | 2 | 首次调用包装函数时，Dynamo 捕获 FX 图，把图、示例输入及选项交给后端。TileLang 根据目标自动选择执行适配器 | [make_backend](../src/torch_tilelang/backend.py) |
 | 3 | 后端在 FX 图中划出分区，返回带 `graph_report` 的可调用对象 | [分区与报告](../src/torch_tilelang/backend.py) |
-| 4 | 分区首次收到实际输入时，转换 FX、调度并编译内核，校验后评估融合及原生方案 | [_CompiledPartition](../src/torch_tilelang/backend.py) |
+| 4 | 分区首次收到实际输入时，转换 FX、调度并编译内核，校验后评估调度和融合候选。开启原生比较后再评估 Torch 方案 | [_CompiledPartition](../src/torch_tilelang/backend.py) |
 | 5 | 按签名复用选中的执行方案，在当前 NPU 流上计算并返回 Torch 张量 | [TorchGraphRunner](../src/torch_tilelang/runtime.py) |
 | 6 | 示例用 `torch.testing.assert_close` 比较编译版与 eager 结果 | [test_torch_compile](../examples/ascend/test_torch_compile.py) |
 
@@ -157,7 +158,7 @@ Dynamo 通过 `options` 传递后端参数。直接用 `make_backend(GraphConfig
 | --- | --- | --- |
 | `target` | `TILELANG_DEFAULT_TARGET` 或 `{"kind":"ascend","mcpu":"dav-3510"}` | 编译目标，可用 `"ascendc"` 或 `"pto"` 选择后端 |
 | `debug` | `False` | `True` 启用[离线报告](#一键查看编译诊断)，也可指定目录字符串 |
-| `compare_native` | `True` | [按分区实测 Torch 与 TileLang](#native-comparison)。仅评测编译内核时可设为 `False` |
+| `compare_native` | `False` | 设为 `True` 时，[按分区比较 Torch 与 TileLang 的耗时](#native-comparison)并选择执行方案 |
 
 #### 4.3.3 backend context 解析
 
@@ -251,7 +252,7 @@ print([(p.kernel_count, p.compiled_calls, p.native_calls, p.fallback_calls) for 
 print([(p.target_backend, p.execution_backend) for p in report.partitions])
 ```
 
-本例应看到一个 `sin` 原生节点，以及两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核。一次图调用后，两个分区均有 `compiled_calls + native_calls == 1`、`fallback_calls == 0`。`kernel_count` 只统计选中方案每次执行的启动次数，首次选优可能编译更多候选内核。最后一行显示编译目标和最终执行后端，实测选中 Torch 时后端为 `"torch"`。切换到 `target="pto"` 后可用同一段代码核对执行情况。
+本例应看到一个 `sin` 原生节点，以及两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核。一次图调用后，两个分区均有 `compiled_calls == 1`、`native_calls == 0`、`fallback_calls == 0`。分区外的 `sin` 不计入分区调用次数。`kernel_count` 只统计选中方案每次执行的启动次数，首次选优可能编译更多候选内核。最后一行显示编译目标和最终执行后端。切换到 `target="pto"` 后可用同一段代码核对执行情况。
 
 直接向 `make_backend` 提供已有 FX 图时，运行器在执行前核对图引用的属性、子模块、已折入图中的选项和前向 hook。原位更新 buffer 的值时仍可复用计划。替换根模块的 buffer、修改 ReLU 的 `inplace` 或新加局部 hook 时，执行当前原图并在报告中记录原因。还原这些状态后可以继续复用。要按新状态编译或更改 FX 图结构，需重新构造运行器。[状态回归测试](../tests/unit/test_fx_state.py)
 
@@ -468,15 +469,15 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 <a id="native-comparison"></a>
 
-**与原生分区比较。** 默认开启 `compare_native`。后端在相同输入上交替测量选出的 TileLang 方案与原始 Torch 分区。可安全重放的单内核基线若没有被其他改写替换，其主备调度与 Torch 在同一次采集中比较，省去独立的调度采样。零内核计划、含动态索引检查的计划、非标准张量和自定义分派输入跳过原生比较。
+**与原生分区比较。** `compare_native` 默认为 `False`。此时后端只比较 TileLang 调度和融合方案的耗时，仍用 Torch 校验结果。超出编译支持范围的分区仍会回退到 Torch。
+
+要让原生 Torch 也参与选优，可在编译时传入 `options={"compare_native": True}`，或使用 `make_backend(GraphConfig(compare_native=True))`。开启后，后端在相同输入上交替测量选出的 TileLang 方案与原始 Torch 分区。可安全重放的单内核基线若没有被其他改写替换，其主备调度与 Torch 在同一次采集中比较，省去独立的调度采样。零内核计划、含动态索引检查的计划、非标准张量和自定义分派输入跳过原生比较。
 
 Torch 函数和模块可能间接调用用户代码。自定义张量子类（含主机索引）、自定义分派模式或普通 Tensor 和 Parameter 上相关的内置方法覆盖会使分区绕过普通计划，只执行一次原始分区并计为回退。普通附加元数据和内置默认设备上下文不影响复用。存在视图方法覆盖时跳过原生测速。
 
 原生回退时，框架沿 FX 图追溯表、索引和偏移，按分区选择检查时机。分区内没有张量子类或自定义分派模式，且所有索引操作都不依赖被覆盖的 `view` 或 `reshape` 时，框架在执行用户方法前检查范围。只用于指定目标类型的视图不影响这项提前检查。
 
 其他情况下，整个分区按原始调用顺序执行。Torch 每次读取前，框架按当前表的尺寸检查实际使用的普通索引和偏移。例如自定义视图把三行的表扩到四行后，行号 `3` 合法。若缩到两行，行号 `2` 就会越界。同一分区内有多次读取时，排在越界读取之前的用户方法可能已经执行。若访问仍由包装张量自己的分派接管，框架不直接读取包装对象的存储。[分派回归](../tests/ascend/test_native_replay.py) · [索引测试](../tests/unit/test_native_guards.py)
-
-用 `options={"compare_native": False}` 可单独验证编译路径，数值检查、融合选择及不支持时的回退仍然生效。
 
 `PartitionReport.fusion_decision` 记录 TileLang 内部选择。`backend_decision` 以 Torch 为基线，候选为胜出的 TileLang 方案。未参与比较时该字段为 `None`。有有效样本时，`accepted=True` 表示 TileLang 达到收益阈值，否则使用原始 Torch 分区。计时不可用时保留已校验的 TileLang 方案，原因见 `reason`。选择 Torch 后按分区签名复用，`compiled=False`、`execution_backend="torch"`，调用计入 `native_calls`。`compiled_calls` 统计执行 TileLang 计划的次数，`fallback_calls` 专门统计不满足编译条件的回退。预热与计时调用不进入上述计数。[执行回归](../tests/ascend/test_native_selection.py)
 
@@ -488,12 +489,12 @@ Torch 函数和模块可能间接调用用户代码。自定义张量子类（�
 | --- | --- | --- |
 | 常规调度、融合、FX 改写和水平调优搜索 | 4 批 × 8 次 | 直接分批采集 |
 | 多内核混合调度预选 | 16 次 | 只用于提出混合方案，最终按整图实测决定 |
-| 与原生 Torch 比较 | 先 16 次，必要时另采 8 批 × 8 次 | 同一方案每轮相对其余各方案的耗时降幅均超过 7% |
+| 与原生 Torch 比较（仅在开启时） | 先 16 次，必要时另采 8 批 × 8 次 | 同一方案每轮相对其余各方案的耗时降幅均超过 7% |
 | 水平调优缓存命中 | 先 16 次，必要时另采 8 批 × 8 次 | 缓存方案每轮相对其余各方案的耗时降幅均超过 7%，且各方案的轮间极差均不超过各自中位数的 2% |
 
 短采样取每轮均值，未满足提前结束条件时只使用后续分批采集的结果。分批采集每批轮换起始方案，每轮取各批均值的中位数。多内核方案按整份计划的累计耗时排序，各内核取相同的两个中间批次。[预分配回放基准](benchmarks/launches.zh.md) 单独使用 `raw=True`，每轮回放 64 次并取算术平均值。
 
-每轮降幅为 `1 - 候选时间 / 基线时间`。仅调整同一张图的内核调度时，每轮降幅都须超过 2% 的计时噪声范围。所有调度候选与同一个默认方案配对，取通过门槛且中位耗时最低的方案。改变图结构时，降幅中位数须至少为 5%，每轮降幅至少为 3%。最终选优以同一轮的原生 Torch 耗时为基线。若三轮降幅的算术平均值至少为 3%，且每轮降幅至少为 1%，则选用 TileLang。
+每轮降幅为 `1 - 候选时间 / 基线时间`。仅调整同一张图的内核调度时，每轮降幅都须超过 2% 的计时噪声范围。所有调度候选与同一个默认方案配对，取通过门槛且中位耗时最低的方案。改变图结构时，降幅中位数须至少为 5%，每轮降幅至少为 3%。仅在启用原生比较且取得有效样本时，才以同一轮的原生 Torch 耗时为基线。若三轮降幅的算术平均值至少为 3%，且每轮降幅至少为 1%，则选用 TileLang，否则选用 Torch。
 
 **并发与采集失败。** 框架在预热前检查 Torch 采集状态和已加载的 MSPTI 会话。检测到外部采集时，跳过选优预热和计时，首次准备仍执行正确性校验。若 CANN 缺少 `msptiIsTracingSessionRunning`，则在启动 MSPTI 时检查订阅冲突。
 
@@ -583,7 +584,7 @@ TileLang 自动选择执行适配器，实际选择见[分区报告](#partition-
 | --- | --- |
 | 目标不可用、原始参考无法安全重建、基线编译失败或数值不符 | 抛出异常 |
 | 图中存在前向 hook 或找不到可编译分区 | 执行原图并记录原因 |
-| TileLang 与原生方案的比较有效，但收益未达阈值 | 按签名复用 Torch 分区，记录 `backend_decision`，不计入回退 |
+| 开启原生比较后，计时有效但 TileLang 收益未达阈值 | 按签名复用 Torch 分区，记录 `backend_decision`，不计入回退 |
 | 计划中的原生节点 | 在原位置执行，编译其前后可支持的连续区域 |
 | 分区的实际输入、导入或运行模式超出支持范围 | 仅该分区执行原始 FX，记录拒绝原因 |
 | 融合候选构建失败、校验不符、计时不可用或未达阈值 | 保留已经验证的 TileLang 方案，记录决策 |
@@ -597,7 +598,7 @@ TileLang 自动选择执行适配器，实际选择见[分区报告](#partition-
 | --- | --- |
 | 分区数 | 1 |
 | 基线 Relax `call_tir` 数 | 3（add、relu、mul） |
-| 最终 `kernel_count` | 选中融合方案时为 1，保留基线或选中原生方案时为 3 |
+| 最终 `kernel_count` | 选中融合方案时为 1，保留基线时为 3。开启原生比较并选中 Torch 时为 3 |
 | 元素总数 | 7 × 65 = 455 |
 | tiling | `tile_size=1024`，`num_tiles=1` |
 | grid | 1 个任务组 |
@@ -625,10 +626,10 @@ python -m pip install --no-deps -e .
 ### 运行
 
 ```bash
-# 主示例的全部六种组合，default 组使用 AscendC，pto 组显式指定 PTO
+# 主示例的全部九种组合，default 和 compare-native 组使用 AscendC，pto 组显式指定 PTO
 TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/test_torch_compile.py
 
-# 指定 AscendC，运行 default 参数组
+# 指定 AscendC，运行 default 和 compare-native 参数组
 TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/test_torch_compile.py -m "not pto"
 
 # 指定设备/dtype/seed

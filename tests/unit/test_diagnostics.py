@@ -50,6 +50,7 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
         torch.testing.assert_close(run(x), gm(x))
     root, data = _load(run)
     assert data["config"]["target"]
+    assert data["config"]["compare_native"] is False
     assert data["device_summary"]["total"] is None
     assert all("unavailable" in row["reason"] for row in data["device_summary"]["partitions"].values())
     assert "execution_backend" not in data["config"]
@@ -279,10 +280,11 @@ def test_native_launches_keep_order_and_partition_scope(tmp_path, monkeypatch, c
     x = torch.randn(8)
     FakeTensorProp(gm).propagate(x)
     next(n for n in gm.graph.nodes if n.name == "relu").meta["nn_module_stack"] = {"root": ("block", "Activation")}
-    cfg = GraphConfig(debug=str(tmp_path))
+    cfg = GraphConfig(debug=str(tmp_path), compare_native=True)
     run = _cpu_backend(monkeypatch, config=cfg, compiler=_compiler)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     path, data = _load(run)
+    assert data["config"]["compare_native"] is True
     native, compiled = run.graph_report.partitions
     assert native.native_calls == compiled.compiled_calls == 1
     version, = data["partitions"][native.name]["versions"]

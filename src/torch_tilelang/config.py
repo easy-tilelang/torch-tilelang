@@ -15,12 +15,12 @@ class GraphConfig:
 
     The target defaults to TILELANG_DEFAULT_TARGET or AscendC on dav-3510.
     Set debug to True or an output directory to save an offline report.
-    Disable compare_native for benchmarks that require TileLang execution.
+    Set compare_native=True to time eligible partitions against native Torch.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
     debug: bool | str = field(default=False, compare=False)
-    compare_native: bool = field(default=True, compare=False, kw_only=True)
+    compare_native: bool = field(default=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, str) or not self.target.strip():

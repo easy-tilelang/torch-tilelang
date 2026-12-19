@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from torch.utils._pytree import tree_map_only
 
 import tilelang.testing
-from torch_tilelang import make_backend
+from torch_tilelang import GraphConfig, make_backend
 
 
 @tilelang.testing.requires_ascend
@@ -17,7 +17,7 @@ from torch_tilelang import make_backend
 def test_indirect_method_override_is_never_profiled(fn):
     x = torch.randn(1, 2, 128, device="npu")
     expected = fn(x)
-    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
+    run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(fn), (x,))
     part, = run.graph_report.partitions
     calls = []
 
@@ -151,7 +151,6 @@ def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
 @torch.inference_mode()
 def test_index_bounds_follow_custom_table_view(dynamo, bag):
     from tests.ascend.test_backend import _capture_backend
-    from torch_tilelang import GraphConfig
 
     def read(table, rows, aux):
         if bag:

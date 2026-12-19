@@ -33,7 +33,7 @@ def test_competing_elementwise_schedules_are_validated_before_native(tmp_path, t
         # exact coverage when dividing the work over at most 'cores' groups.
         rows = 4 * next(n for n in range(cores + 1, 2 * cores + 1) if n % 6 == 3)
     x = torch.randn(rows, 256, dtype=torch.bfloat16, device=device)
-    config = GraphConfig(target=target, debug=str(tmp_path))
+    config = GraphConfig(target=target, debug=str(tmp_path), compare_native=True)
     run = make_backend(config)(torch.fx.symbolic_trace(fn), (x,))
     torch.testing.assert_close(run(x), fn(x), rtol=0, atol=0, check_stride=True)
     part, = run.graph_report.partitions
@@ -59,13 +59,14 @@ def test_competing_elementwise_schedules_are_validated_before_native(tmp_path, t
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("fn,expected", [
-    pytest.param(lambda x: F.gelu(x), [(1, 1, None)], id="single"),
+@pytest.mark.parametrize("fn,options,expected", [
+    pytest.param(lambda x: F.gelu(x), {}, [(1, 1)], id="single-default"),
+    pytest.param(lambda x: F.gelu(x), {"compare_native": True}, [(1, 1, None)], id="single-native"),
     # Independent outputs leave the graph unchanged. Only GELU has an alternate
     # schedule, so compare the two plans once before the native comparison.
-    pytest.param(lambda x: (F.gelu(x), x + x), [(2, 2), (2, None)], id="independent"),
+    pytest.param(lambda x: (F.gelu(x), x + x), {"compare_native": True}, [(2, 2), (2, None)], id="independent"),
 ])
-def test_each_schedule_is_measured_once_before_plan_reuse(monkeypatch, fn, expected):
+def test_each_schedule_is_measured_once_before_plan_reuse(monkeypatch, fn, options, expected):
     from torch_tilelang.compat import profiler
 
     device = torch.device("npu:0")
@@ -81,7 +82,7 @@ def test_each_schedule_is_measured_once_before_plan_reuse(monkeypatch, fn, expec
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", observe)
     x = torch.randn(cores + 1, 256, dtype=torch.bfloat16, device=device)
-    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
+    run = make_backend(GraphConfig(**options))(torch.fx.symbolic_trace(fn), (x,))
     for v in (x, -x, x):
         torch.testing.assert_close(run(v), fn(v), rtol=0, atol=0, check_stride=True)
     assert captures == expected

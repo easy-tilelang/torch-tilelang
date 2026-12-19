@@ -1,4 +1,4 @@
-"""Check the default target and an explicit PTO target against PyTorch eager."""
+"""Check default execution, optional native comparison and PTO against PyTorch eager."""
 
 import sys
 
@@ -16,9 +16,12 @@ def model(x, bias):
 
 @pytest.mark.parametrize("options", [
     pytest.param({}, id="default"),
+    pytest.param({"compare_native": True}, id="compare-native"),
     pytest.param({"target": "pto"}, id="pto", marks=pytest.mark.pto),
 ])
 def test_torch_compile(device, dtype, seed, options):
+    # Isolate each dtype and option combination from previous Dynamo traces.
+    torch.compiler.reset()
     torch.manual_seed(seed)
     x = torch.randn(7, 65, device=device, dtype=dtype)
     bias = torch.randn(65, device=device, dtype=dtype)

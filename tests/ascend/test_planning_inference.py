@@ -20,7 +20,7 @@ def test_plain_fx_peer_cast_preserves_compiled_consumer(source, convert, op):
 
     x = torch.linspace(-1, 1, 192, device=source).reshape(6, 32)
     peer = torch.ones(1, device="npu", dtype=torch.float16)
-    run = make_backend(GraphConfig(compare_native=False))(torch.fx.symbolic_trace(activate), (x, peer))
+    run = make_backend()(torch.fx.symbolic_trace(activate), (x, peer))
     for value in (x, -x):
         torch.testing.assert_close(run(value, peer), activate(value, peer), check_stride=True)
     part, = run.graph_report.partitions

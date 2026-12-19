@@ -30,7 +30,7 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", observe)
     x = torch.randn(shape, device="npu")
-    config = GraphConfig(target=target, debug=str(tmp_path))
+    config = GraphConfig(target=target, debug=str(tmp_path), compare_native=True)
     run = make_backend(config)(torch.fx.symbolic_trace(fn), (x,))
     torch.testing.assert_close(run(x), fn(x), check_stride=True)
     part, = run.graph_report.partitions
@@ -84,7 +84,7 @@ def test_native_winner_reuses_only_matching_signature(monkeypatch):
     monkeypatch.setattr(profiler, "capture_kernel_plans", sample)
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
     x = torch.arange(-4., 4., device="npu")
-    run = make_backend()(gm, (x,))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     for arg in (x, -x, x[:4], -x[:4]):
         torch.testing.assert_close(run(arg), gm(arg))
     part, = run.graph_report.partitions
@@ -120,7 +120,7 @@ def test_native_comparison_preserves_dynamic_index_checks(monkeypatch):
     x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
     i = torch.tensor([0, 1], device="npu")
     monkeypatch.setattr(profiler, "capture_kernel_plans", lambda *a, **kw: pytest.fail("cannot bypass index checks"))
-    run = make_backend()(gm, (x, i))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x, i))
     torch.testing.assert_close(run(x, i), gm(x, i))
     part, = run.graph_report.partitions
     assert part.compiled and part.backend_decision is None
@@ -130,8 +130,8 @@ def test_native_comparison_preserves_dynamic_index_checks(monkeypatch):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("enabled", [True, False])
-def test_dynamo_profile_does_not_repeat_neighboring_mutation(enabled):
+@pytest.mark.parametrize("compare_native", [None, False, True], ids=["default", "disabled", "enabled"])
+def test_dynamo_profile_does_not_repeat_neighboring_mutation(compare_native):
     def activate(x):
         x.add_(1)
         return x.relu()
@@ -147,7 +147,7 @@ def test_dynamo_profile_does_not_repeat_neighboring_mutation(enabled):
 
     x = torch.arange(-4., 4., device="npu")
     expected = x.clone()
-    options = {} if enabled else {"compare_native": False}
+    options = None if compare_native is None else {"compare_native": compare_native}
     run = torch.compile(activate, backend=capture, fullgraph=True, dynamic=False, options=options)
     for _ in range(2):
         torch.testing.assert_close(run(x), activate(expected))
@@ -155,5 +155,7 @@ def test_dynamo_profile_does_not_repeat_neighboring_mutation(enabled):
     report, = reports
     part, = report.partitions
     assert part.targets == ("relu",) and not part.fallback_calls
-    assert (part.backend_decision is not None) == enabled
-    assert part.compiled_calls + part.native_calls == 2
+    if compare_native:
+        assert part.backend_decision is not None and part.compiled_calls + part.native_calls == 2
+    else:
+        assert part.backend_decision is None and part.compiled_calls == 2 and part.native_calls == 0

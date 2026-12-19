@@ -40,7 +40,7 @@ def test_external_monitor_defers_selection_until_first_free_call():
     import ctypes
 
     x = torch.arange(-4., 4., device="npu")
-    run = make_backend()(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
+    run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
     part, = run.graph_report.partitions
     with _external_kernel_names() as names:
         if not hasattr(ctypes.CDLL("libmspti.so"), "msptiIsTracingSessionRunning"):
@@ -91,7 +91,7 @@ def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, 
 
     monkeypatch.setattr(profiler, "_measure_mspti", measure_with_noise)
     monkeypatch.setattr(profiler, "_measure_trace", lambda *args: pytest.fail("unexpected trace fallback"))
-    run = make_backend()(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
+    run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x), expected)
     assert torch.npu.current_stream() == caller
@@ -115,7 +115,7 @@ def test_native_copy_without_compute_kernels_keeps_validated_plan():
     if not control or native:
         pytest.skip("Requires a working monitor and a copy-only native implementation")
 
-    run = make_backend()(gm, (x,))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x), expected, check_stride=True)
     decision = part.backend_decision
@@ -132,7 +132,7 @@ def test_native_copy_without_compute_kernels_keeps_validated_plan():
 def test_alternating_slice_alignments_reuse_two_measured_plans(target):
     torch._dynamo.reset()
     reports = []
-    backend = make_backend(GraphConfig(target=target))
+    backend = make_backend(GraphConfig(target=target, compare_native=True))
 
     def capture(gm, inputs):
         run = backend(gm, inputs)
@@ -159,7 +159,7 @@ def test_restored_gather_plan_rechecks_mutated_indices():
     gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
     x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
     i = torch.tensor([0, 1], device="npu")
-    run = make_backend()(gm, (x, i))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x, i))
     torch.testing.assert_close(run(x, i), gm(x, i))
     part, = run.graph_report.partitions
     first = part.fusion_decision
@@ -193,7 +193,7 @@ def test_unmeasured_plan_recovers_and_then_stays_cached(monkeypatch, switch):
     monkeypatch.setattr(profiler, "capture_kernel_plans", busy_once)
     x = torch.arange(-4., 4., device="npu")
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
-    run = make_backend()(gm, (x,))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x), x.relu())
     assert not part.backend_decision.candidate_device_ms
@@ -219,7 +219,7 @@ def test_persistent_capture_failure_is_rate_limited(monkeypatch):
     monkeypatch.setattr(profiler, "capture_kernel_plans", busy)
     x = torch.arange(-4., 4., device="npu")
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
-    run = make_backend()(gm, (x,))
+    run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     for step in range(1, 10):
         torch.testing.assert_close(run(x), x.relu())
     assert attempts == [1, 2, 4, 8]

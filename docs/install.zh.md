@@ -183,7 +183,7 @@ python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 ### 4.3 NPU 端到端验证
 
 ```bash
-# 在可见设备中的第一张卡验证默认 AscendC
+# 在可见设备中的第一张卡验证 AscendC 的默认行为和显式开启原生比较的行为
 TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/test_torch_compile.py -m "not pto" --device npu:0
 
 # 验证显式 PTO，并指定 dtype 和随机种子
@@ -297,7 +297,7 @@ python -m pip install --no-deps -e .
 
 在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。检测到外部采集时，框架会延后选优。若 MSPTI 记录包含多条流且无法可靠区分，框架保留已校验方案，该次比较不触发重试。可在单流环境下重新建图验证。[计时与重试规则](ascend-walkthrough.zh.md#selection-timing)
 
-用当前环境验证两种目标的融合选择、[原生比较](ascend-walkthrough.zh.md#native-comparison)和采集异常处理。
+用当前环境验证两种目标的融合选择、[可选的原生比较](ascend-walkthrough.zh.md#native-comparison)和采集异常处理。原生比较默认关闭，相关测试会显式开启。
 
 ```bash
 python -m pytest -q tests/ascend/test_backend.py::test_profiled_torch_compile_records_fusion_decision
