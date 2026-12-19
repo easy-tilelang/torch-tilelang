@@ -2,21 +2,14 @@
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.fx_views import materialize_views
 from torch_tilelang.fx_ops import reshape_contiguous
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
 
 
 aten = torch.ops.aten
-
-
-def _trace(fn, *args):
-    gm = torch.fx.symbolic_trace(fn)
-    FakeTensorProp(gm).propagate(*args)
-    return gm
 
 
 def _data():
@@ -231,8 +224,6 @@ def test_reshape_uses_example_value_without_requiring_metadata_storage_identity(
 
 
 def test_public_import_preserves_views_of_dense_intermediates_without_metadata():
-    from tests.unit.test_runtime import _cpu_kernel_compiler
-
     def model(x):
         owner = torch.relu(x)
         return owner, owner.view(2, -1).reshape(6)

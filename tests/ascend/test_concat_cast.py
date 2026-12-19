@@ -12,7 +12,7 @@ from tvm import te, tirx, topi
 
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _capture_backend
+from tests.ascend._helpers import _capture_backend
 
 
 _CASES = pytest.mark.parametrize(

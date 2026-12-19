@@ -9,7 +9,7 @@ from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.schedules.ascend.normalization import build_normalization
 from tests.ascend._targets import TARGETS, compile_kernel
-from tests.ascend.test_backend import _capture_backend
+from tests.ascend._helpers import _capture_backend
 
 
 @pytest.mark.parametrize("target", TARGETS)

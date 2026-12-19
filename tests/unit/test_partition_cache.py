@@ -4,7 +4,7 @@ import weakref
 
 import torch
 
-from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler
 from torch_tilelang.backend import _CompiledPartition
 
 

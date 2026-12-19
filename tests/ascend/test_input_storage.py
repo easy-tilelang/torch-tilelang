@@ -11,7 +11,7 @@ from torch_tilelang import GraphConfig, build_runner, fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
 
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend, _capture_kernels
+from tests.ascend._helpers import _capture_backend, _capture_kernels
 
 
 def _mm(x, weight):

@@ -10,7 +10,7 @@ import torch
 
 from scripts import benchmark_grouped_launches as benchmark
 from scripts.benchmarks import kernel_replay, timing
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, autotune, build_runner, candidates
 from torch_tilelang.compat import profiler

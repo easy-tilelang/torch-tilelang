@@ -25,8 +25,8 @@ def test_fuse_relax_call_tir_chain():
 
     inputs = [torch.randn(7, 65), torch.randn(65)]
     mod = fx_to_relax(torch.fx.symbolic_trace(Model()), inputs)
-    fused = make_fusion_candidate(mod)
     assert kernel_count(mod) == 3
+    fused = make_fusion_candidate(mod)
     assert kernel_count(fused) == 1
     # Grouping must not mutate the independent baseline used for fallback.
     assert kernel_count(mod) == 3

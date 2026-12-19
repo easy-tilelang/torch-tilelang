@@ -3,9 +3,8 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
 from torch_tilelang import fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
 from torch_tilelang.fusion import kernel_count
@@ -54,9 +53,8 @@ def test_gelu_accepts_only_its_supported_tensor_domain(shape, dtype, reason):
     ("none", torch.bfloat16, True), ("none", torch.float32, False), ("tanh", torch.bfloat16, False),
 ])
 def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, mode, dtype, compile_gelu):
-    graph = torch.fx.symbolic_trace(lambda x: torch.relu(F.gelu(x.to(dtype), approximate=mode)))
     x = torch.linspace(-3, 3, 15, dtype=torch.float32 if dtype == torch.bfloat16 else torch.bfloat16)
-    FakeTensorProp(graph).propagate(x)
+    graph = _trace(lambda x: torch.relu(F.gelu(x.to(dtype), approximate=mode)), x)
     compiled = []
 
     def compiler(func, config):

@@ -5,7 +5,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 from torch_tilelang import UnsupportedGraphError, fx_to_relax
 
 

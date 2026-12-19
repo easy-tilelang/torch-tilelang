@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 from torch_tilelang.fx_ops import npu_autocast_policy
 
 

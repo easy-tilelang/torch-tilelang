@@ -5,7 +5,7 @@ import torch
 
 import tilelang.testing
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend
+from tests.ascend._helpers import _capture_backend
 from torch_tilelang import GraphConfig, make_backend
 
 

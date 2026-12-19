@@ -2,9 +2,8 @@
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang import UnsupportedGraphError, fx_to_relax
 
 
@@ -29,8 +28,7 @@ def test_reduction_argument_shapes(op, method, kwargs):
 ])
 def test_broadcast_after_reduction_on_later_calls(monkeypatch, fn):
     x = torch.ones(4, 4)
-    gm = torch.fx.symbolic_trace(fn)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(fn, x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     for value in (x, torch.arange(16.0).view_as(x)):
         torch.testing.assert_close(run(value), fn(value))
@@ -56,7 +54,6 @@ def test_intermediate_shape_checked_before_broadcast():
 
 
 def test_changed_input_shape_does_not_reuse_stale_result_shapes():
-    gm = torch.fx.symbolic_trace(lambda x: x.sum(-1, keepdim=True))
-    FakeTensorProp(gm).propagate(torch.ones(2, 3))
+    gm = _trace(lambda x: x.sum(-1, keepdim=True), torch.ones(2, 3))
     info = fx_to_relax(gm, (torch.ones(4, 5),))["main"].ret_struct_info
     assert tuple(map(int, info.shape.values)) == (4, 1)

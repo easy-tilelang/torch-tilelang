@@ -1,6 +1,6 @@
 """Hardware-free tests for graph conversion, allocation, partitioning and fallback.
 
-The injected compiler below replaces device kernels only. Tests still exercise
+The injected CPU compiler replaces device kernels only. Tests still exercise
 the real FX importer, Relax legalization, call_tir ABI and Torch graph executor.
 Native Ascend compilation and stream integration have separate NPU coverage.
 """
@@ -14,7 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _require_native_ascend, _trace, _trace_ordered
 from torch_tilelang.capabilities.core import SupportStatus
 from torch_tilelang.capabilities.registry import check_node
 from torch_tilelang.config import _ScheduleConfig
@@ -24,69 +26,16 @@ from torch_tilelang.schedules.ascend import UnsupportedScheduleError
 from tvm import relax, tirx
 
 
-def _cpu_kernel_compiler(func, _config):
-    name = str(func.attrs["global_symbol"]).removeprefix("tir_")
-    if name.startswith("fused_"):
-        raise UnsupportedGraphError("This CPU test compiler implements individual operations")
-    constants = []
-    tirx.stmt_functor.post_order_visit(
-        func.body, lambda node: constants.append(float(node.value)) if isinstance(node, tirx.FloatImm) else None
-    )
+def _capture_cpu_backend(monkeypatch):
+    backend = _cpu_backend(monkeypatch)
+    reports = []
 
-    def kernel(*args):
-        inputs, output = args[:-1], args[-1]
-        if name.startswith("add"):
-            value = inputs[0] + inputs[1] if len(inputs) > 1 else inputs[0] + constants[0]
-        elif name.startswith("multiply"):
-            value = inputs[0] * inputs[1] if len(inputs) > 1 else inputs[0] * (constants[0] if constants else inputs[0])
-        elif name.startswith("square"):
-            value = inputs[0].square()
-        elif name.startswith("subtract"):
-            value = inputs[0] - inputs[1] if len(inputs) > 1 else inputs[0] - constants[0]
-        elif name.startswith("divide"):
-            value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
-        elif name.startswith("relu"):
-            value = torch.relu(inputs[0])
-        elif name.startswith("negative"):
-            value = torch.neg(inputs[0])
-        elif name.startswith("concatenate"):
-            dim = next((i for i, size in enumerate(output.shape) if size != inputs[0].shape[i]), 0)
-            value = torch.cat(inputs, dim=dim)
-        elif name.startswith(("astype", "cast")):
-            value = inputs[0].to(output.dtype)
-        elif name.startswith("matmul"):
-            value = inputs[0].float() @ inputs[1].float()
-        elif name.startswith("sum"):
-            value = inputs[0].sum(-1).reshape(output.shape)
-        elif name.startswith("mean"):
-            value = inputs[0].mean(-1).reshape(output.shape)
-        elif name.startswith("max"):
-            value = inputs[0].amax(-1).reshape(output.shape)
-        elif name.startswith("exp"):
-            value = inputs[0].exp()
-        elif name.startswith("rsqrt"):
-            value = inputs[0].rsqrt()
-        else:
-            raise AssertionError(f"CPU test compiler has no implementation for {name}")
-        output.copy_(value)
+    def capture(gm, inputs):
+        run = backend(gm, inputs)
+        reports.append(run.graph_report)
+        return run
 
-    return kernel
-
-
-def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
-    backend = importlib.import_module("torch_tilelang.backend")
-    _require_native_ascend(config)
-    monkeypatch.setattr(backend, "validate_inputs", lambda inputs, **options: validate_inputs(inputs, require_npu=False, **options))
-    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
-    return make_backend(config)
-
-
-def _require_native_ascend(config=None):
-    backend = importlib.import_module("torch_tilelang.backend")
-    try:
-        backend._require_ascend_backend(config)
-    except UnsupportedGraphError:
-        pytest.skip("This backend test needs an Ascend-enabled TileLang build, but does not need an NPU")
+    return capture, reports
 
 
 @pytest.mark.parametrize(
@@ -599,16 +548,13 @@ def test_frontend_keeps_matmul_and_reduction_output_dtype(dtype):
 
 
 def test_gemm_binds_keyword_and_repeated_operands(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x, y):
         return torch.mm(mat2=y, input=x), x.mm(mat2=y), torch.ops.aten.matmul.default(other=y, self=x), x @ x
 
     # Rectangular y makes a reversal of its axes or operand order observable.
     x = (torch.arange(17 * 17).reshape(17, 17) % 5).half()
     y = (torch.arange(17 * 19).reshape(17, 19) % 7).half()
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x, y)
+    gm = _trace(model, x, y)
     run = _cpu_backend(monkeypatch)(gm, (x, y))
     torch.testing.assert_close(run(x, y), model(x, y))
     assert not run.graph_report.native_nodes
@@ -619,8 +565,6 @@ def test_gemm_binds_keyword_and_repeated_operands(monkeypatch):
 @pytest.mark.skipif(not hasattr(torch._C._autograd, "_get_data_attr"), reason="Requires Dynamo's Tensor.data accessor")
 @pytest.mark.parametrize("weight_source", ["parameter", "fake_placeholder", "intermediate"])
 def test_ordered_gemm_through_parameter_data(monkeypatch, weight_source):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     weight = graph.placeholder("weight")
@@ -656,15 +600,12 @@ def test_ordered_gemm_through_parameter_data(monkeypatch, weight_source):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_bmm_binds_all_entry_points_and_repeated_operands(monkeypatch, dtype):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x, y):
         return torch.bmm(mat2=y, input=x), x.bmm(mat2=y), torch.ops.aten.bmm.default(mat2=y, self=x), x.bmm(x)
 
     x = (torch.arange(3 * 5 * 5).reshape(3, 5, 5) % 7).to(dtype)
     y = (torch.arange(3 * 5 * 9).reshape(3, 5, 9) % 11).to(dtype)
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x, y)
+    gm = _trace(model, x, y)
     run = _cpu_backend(monkeypatch)(gm, (x, y))
     torch.testing.assert_close(run(x, y), model(x, y))
     (part,) = run.graph_report.partitions
@@ -685,11 +626,8 @@ def test_bmm_accumulates_in_float32_and_preserves_singleton_batch(dtype):
 
 
 def test_integer_tensor_index_before_broadcast_stays_native(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x[0]) + x)
     x = torch.ones(2, 4)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: torch.relu(x[0]) + x, x)
     with pytest.raises(UnsupportedGraphError, match="getitem"):
         fx_to_relax(gm, (x,))
     run = _cpu_backend(monkeypatch)(gm, (x,))
@@ -702,16 +640,13 @@ def test_integer_tensor_index_before_broadcast_stays_native(monkeypatch):
 
 @pytest.mark.parametrize("axis", [-1, 1])
 def test_cat_axis_preserved_on_cached_inputs(monkeypatch, axis):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def cat(x, y):
         joined = torch.cat((x, y), axis=axis)
         # Ordered partitions can include the view, hiding a wrong concat shape.
         return joined.reshape(-1)
 
-    gm = torch.fx.symbolic_trace(cat)
     x, y = torch.ones(2, 3), torch.ones(2, 3)
-    FakeTensorProp(gm).propagate(x, y)
+    gm = _trace(cat, x, y)
     run = _cpu_backend(monkeypatch)(gm, (x, y))
     torch.testing.assert_close(run(x, y), cat(x, y))
     x.fill_(2)
@@ -780,11 +715,8 @@ def test_raw_matmul_still_converts_broadcast_batches():
 
 @pytest.mark.parametrize("k", [1, 4])
 def test_rank3_matmul_stays_native(monkeypatch, k):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     x, y = (torch.ones(shape, dtype=torch.float16) for shape in ((3, 2, k), (3, k, 5)))
-    gm = torch.fx.symbolic_trace(lambda x, y: torch.matmul(x, y))
-    FakeTensorProp(gm).propagate(x, y)
+    gm = _trace(lambda x, y: torch.matmul(x, y), x, y)
     run = _cpu_backend(monkeypatch)(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
     assert all(part.compiled_calls == 0 and part.fallback_calls == 1 for part in run.graph_report.partitions)
@@ -887,18 +819,13 @@ def test_frontend_checks_intermediate_dtype_before_final_cast(key):
 
 
 def test_frontend_accepts_matching_promotion_and_explicit_cast():
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     x, y = torch.ones(2, 4, dtype=torch.bfloat16), torch.ones(4)
-    gm = torch.fx.symbolic_trace(lambda x, y: (x + y).half())
-    FakeTensorProp(gm).propagate(x, y)
+    gm = _trace(lambda x, y: (x + y).half(), x, y)
     runner = build_runner(fx_to_relax(gm, (x, y)), kernel_compiler=_cpu_kernel_compiler)
     torch.testing.assert_close(runner(x, y), gm(x, y))
 
 
 def test_ordered_middle_axis_accepts_keyword_inputs(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x):
         return (
             torch.sum(input=x, dim=(1,), dtype=torch.float32),
@@ -908,8 +835,7 @@ def test_ordered_middle_axis_accepts_keyword_inputs(monkeypatch):
         )
 
     x = torch.ones(2, 3, 5, dtype=torch.float16)
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(model, x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     assert len(run.graph_report.partitions) == 1 and not run.graph_report.native_nodes
     outputs = fx_to_relax(gm, (x,))["main"].ret_struct_info.fields
@@ -928,8 +854,6 @@ def test_middle_axis_softmax_positional_dtype(softmax):
 
 
 def test_softmax_entry_points_preserve_axis_and_dtype(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     class Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -946,9 +870,8 @@ def test_softmax_entry_points_preserve_axis_and_dtype(monkeypatch):
                 self.activation(input=x),
             )
 
-    gm = torch.fx.symbolic_trace(Model())
     x = torch.arange(30).reshape(2, 3, 5).bfloat16()
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(Model(), x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     assert run.graph_report.partitions and not run.graph_report.native_nodes
@@ -956,11 +879,8 @@ def test_softmax_entry_points_preserve_axis_and_dtype(monkeypatch):
 
 
 def test_ordered_keeps_implicit_functional_softmax_native(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.nn.functional.softmax(x)))
     x = torch.arange(6.0).reshape(2, 3)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: torch.relu(torch.nn.functional.softmax(x)), x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     (native,) = run.graph_report.native_nodes
@@ -1148,8 +1068,6 @@ def test_rmsnorm_arithmetic_keeps_fp32_statistics(dtype):
 
 @pytest.mark.parametrize("target", [torch.rms_norm, torch.nn.functional.rms_norm, torch.ops.aten.rms_norm.default])
 def test_long_rmsnorm_function_targets_accept_keyword_input(monkeypatch, target):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     width = 16385
     graph = torch.fx.Graph()
     arg = graph.placeholder("x")
@@ -1169,18 +1087,11 @@ def test_long_rmsnorm_function_targets_accept_keyword_input(monkeypatch, target)
 @pytest.mark.parametrize("entry", ["dynamo", "fx_child"])
 def test_rmsnorm_reads_current_module_weight(monkeypatch, entry):
     from torch._subclasses.fake_tensor import FakeTensorMode
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
     norm = torch.nn.RMSNorm(5, eps=1e-4)
     model = torch.nn.Sequential(norm).eval()
     x = torch.arange(1, 11, dtype=torch.float32).reshape(2, 5)
-    reports = []
-    backend = _cpu_backend(monkeypatch)
-
-    def capture(gm, inputs):
-        run = backend(gm, inputs)
-        reports.append(run.graph_report)
-        return run
+    capture, reports = _capture_cpu_backend(monkeypatch)
 
     with torch.no_grad():
         if entry == "dynamo":
@@ -1211,11 +1122,8 @@ def test_raw_fx_rmsnorm_requires_live_weight_as_input():
 
 @pytest.mark.parametrize("width,within_limit", [(2**30 - 1, True), (2**30, False)])
 def test_ordered_long_reduction_checks_whole_tensor_size(monkeypatch, width, within_limit):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     x = torch.empty((2, width), device="meta")
-    gm = torch.fx.symbolic_trace(lambda x: x.sum(-1))
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: x.sum(-1), x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     report = run.graph_report
     assert bool(report.partitions) == within_limit
@@ -1225,14 +1133,11 @@ def test_ordered_long_reduction_checks_whole_tensor_size(monkeypatch, width, wit
 
 
 def test_multiaxis_rmsnorm_stays_native(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x):
         return torch.relu(torch.rms_norm(x, (2, 5)))
 
-    gm = torch.fx.symbolic_trace(model)
     x = torch.linspace(-1.0, 1.0, 10).reshape(2, 5)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(model, x)
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, (x,))
     run = _cpu_backend(monkeypatch)(gm, (x,))
@@ -1245,8 +1150,6 @@ def test_multiaxis_rmsnorm_stays_native(monkeypatch):
 
 @pytest.mark.parametrize("shape,within_limit", [((1, 2**31 - 1), True), ((2, 2**30), False)])
 def test_rmsnorm_checks_whole_activation_size(monkeypatch, shape, within_limit):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     width = shape[-1]
     x = torch.empty(shape, device="meta")
     weight = torch.empty(width, device="meta")
@@ -1271,15 +1174,6 @@ def test_rmsnorm_rejects_mismatched_normalization_width():
         fx_to_relax(gm, (torch.empty(1, 16384, device="meta"),))
 
 
-def test_non_square_pow_remains_a_torch_partition_boundary(monkeypatch):
-    backend = _cpu_backend(monkeypatch)
-    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(torch.pow(x + y, 3)))
-    x, y = torch.randn(2, 4), torch.randn(2, 4)
-    run = backend(gm, (x, y))
-    torch.testing.assert_close(run(x, y), gm(x, y))
-    assert len(run.graph_report.partitions) == 2
-
-
 def test_frontend_supports_aten_overloads():
     graph = torch.fx.Graph()
     x, y = graph.placeholder("x"), graph.placeholder("y")
@@ -1302,7 +1196,6 @@ def test_frontend_supports_aten_overloads():
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_silu_uses_elementwise_schedule(monkeypatch, target, keyword, dtype):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from tests._ir import calls
     from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
 
@@ -1354,13 +1247,7 @@ def test_torch_compile_keeps_external_add_native(monkeypatch):
     def model(x, y):
         return torch.ops.aten.add.Tensor(vendor_add(x, y), y)
 
-    backend = _cpu_backend(monkeypatch)
-    reports = []
-
-    def capture(gm, inputs):
-        run = backend(gm, inputs)
-        reports.append(run.graph_report)
-        return run
+    capture, reports = _capture_cpu_backend(monkeypatch)
 
     compiled = torch.compile(model, backend=capture, fullgraph=True)
     x = torch.tensor([3.0])
@@ -1437,9 +1324,10 @@ def test_direct_import_only_elides_evaluation_dropout(training, form):
         assert runner.kernel_count == 0 and runner(x) is fn(x) is x
 
 
-def test_partitioned_backend_keeps_unsupported_torch_operator(monkeypatch):
+@pytest.mark.parametrize("op", [torch.sin, pytest.param(lambda x: torch.pow(x, 3), id="pow-cube")])
+def test_partitioned_backend_keeps_unsupported_torch_operator(monkeypatch, op):
     backend = _cpu_backend(monkeypatch)
-    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(torch.sin(x + y)))
+    gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(op(x + y)))
     x, y = torch.randn(2, 4), torch.randn(2, 4)
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
@@ -1506,13 +1394,7 @@ def test_module_forward_hooks_keep_the_original_graph(monkeypatch, location, kin
 
 
 def test_torch_compile_reuses_the_plan_for_new_tensor_values(monkeypatch):
-    backend = _cpu_backend(monkeypatch)
-    reports = []
-
-    def capture(gm, inputs):
-        run = backend(gm, inputs)
-        reports.append(run.graph_report)
-        return run
+    capture, reports = _capture_cpu_backend(monkeypatch)
 
     def model(x, y):
         return torch.relu(x + y)
@@ -1865,13 +1747,6 @@ def test_overlapping_signatures_count_the_selected_runners(monkeypatch):
     assert status.compiled_calls == 1 and status.fallback_calls == 1
 
 
-def _trace_ordered(fn, *args):
-    from torch.fx.experimental.proxy_tensor import make_fx
-
-    # Propagate shape, stride and storage offset without touching the actual cache.
-    return make_fx(fn, tracing_mode="fake")(*args)
-
-
 def _assert_ordered_calls(report, count, num_partitions=2):
     assert not report.fallback_reason
     assert len(report.partitions) == num_partitions
@@ -1912,8 +1787,6 @@ def test_aten_out_overload_keeps_write_and_alias(monkeypatch):
 @pytest.mark.parametrize("form", ["positional", "keyword", "module", "aten_inplace", "aten_out"])
 @pytest.mark.parametrize("fn, module", [(torch.nn.functional.silu, torch.nn.SiLU), (torch.nn.functional.relu, torch.nn.ReLU)])
 def test_mutating_activation_writes_once_and_preserves_alias(monkeypatch, form, fn, module):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     graph = torch.fx.Graph()
     modules = {}
     arg = graph.placeholder("x")
@@ -2270,14 +2143,11 @@ def test_cpu_partition_checks_scalar_rounding_before_validation(monkeypatch, dty
 
 
 def test_ordered_softmax_keeps_positional_accumulation_dtype(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x):
         return torch.relu(torch.softmax(x + x, -1, torch.float32))
 
     x = torch.tensor([-0.75, 0.5, 0.75], dtype=torch.float16)
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(model, x)
     run = _cpu_backend(monkeypatch)(gm, [x])
     torch.testing.assert_close(run(x), model(x), rtol=0, atol=0)
     _assert_ordered_calls(run.graph_report, 1)
@@ -2285,8 +2155,6 @@ def test_ordered_softmax_keeps_positional_accumulation_dtype(monkeypatch):
 
 
 def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     lib = torch.library.Library("tilelang_ordered_test", "FRAGMENT")
     lib.define("vendor_output(Tensor x) -> Tensor")
     actual_outputs = []
@@ -2308,8 +2176,7 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
         return value, torch.relu(bounded.half())
 
     x = torch.arange(7, dtype=torch.float32)
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(model, x)
     run = _cpu_backend(monkeypatch)(gm, [x])
     value, activated = run(x)
     assert len(actual_outputs) == 1 and value is actual_outputs[0]
@@ -2323,8 +2190,6 @@ def test_ordered_standalone_cast_uses_runtime_dtype_of_vendor_output(monkeypatch
 
 @pytest.mark.parametrize("through_cast", [False, True])
 def test_cached_batched_linear_rechecks_input_view_dispatch(monkeypatch, through_cast):
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
-
     def model(x, weight):
         return torch.nn.functional.linear(x.float() if through_cast else x, weight)
 
@@ -2336,8 +2201,7 @@ def test_cached_batched_linear_rechecks_input_view_dispatch(monkeypatch, through
 
     x, weight = torch.randn(2, 3, 7), torch.randn(5, 7)
     backend = _cpu_backend(monkeypatch, compiler=compiler)
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(x, weight)
+    gm = _trace(model, x, weight)
     run = backend(gm, (x, weight))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x, weight), model(x, weight))
@@ -2439,7 +2303,6 @@ def test_reshape_view_before_native_write_preserves_alias(monkeypatch):
 def test_kernel_symbols_describe_implementation_and_preserve_launch_order(monkeypatch):
     import json
     from dataclasses import asdict
-    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
     from torch_tilelang.compat.tilelang import named_primfunc
 
     def compiler(func, cfg):

@@ -5,76 +5,44 @@ import torch
 
 import tilelang.testing
 from torch_tilelang.config import _ScheduleConfig
-from torch_tilelang import GraphConfig, UnsupportedGraphError, make_backend
+from torch_tilelang import GraphConfig, UnsupportedGraphError
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate, validate_runner
 from torch_tilelang.runtime import build_runner
 
+from tests.ascend._helpers import _assert_exact_values, _assert_graph_kernels, _capture_backend, _capture_kernels
 from tests.ascend._targets import assert_kernel_backends, runtime_targets
-
-
-def _capture_kernels(monkeypatch):
-    import torch_tilelang.runtime as runtime
-
-    compile_kernel = runtime._compile_kernel
-    kernels = []
-
-    def capture(func, config, **kwargs):
-        kernel = compile_kernel(func, config, **kwargs)
-        kernels.append(kernel)
-        return kernel
-
-    monkeypatch.setattr(runtime, "_compile_kernel", capture)
-    return kernels
-
-
-def _assert_graph_kernels(reports, kernels, target, expected_rules):
-    (report,) = reports
-    assert report.partitions and not report.native_nodes
-    assert all(part.compiled and part.compiled_calls == 2 and part.fallback_calls == 0 for part in report.partitions)
-    rules = {str(kernel.prim_func.attrs.get("tl.graph_schedule")) for kernel in kernels}
-    assert expected_rules <= rules
-    assert_kernel_backends(kernels, target)
 
 
 def _model(x, bias):
     return torch.relu(x + bias) * bias
 
 
-def _capture_backend(config):
-    reports = []
-    backend = make_backend(config)
-
-    def capture(gm, inputs):
-        runner = backend(gm, inputs)
-        reports.append(runner.graph_report)
-        return runner
-
-    return capture, reports
-
-
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_torch_compile_uses_ascend_kernels(dtype, target, monkeypatch):
+@pytest.mark.parametrize("shape,dtype", [
+    pytest.param((7, 65), torch.float16, id="broadcast-fp16"),
+    pytest.param((7, 65), torch.bfloat16, id="broadcast-bf16"),
+    pytest.param((7, 65), torch.float32, id="broadcast-fp32"),
+    pytest.param((65536,), torch.float32, id="vector-fp32"),
+])
+def test_torch_compile_uses_ascend_kernels(shape, dtype, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
     backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(_model, backend=backend, fullgraph=True)
-    x = torch.randn(7, 65, device="npu", dtype=dtype)
-    bias = torch.randn(65, device="npu", dtype=dtype)
+    x = torch.randn(shape, device="npu", dtype=dtype)
+    bias = torch.randn(shape[-1], device="npu", dtype=dtype)
 
     actual = compiled(x, bias)
     torch.testing.assert_close(actual, _model(x, bias))
-    assert reports and reports[-1].partitions
-    assert all(partition.compiled and partition.compiled_calls == 1 for partition in reports[-1].partitions)
     part, = reports[-1].partitions
+    assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
+    assert part.fusion_decision is not None
     assert part.kernel_count == (1 if part.fusion_decision.accepted else 3)
-    assert all(partition.fallback_calls == 0 for partition in reports[-1].partitions)
     assert_kernel_backends(kernels, target)
-    for partition in reports[-1].partitions:
-        assert partition.target_backend == kernels[0].backend.name
-        assert partition.execution_backend == kernels[0].execution_backend
+    assert part.target_backend == kernels[0].backend.name
+    assert part.execution_backend == kernels[0].execution_backend
 
 
 @tilelang.testing.requires_ascend
@@ -928,23 +896,6 @@ def test_fused_cube_vector_graph_has_one_kernel(target):
 
 
 @tilelang.testing.requires_ascend
-@runtime_targets
-def test_profiled_torch_compile_records_fusion_decision(target, monkeypatch):
-    torch._dynamo.reset()
-    kernels = _capture_kernels(monkeypatch)
-    backend, reports = _capture_backend(GraphConfig(target=target))
-    compiled = torch.compile(_model, backend=backend, fullgraph=True)
-    x = torch.randn(65536, device="npu")
-    bias = torch.randn_like(x)
-    torch.testing.assert_close(compiled(x, bias), _model(x, bias))
-    (partition,) = reports[-1].partitions
-    assert partition.compiled and not partition.fallback_calls
-    assert partition.fusion_decision is not None
-    assert partition.kernel_count == (1 if partition.fusion_decision.accepted else 3)
-    assert_kernel_backends(kernels, target)
-
-
-@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "env_target,options",
     [
@@ -1012,12 +963,6 @@ def _scalar_case(case, dtype):
     first = torch.ones_like(first)
     later = torch.tensor([float("inf"), -float("inf"), float("nan"), -1.0, 1.0, -0.0, 0.0, 2.0], dtype=dtype, device="npu")
     return model, first, later
-
-
-def _assert_exact_values(actual, expected):
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-    zeros = (actual == 0) & (expected == 0)
-    assert torch.equal(torch.signbit(actual)[zeros], torch.signbit(expected)[zeros])
 
 
 @tilelang.testing.requires_ascend
@@ -1504,18 +1449,6 @@ def test_direct_runner_rechecks_npu_autocast(target, sample_device):
         fixed = build_runner(fx_to_relax(explicit, (x.to(sample_device),)), config)
         torch.testing.assert_close(fixed(x), explicit(x))
     torch.testing.assert_close(runner(x), gm(x))
-
-
-@pytest.fixture
-def matmul_settings():
-    settings = torch.npu.matmul
-    if getattr(settings, "cube_math_type", None) is not None:
-        pytest.skip("An explicit Cube mode overrides allow_hf32")
-    initial = settings.allow_hf32
-    try:
-        yield settings
-    finally:
-        settings.allow_hf32 = initial
 
 
 @tilelang.testing.requires_ascend

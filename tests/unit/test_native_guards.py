@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import embedding_bag
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 
 
 @pytest.mark.parametrize("source", ["input", "view", "computed", "eliminated"])

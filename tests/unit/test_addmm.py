@@ -2,9 +2,8 @@
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 
 
@@ -13,10 +12,8 @@ def _inputs(shape=(2, 3), dtype=torch.float32):
 
 
 def _compile(monkeypatch, model, inputs):
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(*inputs)
-    backend = _cpu_backend(monkeypatch)
-    return backend(gm, inputs)
+    gm = _trace(model, *inputs)
+    return _cpu_backend(monkeypatch)(gm, inputs)
 
 
 @pytest.mark.parametrize("op, shape", [
@@ -100,6 +97,11 @@ def test_addmm_direct_import_checks_bias_even_when_not_read(shape, beta):
     assert runner.kernel_count == 1 + beta
     torch.testing.assert_close(runner(*inputs), model(*inputs), check_stride=True)
     assert str(gm.graph) == original
+
+
+@pytest.mark.parametrize("beta", [0, 1])
+def test_addmm_rejects_invalid_bias_shape(beta):
+    gm = torch.fx.symbolic_trace(lambda b, x, w: torch.addmm(b, x, w, beta=beta))
     with pytest.raises(UnsupportedGraphError, match="broadcast"):
         fx_to_relax(gm, _inputs((2, 4)))
 

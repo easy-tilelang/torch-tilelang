@@ -4,14 +4,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.backend import _materialize_embedding_bag_outputs
 from torch_tilelang.fusion import kernel_count, validate_runner
 from torch_tilelang.fx_ops import embedding_bag_sum
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 
 
 aten = torch.ops.aten
@@ -19,12 +18,6 @@ aten = torch.ops.aten
 
 def _inputs(*, last=False):
     return torch.tensor([[2.0], [4.0]]), torch.tensor([0, 1]), torch.tensor([0, 2] if last else [0])
-
-
-def _trace(model, args):
-    gm = torch.fx.symbolic_trace(model)
-    FakeTensorProp(gm).propagate(*args)
-    return gm
 
 
 def _assert_native(gm, args):
@@ -62,14 +55,14 @@ def test_functional_options_cannot_be_reinterpreted_as_sum(options, expected):
 ])
 def test_aten_non_sum_or_real_padding_keeps_eager_semantics(model, expected):
     args = _inputs()
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     _assert_native(gm, args)
     torch.testing.assert_close(gm(*args), torch.tensor([[expected]]))
 
 
 def test_per_sample_weights_cannot_be_dropped():
     args = (*_inputs(), torch.tensor([3.0, 5.0]))
-    gm = _trace(lambda w, i, o, p: aten.embedding_bag.default(w, i, o, per_sample_weights=p)[0], args)
+    gm = _trace(lambda w, i, o, p: aten.embedding_bag.default(w, i, o, per_sample_weights=p)[0], *args)
     _assert_native(gm, args)
     torch.testing.assert_close(gm(*args), torch.tensor([[26.0]]))
 
@@ -82,7 +75,7 @@ def test_per_sample_weights_cannot_be_dropped():
 ])
 def test_safe_aten_primary_lowers_by_overload(model):
     args = _inputs()
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     original = str(gm.graph)
     mod = fx_to_relax(gm, args)
     assert str(gm.graph) == original
@@ -99,7 +92,7 @@ def test_repeated_primary_projections_share_a_single_bag():
         return bag[0], bag[0]
 
     args = _inputs(last=True)
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     mod = fx_to_relax(gm, args)
     assert kernel_count(mod) == 1
     assert [tuple(map(int, f.shape.values)) for f in mod["main"].ret_struct_info.fields] == [(1, 1), (1, 1)]
@@ -116,7 +109,7 @@ def test_observable_aten_auxiliary_outputs_keep_tuple_contract(projection):
         return bag if projection is None else tuple(bag[k] for k in projection)
 
     args = _inputs()
-    _assert_native(_trace(model, args), args)
+    _assert_native(_trace(model, *args), args)
 
 
 @pytest.mark.parametrize("target", [aten._embedding_bag.out, aten._embedding_bag_forward_only.out])
@@ -126,7 +119,7 @@ def test_out_overload_is_not_elided_even_if_only_primary_result_is_read(target):
 
     out = torch.zeros(1, 1)
     args = (*_inputs(), out, *(torch.empty(n, dtype=torch.int64) for n in (0, 1, 1)))
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     _assert_native(gm, args)
     assert gm(*args) is out
     torch.testing.assert_close(out, torch.tensor([[6.0]]))
@@ -144,7 +137,7 @@ def test_opaque_function_named_embedding_bag_is_not_a_known_target():
 
 def test_backend_preserves_aten_keyword_mean(monkeypatch):
     args = _inputs()
-    gm = _trace(lambda w, i, o: aten.embedding_bag.default(w, i, o, mode=1)[0], args)
+    gm = _trace(lambda w, i, o: aten.embedding_bag.default(w, i, o, mode=1)[0], *args)
     backend = _cpu_backend(monkeypatch)
     run = backend(gm, args)
     assert not run.graph_report.partitions
@@ -174,7 +167,7 @@ def test_backend_renormalizes_weights_once_per_call(monkeypatch):
         return torch.nn.functional.embedding_bag(i, w, o, max_norm=1.0, mode="sum")
 
     args = _inputs()
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     renorm = Mock(wraps=torch.embedding_renorm_)
     monkeypatch.setattr(torch, "embedding_renorm_", renorm)
     backend = _cpu_backend(monkeypatch)
@@ -220,7 +213,7 @@ def test_functional_keywords_and_aten_primary_can_share_a_group():
         return a, b
 
     args = _inputs()
-    gm = _trace(model, args)
+    gm = _trace(model, *args)
     assert kernel_count(fx_to_relax(gm, args, fuse_bags=True)) == 1
     _materialize_embedding_bag_outputs(gm)
     torch.testing.assert_close(gm(*args), model(*args))

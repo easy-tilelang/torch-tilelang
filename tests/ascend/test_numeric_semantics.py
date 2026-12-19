@@ -8,7 +8,7 @@ from torch_tilelang import build_runner, fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _assert_exact_values, _capture_backend
+from tests.ascend._helpers import _assert_exact_values, _capture_backend
 
 
 def _check_fused_fp32(fn, inputs, target):

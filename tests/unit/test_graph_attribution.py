@@ -11,7 +11,7 @@ import torch
 from scripts import benchmark_graph_attribution as attribution
 from scripts.benchmark_graph_attribution import summarize_marked_tasks, summarize_tasks
 from scripts.benchmarks import kernel_replay
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 from torch_tilelang import build_runner
 
 

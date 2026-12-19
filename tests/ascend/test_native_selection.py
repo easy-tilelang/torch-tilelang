@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import tilelang.testing
+from tests.ascend._helpers import _capture_backend
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig, make_backend
 from torch_tilelang.compat import profiler
@@ -115,21 +116,6 @@ def test_native_winner_reuses_only_matching_signature(monkeypatch):
 
 
 @tilelang.testing.requires_ascend
-def test_native_comparison_preserves_dynamic_index_checks(monkeypatch):
-    gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
-    x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
-    i = torch.tensor([0, 1], device="npu")
-    monkeypatch.setattr(profiler, "capture_kernel_plans", lambda *a, **kw: pytest.fail("cannot bypass index checks"))
-    run = make_backend(GraphConfig(compare_native=True))(gm, (x, i))
-    torch.testing.assert_close(run(x, i), gm(x, i))
-    part, = run.graph_report.partitions
-    assert part.compiled and part.backend_decision is None
-    i.fill_(3)
-    with pytest.raises(IndexError, match="dimension 1"):
-        run(x, i)
-
-
-@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("compare_native", [None, False, True], ids=["default", "disabled", "enabled"])
 def test_dynamo_profile_does_not_repeat_neighboring_mutation(compare_native):
     def activate(x):
@@ -137,18 +123,12 @@ def test_dynamo_profile_does_not_repeat_neighboring_mutation(compare_native):
         return x.relu()
 
     torch._dynamo.reset()
-    reports = []
-    backend = make_backend()
-
-    def capture(gm, inputs, **kwargs):
-        run = backend(gm, inputs, **kwargs)
-        reports.append(run.graph_report)
-        return run
+    backend, reports = _capture_backend()
 
     x = torch.arange(-4., 4., device="npu")
     expected = x.clone()
     options = None if compare_native is None else {"compare_native": compare_native}
-    run = torch.compile(activate, backend=capture, fullgraph=True, dynamic=False, options=options)
+    run = torch.compile(activate, backend=backend, fullgraph=True, dynamic=False, options=options)
     for _ in range(2):
         torch.testing.assert_close(run(x), activate(expected))
         torch.testing.assert_close(x, expected)

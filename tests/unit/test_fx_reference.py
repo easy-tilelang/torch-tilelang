@@ -6,16 +6,10 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang import UnsupportedGraphError, backend
 from torch_tilelang.fusion import GraphValidationError
 from torch_tilelang.fx_ops import reshape_contiguous
-
-
-def _trace(fn, *args):
-    gm = torch.fx.symbolic_trace(fn)
-    FakeTensorProp(gm).propagate(*args)
-    return gm
 
 
 def test_module_with_custom_forward_is_never_replayed(monkeypatch):

@@ -10,7 +10,7 @@ from torch_tilelang import build_runner, fx_to_relax
 from torch_tilelang.fx_ops import bmm_nt
 
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _capture_backend
+from tests.ascend._helpers import _capture_backend
 
 
 @tilelang.testing.requires_ascend

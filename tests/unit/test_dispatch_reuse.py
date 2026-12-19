@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend
 
 
 @pytest.mark.parametrize("method", ["view", "reshape"])

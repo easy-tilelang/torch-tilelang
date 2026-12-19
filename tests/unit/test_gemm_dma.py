@@ -3,18 +3,9 @@
 import pytest
 import torch
 from tilelang import tvm
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _plan_from_shapes
 from torch_tilelang import fx_to_relax
-
-
-def _plan(monkeypatch, fn, shapes, dtype):
-    inputs = tuple(torch.empty(shape, device="meta", dtype=dtype) for shape in shapes)
-    gm = torch.fx.symbolic_trace(fn)
-    FakeTensorProp(gm).propagate(*inputs)
-    run = _cpu_backend(monkeypatch)(gm, inputs)
-    return gm, inputs, run.graph_report
 
 
 def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch):
@@ -26,7 +17,7 @@ def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch)
         return get_global_func(name, *args, **kwargs)
 
     monkeypatch.setattr(tvm, "get_global_func", without_padding)
-    _, _, report = _plan(monkeypatch, lambda a, b: a @ b, ((3, 257), (257, 1)), torch.float32)
+    _, _, report = _plan_from_shapes(monkeypatch, lambda a, b: a @ b, ((3, 257), (257, 1)), torch.float32)
     assert len(report.partitions) == 1
 
 
@@ -39,7 +30,7 @@ def test_single_column_gemm_partition_does_not_require_cube_padding(monkeypatch)
     pytest.param(lambda z, a, b: torch.addmm(z, a, b, beta=0), ((1,), (1, 1), (1, 2**29)), id="addmm-one"),
 ])
 def test_gemm_dma_rejects_fp32_row_before_compilation(monkeypatch, fn, shapes):
-    _, _, report = _plan(monkeypatch, fn, shapes, torch.float32)
+    _, _, report = _plan_from_shapes(monkeypatch, fn, shapes, torch.float32)
     assert not report.partitions
     (native,) = report.native_nodes
     assert "row stride" in native.reason
@@ -59,7 +50,7 @@ def test_gemm_dma_transposed_rhs_uses_physical_width(monkeypatch, batched, wide_
             return torch.nn.functional.linear(a, weight=b)
 
         shapes = ((2, k), (n, k))
-    _, _, report = _plan(monkeypatch, model, shapes, torch.float32)
+    _, _, report = _plan_from_shapes(monkeypatch, model, shapes, torch.float32)
     assert len(report.partitions) == int(not wide_k)
     if wide_k:
         (native,) = report.native_nodes
@@ -70,7 +61,7 @@ def test_gemm_dma_overflow_keeps_neighboring_region(monkeypatch):
     def model(x, w):
         return torch.relu(x) @ w
 
-    _, _, report = _plan(monkeypatch, model, ((2, 2), (2, 2**29)), torch.float32)
+    _, _, report = _plan_from_shapes(monkeypatch, model, ((2, 2), (2, 2**29)), torch.float32)
     (part,) = report.partitions
     assert not report.fallback_reason
     assert part.node_names == ("relu",)
@@ -127,7 +118,7 @@ def test_gemm_dma_linear_tracks_weight_materialization(monkeypatch, dtype, bias_
         def model(x, w, bias):
             return torch.nn.functional.linear(x, w, bias)
 
-    gm, inputs, report = _plan(monkeypatch, model, shapes, dtype)
+    gm, inputs, report = _plan_from_shapes(monkeypatch, model, shapes, dtype)
     names = {s.name_hint for s in fx_to_relax(gm, inputs).functions}
     assert ("linear_nt" in names) == nt
     assert bool(report.partitions) == nt
@@ -144,7 +135,7 @@ def test_gemm_dma_singleton_k_matches_lowering(monkeypatch, dtype, batched):
     batch = (1,) if batched else ()
     fn = (lambda a, b: torch.bmm(a, b)) if batched else (lambda a, b: a @ b)
     shapes = ((*batch, 1, 1), (*batch, 1, n))
-    gm, inputs, report = _plan(monkeypatch, fn, shapes, dtype)
+    gm, inputs, report = _plan_from_shapes(monkeypatch, fn, shapes, dtype)
     names = {s.name_hint for s in fx_to_relax(gm, inputs).functions}
     multiply = batched or dtype == torch.float16
     assert ("multiply" in names) == multiply

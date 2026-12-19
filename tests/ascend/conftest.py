@@ -3,6 +3,7 @@
 from collections import OrderedDict
 
 import pytest
+import torch
 import tilelang.testing
 
 if not tilelang.testing.ascend_backend_compiled():
@@ -28,3 +29,15 @@ def kernel_count_timer(monkeypatch, tmp_path):
     monkeypatch.setattr(autotune, "_cache", OrderedDict())
     monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(tmp_path / "autotune.sqlite3"))
     return calls
+
+
+@pytest.fixture
+def matmul_settings():
+    settings = torch.npu.matmul
+    if getattr(settings, "cube_math_type", None) is not None:
+        pytest.skip("An explicit Cube mode overrides allow_hf32")
+    initial = settings.allow_hf32
+    try:
+        yield settings
+    finally:
+        settings.allow_hf32 = initial

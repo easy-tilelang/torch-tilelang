@@ -7,7 +7,7 @@ from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.frontend import FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR
 from torch_tilelang.fusion import kernel_count
-from tests.unit.test_gemm_dma import _plan
+from tests.unit._helpers import _plan_from_shapes
 
 
 def _project(x, w):
@@ -56,7 +56,7 @@ def test_linear_view_abi(dtype, op, shape):
     ((2, 2**15, 16), (2**15, 16), "element limit"),
 ])
 def test_batched_linear_rejects_unsafe_shapes(monkeypatch, input_shape, weight_shape, reason):
-    _, _, report = _plan(monkeypatch, _project, (input_shape, weight_shape), torch.float32)
+    _, _, report = _plan_from_shapes(monkeypatch, _project, (input_shape, weight_shape), torch.float32)
     assert not report.partitions
     (native,) = report.native_nodes
     assert reason in native.reason

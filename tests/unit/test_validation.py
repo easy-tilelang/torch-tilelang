@@ -6,7 +6,7 @@ import pytest
 import torch
 from tilelang import tvm
 
-from tests.unit.test_runtime import _cpu_backend, _trace_ordered
+from tests.unit._helpers import _cpu_backend, _trace_ordered
 from torch_tilelang import GraphConfig, autotune
 from torch_tilelang.fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, select_fusion, validate_runner
 from torch_tilelang.runtime import TorchGraphRunner

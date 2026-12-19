@@ -6,8 +6,7 @@ import torch
 import tilelang.testing
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels
-from tests.ascend.test_operators import reduction_program
+from tests.ascend._helpers import _assert_graph_kernels, _capture_backend, _capture_kernels, reduction_program
 from torch_tilelang.schedules.ascend.operators import try_schedule_reduction
 
 

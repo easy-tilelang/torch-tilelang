@@ -7,7 +7,7 @@ import tilelang.testing
 from scripts.benchmarks.workloads import make_workload
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig
-from tests.ascend.test_backend import _assert_graph_kernels, _capture_backend, _capture_kernels
+from tests.ascend._helpers import _assert_graph_kernels, _capture_backend, _capture_kernels
 
 
 @tilelang.testing.requires_ascend

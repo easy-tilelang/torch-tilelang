@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 import tilelang.testing
+from tests.ascend._helpers import _capture_backend
 from torch_tilelang import GraphConfig, make_backend
 
 
@@ -39,14 +40,9 @@ def _activation(x, bias):
 ])
 def test_warm_partition_outputs_and_selection(fn, shapes, dtype):
     torch._dynamo.reset()
-    reports = []
+    backend, reports = _capture_backend(GraphConfig(compare_native=True))
 
-    def capture(gm, inputs):
-        run = make_backend(GraphConfig(compare_native=True))(gm, inputs)
-        reports.append(run.graph_report)
-        return run
-
-    run = torch.compile(fn, backend=capture, dynamic=False, fullgraph=True)
+    run = torch.compile(fn, backend=backend, dynamic=False, fullgraph=True)
     # Both calls must carry the same inference dispatch keys for Dynamo.
     with torch.inference_mode():
         args = tuple(torch.randn(shape, dtype=dtype, device="npu") for shape in shapes)

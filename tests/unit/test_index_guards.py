@@ -5,6 +5,7 @@ import operator
 import pytest
 import torch
 
+from tests.unit._helpers import _cpu_kernel_compiler
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from torch_tilelang.fx_ops import bmm_nt, reshape_contiguous
@@ -149,8 +150,6 @@ def test_intermediate_index_checked_after_reshape():
 
 @pytest.mark.parametrize("consumer", ["addmm", "to", "type_as"])
 def test_dead_gather_keeps_input_checks_through_fusion(consumer):
-    from tests.unit.test_runtime import _cpu_kernel_compiler
-
     def model(x, i, j, a, b):
         value = x[:, i.reshape(-1), j]
         if consumer == "addmm":

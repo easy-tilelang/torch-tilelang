@@ -6,7 +6,7 @@ import torch
 import tilelang.testing
 from torch_tilelang import GraphConfig
 from tests.ascend._targets import runtime_targets
-from tests.ascend.test_backend import _capture_backend, matmul_settings  # noqa: F401
+from tests.ascend._helpers import _capture_backend
 
 
 @tilelang.testing.requires_ascend
@@ -44,7 +44,7 @@ def test_batched_linear_reuses_weights(target, mode, dtype, shape, n):
 
 
 @tilelang.testing.requires_ascend
-def test_batched_linear_rechecks_precision(matmul_settings):  # noqa: F811
+def test_batched_linear_rechecks_precision(matmul_settings):
     torch._dynamo.reset()
     backend, reports = _capture_backend(GraphConfig())
     compiled = torch.compile(torch.nn.functional.linear, backend=backend, fullgraph=True, dynamic=False)

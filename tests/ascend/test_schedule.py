@@ -15,6 +15,7 @@ from torch_tilelang.compat.tilelang import lower_for_source
 from torch_tilelang.config import _DeviceConfig, _ScheduleConfig
 from tvm import te, tirx
 
+from tests._ir import nodes
 from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
 
 
@@ -31,14 +32,8 @@ def _injective(shape, dtype="float32", *, broadcast=False, cast=False):
     return te.create_prim_func([x, y, result]).with_attr("global_symbol", "main")
 
 
-def _collect(body, cls):
-    nodes = []
-    tirx.stmt_functor.post_order_visit(body, lambda node: nodes.append(node) if isinstance(node, cls) else None)
-    return nodes
-
-
 def _launch(scheduled):
-    extents = {node.node.thread_tag: int(node.value) for node in _collect(scheduled.body, tirx.AttrStmt)
+    extents = {node.node.thread_tag: int(node.value) for node in nodes(scheduled, tirx.AttrStmt)
                if node.attr_key == "thread_extent"}
     return extents["blockIdx.x"], extents["threadIdx.x"], int(scheduled.attrs["tl.graph_vector_width"])
 
@@ -118,15 +113,15 @@ def test_injective_producer_chain_has_no_gm_intermediate():
 
     module = tvm.IRModule.from_expr(scheduled)
     VFChecker()(module)
-    vfs = [block for block in _collect(scheduled.body, tirx.SBlock) if block.name_hint == "SIMT_VF"]
+    vfs = [block for block in nodes(scheduled, tirx.SBlock) if block.name_hint == "SIMT_VF"]
     assert len(vfs) == 1
-    stores = _collect(scheduled.body, tirx.BufferStore)
+    stores = nodes(scheduled, tirx.BufferStore)
     assert len(stores) == 1
     assert stores[0].buffer.same_as(scheduled.buffer_map[scheduled.params[-1]])
     input_buffers = {scheduled.buffer_map[param] for param in scheduled.params[:-1]}
-    assert all(load.buffer in input_buffers for load in _collect(scheduled.body, tirx.BufferLoad))
-    assert not any(block.alloc_buffers for block in _collect(scheduled.body, tirx.SBlock))
-    thread_tags = [node.node.thread_tag for node in _collect(scheduled.body, tirx.AttrStmt) if node.attr_key == "thread_extent"]
+    assert all(load.buffer in input_buffers for load in nodes(scheduled, tirx.BufferLoad))
+    assert not any(block.alloc_buffers for block in nodes(scheduled, tirx.SBlock))
+    thread_tags = [node.node.thread_tag for node in nodes(scheduled, tirx.AttrStmt) if node.attr_key == "thread_extent"]
     assert thread_tags.count("blockIdx.x") == 1
     assert thread_tags.count("threadIdx.x") == 1
 
@@ -199,20 +194,24 @@ def test_injective_schedule_rejects_partial_output_domain():
         schedule_elementwise(partial)
 
 
-@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-def test_injective_schedule_preserves_low_precision_operation_boundaries(dtype):
+def _schedule_low_precision_rounding(dtype):
     x = te.placeholder((65,), dtype, name="x")
     y = te.placeholder((65,), dtype, name="y")
     summed = te.compute((65,), lambda i: x[i] + y[i], name="summed")
     output = te.compute((65,), lambda i: summed[i] - x[i], name="output")
-    scheduled = schedule_elementwise(te.create_prim_func([x, y, output]).with_attr("global_symbol", "main"))
-    store = _collect(scheduled.body, tirx.BufferStore)[0]
+    return schedule_elementwise(te.create_prim_func([x, y, output]).with_attr("global_symbol", "main"))
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_injective_schedule_preserves_low_precision_operation_boundaries(dtype):
+    scheduled = _schedule_low_precision_rounding(dtype)
+    store = nodes(scheduled, tirx.BufferStore)[0]
 
     assert isinstance(store.value, tirx.Cast)
     assert str(store.value.dtype) == dtype
     assert isinstance(store.value.value, tirx.Sub)
     assert str(store.value.value.dtype) == "float32"
-    assert any(str(cast.dtype) == dtype and isinstance(cast.value, tirx.Add) for cast in _collect(store.value, tirx.Cast))
+    assert any(str(cast.dtype) == dtype and isinstance(cast.value, tirx.Add) for cast in nodes(store.value, tirx.Cast))
 
 
 def _unary_intrinsic(dtype, operation):
@@ -228,12 +227,12 @@ def test_injective_schedule_unary_intrinsic_codegen(dtype, operation, target):
     scheduled = schedule_elementwise(_unary_intrinsic(dtype, operation))
     artifact = lower_for_source(scheduled, GraphConfig(target=target))
     assert ("with pto.simt(" if target == "pto" else "__simt_vf__") in artifact.kernel_source
-    calls = _collect(scheduled.body, tirx.Call)
+    calls = nodes(scheduled, tirx.Call)
     arithmetic = [call for call in calls if call.op.same_as(tvm.ir.Op.get(f"tirx.{operation}"))]
     assert len(arithmetic) == 1
     assert str(arithmetic[0].dtype) == "float32"
     if dtype != "float32":
-        store = _collect(scheduled.body, tirx.BufferStore)[0]
+        store = nodes(scheduled, tirx.BufferStore)[0]
         assert isinstance(store.value, tirx.Cast)
         assert str(store.value.dtype) == dtype
 
@@ -345,12 +344,7 @@ def test_injective_schedule_runtime_nan_and_infinity(dtype, target):
 @runtime_targets
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_injective_schedule_runtime_low_precision_rounding(dtype, target):
-    x = te.placeholder((65,), dtype, name="x")
-    y = te.placeholder((65,), dtype, name="y")
-    summed = te.compute((65,), lambda i: x[i] + y[i], name="summed")
-    output = te.compute((65,), lambda i: summed[i] - x[i], name="output")
-    scheduled = schedule_elementwise(te.create_prim_func([x, y, output]).with_attr("global_symbol", "main"))
-    kernel = compile_kernel(scheduled, target)
+    kernel = compile_kernel(_schedule_low_precision_rounding(dtype), target)
     x_value = torch.ones((65,), device="npu", dtype=getattr(torch, dtype))
     y_value = torch.full_like(x_value, torch.finfo(getattr(torch, dtype)).eps / 2)
 

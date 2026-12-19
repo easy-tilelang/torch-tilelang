@@ -2,17 +2,15 @@
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang.fx_views import rewrite_bmm_transposes
 from torch_tilelang.fx_ops import bmm_nt, transpose_contiguous
 
 
 def _rewrite(fn, *args):
     # Keep Python targets intact. make_fx would normalize them to ATen overloads.
-    gm = torch.fx.symbolic_trace(fn)
-    FakeTensorProp(gm).propagate(*args)
+    gm = _trace(fn, *args)
     rewrite_bmm_transposes(gm, {})
     return gm
 
@@ -126,8 +124,7 @@ def test_adjacent_bmm_with_output_buffer_preserves_original_call():
 
 @pytest.mark.parametrize("extra", [{"out_dtype": torch.float32}, {"unknown": True}, {"mat2": None}])
 def test_bmm_rewrite_never_discards_extra_or_duplicate_arguments(extra):
-    gm = torch.fx.symbolic_trace(lambda x, y: torch.bmm(x, torch.transpose(y, 1, 2)))
-    FakeTensorProp(gm).propagate(torch.randn(2, 3, 4), torch.randn(2, 5, 4))
+    gm = _trace(lambda x, y: torch.bmm(x, torch.transpose(y, 1, 2)), torch.randn(2, 3, 4), torch.randn(2, 5, 4))
     bmm = next(n for n in gm.graph.nodes if n.target is torch.bmm)
     bmm.kwargs = extra
     original = str(gm.graph)

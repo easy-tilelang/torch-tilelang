@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 import torch
-from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from torch_tilelang import GraphConfig, diagnostics
+from torch_tilelang.compat import profiler
 from torch_tilelang.compat.tilelang import named_primfunc, resolve_graph_context
 from torch_tilelang.frontend import UnsupportedGraphError
-from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _require_native_ascend, _trace
 
 
 def _compiler(func, config):
@@ -24,6 +24,84 @@ def _compiler(func, config):
 def _load(run):
     path = Path(run.graph_report.diagnostics_path)
     return path.parent, json.loads(path.with_name("report.json").read_text())
+
+
+def _debug_relu_pair(tmp_path, backend="tilelang"):
+    def fn(x):
+        return x.relu().relu()
+
+    x = torch.tensor([-1.0, 2.0])
+    compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False, options={"debug": str(tmp_path)})
+    torch.testing.assert_close(compiled(x), fn(x))
+    report, = tmp_path.glob("*/report.json")
+    return report.parent, json.loads(report.read_text())
+
+
+def test_cpu_fallback_never_reports_a_speedup(capsys, tmp_path):
+    _require_native_ascend()
+    _, data = _debug_relu_pair(tmp_path)
+    assert "加速比" not in capsys.readouterr().out
+    assert "requires NPU tensors" in data["run"]["timing_error"]
+    assert "speedup" not in data["run"]
+
+
+@pytest.mark.parametrize("mismatch", [False, True], ids=["unavailable", "unmatched-launches"])
+def test_failed_profiling_preserves_ir_without_guessing_timings(monkeypatch, tmp_path, mismatch):
+    _cpu_backend(monkeypatch, compiler=_compiler)
+    if mismatch:
+        different = profiler.KernelCapture((("relu",), ("extra", "extra")), ((0.010,), (0.010,)))
+        monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *args, **kwargs: different)
+    root, data = _debug_relu_pair(tmp_path)
+    reason = "do not match" if mismatch else "NPU measurement unavailable"
+    assert reason in data["run"]["timing_error"] and "speedup" not in data["run"]
+    part, = data["partitions"].values()
+    launches = part["versions"][0]["launches"]
+    assert len(launches) == 2
+    for launch in launches:
+        assert (root / launch["tir"]).is_file()
+        assert "median_us" not in launch
+
+
+@pytest.mark.parametrize("backend, time_ms, ratio, change", [
+    ("tilelang", 0.005, "2.000×", "-50.00%"),
+    ("torch_tilelang_ascend", 0.015, "0.667×", "+50.00%"),
+])
+def test_debug_report_matches_terminal_and_preserves_duplicate_launches(
+    backend, time_ms, ratio, change, tmp_path, monkeypatch, capsys,
+):
+    def measure(runners, inputs, device, repeats, *, raw):
+        assert raw and repeats == 7
+        assert tuple(r.kernel_count for r in runners) == (None, 2)
+        torch.testing.assert_close(runners[0](*inputs), runners[1](*inputs))
+        name = runners[1].kernel_reports[0].name
+        first = (time_ms * 0.4,) * repeats
+        second = (time_ms * 0.6,) * repeats
+        baseline = (0.010,) * (repeats - 1) + (0.090,)
+        return profiler.KernelCapture(
+            (("relu",), (name, name)), (baseline, (time_ms,) * repeats), ((baseline,), (first, second)),
+        )
+
+    _cpu_backend(monkeypatch, compiler=_compiler)
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", measure)
+    root, data = _debug_relu_pair(tmp_path, backend)
+    output = capsys.readouterr().out
+    summary = data["run"]
+    assert summary["metrics"]["数值校验"] == "通过"
+    assert summary["calls_per_round"] == profiler.CALLS_PER_ROUND
+    html = (root / "index.html").read_text()
+    assert f"每轮 {profiler.CALLS_PER_ROUND} 次" in html
+    assert "10.000 µs" in output and ratio in output and change in output
+    assert ratio in html and change in html
+    log = (root / "run.log").read_text()
+    assert data["log"] == log and ratio in log
+    assert 'href="run.log"' in html and 'id="log"' in html
+    part, = data["partitions"].values()
+    version, = part["versions"]
+    rows = summary["timings"]["TileLang"]["kernels"]
+    assert rows[0]["name"] == rows[1]["name"] and rows[0]["name"] in log
+    assert [r["anchor"] for r in rows] == [f"{version['directory']}-{i}" for i in (1, 2)]
+    assert rows[0]["fx"] != rows[1]["fx"]
+    assert [entry["median_us"] for entry in version["launches"]] == pytest.approx([400 * time_ms, 600 * time_ms])
 
 
 def test_zero_kernel_plan_records_selected_ir_without_timing(tmp_path, monkeypatch):
@@ -41,8 +119,6 @@ def test_zero_kernel_plan_records_selected_ir_without_timing(tmp_path, monkeypat
 
 
 def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monkeypatch):
-    from torch_tilelang.compat import profiler
-
     measured = []
 
     def measure(runners, inputs, device, repeats, *, raw):
@@ -81,9 +157,8 @@ def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monke
 def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native graph replayed"))
     config = GraphConfig(debug=str(tmp_path))
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))))
     x = torch.randn(4)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))), x)
     next(iter(gm.graph.nodes)).meta["stack_trace"] = "<script>bad()</script>"
     run = _cpu_backend(monkeypatch, config=config, compiler=_compiler)(gm, (x,))
     for size in (4, 4, 8):
@@ -182,8 +257,7 @@ def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkey
         return kernel
 
     args = torch.randn(2, 3, 7), torch.randn(5, 7)
-    gm = torch.fx.symbolic_trace(project)
-    FakeTensorProp(gm).propagate(*args)
+    gm = _trace(project, *args)
     config = GraphConfig(debug=str(tmp_path))
     run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
     with torch.no_grad():
@@ -205,6 +279,7 @@ def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkey
 
 def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("unexpected profiling"))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     x = torch.randn(4)
     run = _cpu_backend(monkeypatch)(gm, (x,))
@@ -238,8 +313,6 @@ def test_diagnostic_fallback_and_new_graph(tmp_path, monkeypatch):
 
 
 def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
-    from torch_tilelang.compat import profiler
-
     def compiler(func, config):
         if not str(func.attrs["global_symbol"]).startswith("fused"):
             return _compiler(func, config)
@@ -361,7 +434,6 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
 @pytest.fixture
 def native_backend(tmp_path, monkeypatch):
     from torch_tilelang import candidates
-    from torch_tilelang.compat import profiler
     from torch_tilelang.fusion import compare_native
 
     original_capture = profiler.capture_kernel_plans
@@ -414,9 +486,8 @@ def test_input_view_override_excludes_diagnostic_replay(tmp_path, monkeypatch):
 def test_native_launches_keep_order_and_partition_scope(native_backend, tmp_path, capsys):
     from torch_tilelang.lookup import main
 
-    gm = torch.fx.symbolic_trace(lambda x: x.relu().relu().sin().relu())
     x = torch.randn(8)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: x.relu().relu().sin().relu(), x)
     next(n for n in gm.graph.nodes if n.name == "relu").meta["nn_module_stack"] = {"root": ("block", "Activation")}
     run = native_backend(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
@@ -446,8 +517,6 @@ def test_native_launches_keep_order_and_partition_scope(native_backend, tmp_path
 
 
 def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_path, monkeypatch):
-    from torch_tilelang.compat import profiler
-
     calls = []
 
     def measure(runners, inputs, device, repeats):
@@ -456,9 +525,8 @@ def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_pat
         return [(size / 1000,) * repeats]
 
     monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
-    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(x))))
     x = torch.randn(4)
-    FakeTensorProp(gm).propagate(x)
+    gm = _trace(lambda x: torch.relu(torch.sin(torch.relu(x))), x)
     backend = _cpu_backend(monkeypatch, compiler=_compiler)
     plain = backend(gm, (x,))
     torch.testing.assert_close(plain(x), gm(x))
@@ -476,8 +544,6 @@ def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_pat
 
 
 def test_debug_preserves_failure_during_supplemental_timing(tmp_path, monkeypatch):
-    from torch_tilelang.compat import profiler
-
     def measure(runners, inputs, device, repeats):
         if inputs[0].numel() == 4:
             return [(0.001,) * repeats]
@@ -503,7 +569,6 @@ def test_debug_preserves_failure_during_supplemental_timing(tmp_path, monkeypatc
 
 def test_debug_preserves_original_baseline_across_rewrites(tmp_path, monkeypatch):
     from torch_tilelang import candidates
-    from torch_tilelang.compat import profiler
     from torch_tilelang.fusion import select_fusion
 
     def compiler(func, cfg):

@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from torch.utils._pytree import tree_map_only
 
 import tilelang.testing
+from tests.ascend._helpers import _capture_backend
 from torch_tilelang import GraphConfig, make_backend
 
 
@@ -150,8 +151,6 @@ def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
 @pytest.mark.parametrize("bag", [False, True], ids=["paired", "embedding_bag"])
 @torch.inference_mode()
 def test_index_bounds_follow_custom_table_view(dynamo, bag):
-    from tests.ascend.test_backend import _capture_backend
-
     def read(table, rows, aux):
         if bag:
             return F.embedding_bag(rows, table.view(-1, 4), aux, mode="sum")

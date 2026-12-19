@@ -6,8 +6,11 @@ import pytest
 import torch
 
 import tilelang.testing
+from tests.ascend._helpers import _capture_backend
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig, make_backend
+from torch_tilelang.compat import profiler
+from torch_tilelang.errors import MeasurementUnavailableError
 
 
 @contextmanager
@@ -63,8 +66,6 @@ def test_external_monitor_defers_selection_until_first_free_call():
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("shared", [False, True], ids=["separate-stream", "shared-stream"])
 def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, shared):
-    from torch_tilelang.compat import profiler
-
     x = torch.arange(-4., 4., device="npu")
     if profiler._current_mspti_stream() is None:
         pytest.skip("Cannot identify the current hardware stream")
@@ -131,15 +132,9 @@ def test_native_copy_without_compute_kernels_keeps_validated_plan():
 @runtime_targets
 def test_alternating_slice_alignments_reuse_two_measured_plans(target):
     torch._dynamo.reset()
-    reports = []
-    backend = make_backend(GraphConfig(target=target, compare_native=True))
+    backend, reports = _capture_backend(GraphConfig(target=target, compare_native=True))
 
-    def capture(gm, inputs):
-        run = backend(gm, inputs)
-        reports.append(run.graph_report)
-        return run
-
-    compiled = torch.compile(lambda x: x.relu(), backend=capture, fullgraph=True, dynamic=False)
+    compiled = torch.compile(lambda x: x.relu(), backend=backend, fullgraph=True, dynamic=False)
     source = torch.arange(-68., 68., device="npu")
     decisions = {}
     for offset in (4, 1, 8, 5, 4, 1):
@@ -155,7 +150,9 @@ def test_alternating_slice_alignments_reuse_two_measured_plans(target):
 
 
 @tilelang.testing.requires_ascend
-def test_restored_gather_plan_rechecks_mutated_indices():
+@pytest.mark.parametrize("switch", [False, True], ids=["same-plan", "restored-plan"])
+def test_gather_plan_rechecks_mutated_indices(monkeypatch, switch):
+    monkeypatch.setattr(profiler, "capture_kernel_plans", lambda *a, **kw: pytest.fail("cannot bypass index checks"))
     gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
     x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
     i = torch.tensor([0, 1], device="npu")
@@ -163,10 +160,11 @@ def test_restored_gather_plan_rechecks_mutated_indices():
     torch.testing.assert_close(run(x, i), gm(x, i))
     part, = run.graph_report.partitions
     first = part.fusion_decision
-    assert first is not None and part.backend_decision is None
-    j = torch.tensor([1], device="npu")
-    torch.testing.assert_close(run(x, j), gm(x, j))
-    assert part.fusion_decision is not first
+    assert part.compiled and first is not None and part.backend_decision is None
+    if switch:
+        j = torch.tensor([1], device="npu")
+        torch.testing.assert_close(run(x, j), gm(x, j))
+        assert part.fusion_decision is not first
     i.fill_(3)
     with pytest.raises(IndexError, match="dimension 1"):
         run(x, i)
@@ -178,9 +176,6 @@ def test_restored_gather_plan_rechecks_mutated_indices():
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("switch", [False, True])
 def test_unmeasured_plan_recovers_and_then_stays_cached(monkeypatch, switch):
-    from torch_tilelang.compat import profiler
-    from torch_tilelang.errors import MeasurementUnavailableError
-
     calls = []
     capture = profiler.capture_kernel_plans
 
@@ -207,9 +202,6 @@ def test_unmeasured_plan_recovers_and_then_stays_cached(monkeypatch, switch):
 
 @tilelang.testing.requires_ascend
 def test_persistent_capture_failure_is_rate_limited(monkeypatch):
-    from torch_tilelang.compat import profiler
-    from torch_tilelang.errors import MeasurementUnavailableError
-
     attempts = []
 
     def busy(*args, **kwargs):

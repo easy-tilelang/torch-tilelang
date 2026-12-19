@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang import UnsupportedGraphError, fx_to_relax
 from torch_tilelang.capabilities.core import SupportStatus
 from torch_tilelang.capabilities.registry import MODULES, RULES, _METHODS, check_node
@@ -97,9 +97,8 @@ def test_native_operation_keeps_relu_consumer(monkeypatch, dtype, annotated, op)
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_integer_arithmetic_stays_native_even_with_float_result(monkeypatch, dtype):
-    gm = torch.fx.symbolic_trace(lambda i: (i + 1, torch.mul(i, i), i / 2))
     i = torch.tensor([0, 1, -1], dtype=dtype)
-    FakeTensorProp(gm).propagate(i)
+    gm = _trace(lambda i: (i + 1, torch.mul(i, i), i / 2), i)
     run = _cpu_backend(monkeypatch)(gm, (i,))
     assert not run.graph_report.partitions
     torch.testing.assert_close(run(i), gm(i))

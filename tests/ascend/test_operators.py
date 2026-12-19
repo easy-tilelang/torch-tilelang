@@ -15,24 +15,8 @@ from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, s
 from tvm import te, tirx
 
 from tests._ir import calls, nodes
+from tests.ascend._helpers import reduction_program
 from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
-
-
-def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False, dim=-1):
-    source = te.placeholder(shape, dtype=dtype, name="input")
-    dim %= len(shape)
-    axis = te.reduce_axis((0, shape[dim]), name="k")
-    out_shape = shape[:dim] + ((1,) if keepdims else ()) + shape[dim + 1:]
-
-    def expression(*indices):
-        index = (*indices[:dim], axis, *indices[dim + int(keepdims):])
-        return (te.max if op == "max" else te.sum)(source[index], axis=axis)
-
-    reduced = te.compute(out_shape, expression, name="reduced")
-    output = (
-        te.compute(out_shape, lambda *indices: reduced[indices] / tirx.const(shape[dim], dtype), name="mean") if op == "mean" else reduced
-    )
-    return te.create_prim_func([source, output])
 
 
 def gemm_program(m=64, n=64, k=64, dtype="float16", out_dtype="float32", transpose_b=False, bias=False, relu=False, bias_width=None):

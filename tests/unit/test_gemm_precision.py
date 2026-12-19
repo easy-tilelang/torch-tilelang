@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit.test_runtime import _cpu_backend
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang import UnsupportedGraphError, fx_to_relax
 from torch_tilelang.frontend import FP32_MATMUL_ATTR
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
@@ -96,9 +96,8 @@ def test_offline_matmul_precision_survives_lowering_and_fusion(op, shape, dtype,
 
 
 def test_indexed_dot_retains_source_matmul_precision():
-    gm = torch.fx.symbolic_trace(lambda x, y, i, j: torch.bmm(x, y.transpose(1, 2))[:, i, j])
     args = (torch.ones(2, 3, 8), torch.ones(2, 5, 8), torch.arange(2), torch.arange(2))
-    FakeTensorProp(gm).propagate(*args)
+    gm = _trace(lambda x, y, i, j: torch.bmm(x, y.transpose(1, 2))[:, i, j], *args)
     rewrite_bmm_transposes(gm, {})
     mod = fx_to_relax(gm, args, fuse_gather=True)
     assert kernel_count(mod) == 1 and mod["main"].attrs[FP32_MATMUL_ATTR]
