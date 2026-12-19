@@ -1,4 +1,4 @@
-"""Compilation diagnostics must not change execution or guess launch ownership."""
+"""Debug sessions must not change execution or guess launch ownership."""
 
 import json
 from html import escape
@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from torch_tilelang import GraphConfig, diagnostics
+from torch_tilelang import GraphConfig
 from torch_tilelang.compat import profiler
 from torch_tilelang.compat.tilelang import named_primfunc, resolve_graph_context
+from torch_tilelang.debug import session
 from torch_tilelang.frontend import UnsupportedGraphError
 from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _require_native_ascend, _trace
 
@@ -22,7 +23,8 @@ def _compiler(func, config):
 
 
 def _load(run):
-    path = Path(run.graph_report.diagnostics_path)
+    path = Path(run.graph_report.debug_report_path)
+    assert path.name == "index.html" and path.is_file()
     return path.parent, json.loads(path.with_name("report.json").read_text())
 
 
@@ -50,7 +52,7 @@ def test_failed_profiling_preserves_ir_without_guessing_timings(monkeypatch, tmp
     _cpu_backend(monkeypatch, compiler=_compiler)
     if mismatch:
         different = profiler.KernelCapture((("relu",), ("extra", "extra")), ((0.010,), (0.010,)))
-        monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *args, **kwargs: different)
+        monkeypatch.setattr(session, "capture_kernel_plans", lambda *args, **kwargs: different)
     root, data = _debug_relu_pair(tmp_path)
     reason = "do not match" if mismatch else "NPU measurement unavailable"
     assert reason in data["run"]["timing_error"] and "speedup" not in data["run"]
@@ -82,7 +84,7 @@ def test_debug_report_matches_terminal_and_preserves_duplicate_launches(
         )
 
     _cpu_backend(monkeypatch, compiler=_compiler)
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", measure)
+    monkeypatch.setattr(session, "capture_kernel_plans", measure)
     root, data = _debug_relu_pair(tmp_path, backend)
     output = capsys.readouterr().out
     summary = data["run"]
@@ -130,7 +132,7 @@ def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monke
         eager, compiled = (0.004,) * repeats, (0.002,) * repeats
         return profiler.KernelCapture((("relu",), (name,)), (eager, compiled), ((eager,), (compiled,)))
 
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", measure)
+    monkeypatch.setattr(session, "capture_kernel_plans", measure)
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     backend = _cpu_backend(monkeypatch, compiler=_compiler)
     run = backend(gm, (torch.randn(4),), options={"debug": str(tmp_path)})
@@ -154,8 +156,8 @@ def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monke
     assert "speedup" not in data["run"] and "int64" in data["run"]["timing_error"]
 
 
-def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native graph replayed"))
+def test_debug_boundaries_and_repeated_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native graph replayed"))
     config = GraphConfig(debug=str(tmp_path))
     x = torch.randn(4)
     gm = _trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))), x)
@@ -277,22 +279,23 @@ def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkey
     assert not version["warnings"] and not version["unmapped"]
 
 
-def test_diagnostics_disabled_or_unwritable(tmp_path, monkeypatch):
+def test_debug_disabled_or_unwritable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("unexpected profiling"))
+    monkeypatch.setattr(session, "capture_kernel_plans", lambda *a, **kw: pytest.fail("unexpected profiling"))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
     x = torch.randn(4)
     run = _cpu_backend(monkeypatch)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
-    assert not list(tmp_path.iterdir()) and run.graph_report.diagnostics_path is None
+    assert not list(tmp_path.iterdir()) and run.graph_report.debug_report_path is None
     file = tmp_path / "file"
     file.touch()
     config = GraphConfig(debug=str(file))
     run = _cpu_backend(monkeypatch, config=config)(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
+    assert run.graph_report.debug_report_path is None
 
 
-def test_diagnostic_fallback_and_new_graph(tmp_path, monkeypatch):
+def test_debug_fallback_and_new_graph(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=True))
     gm = torch.fx.symbolic_trace(lambda x: x + 1)
@@ -368,7 +371,7 @@ def test_failure_preserves_attempted_primitive_and_exception(tmp_path, monkeypat
     assert (root / plan["ir"]).is_file()
 
 
-def test_cache_key_is_independent_of_diagnostics():
+def test_cache_key_is_independent_of_debug():
     from tilelang import tvm
     from torch_tilelang.autotune import LoweredPlan, Schedule, _key
 
@@ -381,7 +384,7 @@ def test_cache_key_is_independent_of_diagnostics():
 
 
 def test_graph_identity_uses_structure_and_inputs():
-    from torch_tilelang.diagnostic_identity import graph_digest
+    from torch_tilelang.debug.identity import graph_digest
 
     x = torch.rand(4)
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + 1))
@@ -419,6 +422,7 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
     version = next(iter(data["partitions"].values()))["versions"][0]
     launch = version["launches"][0]
     html = (tmp_path / "graphs.html").read_text()
+    assert f'href="{path.name}/index.html">调试报告</a>' in html
     assert f'{path.name}/index.html#{version["directory"]}-1' in html
     assert f'{second.name}/{launch["tir"]}' in html
     assert "graph-broken" not in html
@@ -458,7 +462,7 @@ def native_backend(tmp_path, monkeypatch):
 
 
 def test_native_winner_keeps_selection_evidence_without_tilelang_speedup(native_backend, monkeypatch):
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native winner replayed"))
+    monkeypatch.setattr(session, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native winner replayed"))
     gm = torch.fx.symbolic_trace(lambda x: x.relu().relu())
     x = torch.randn(8)
     run = native_backend(gm, (x,))
@@ -470,8 +474,8 @@ def test_native_winner_keeps_selection_evidence_without_tilelang_speedup(native_
     assert run.graph_report.partitions[0].native_calls == 1
 
 
-def test_input_view_override_excludes_diagnostic_replay(tmp_path, monkeypatch):
-    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("custom input replayed"))
+def test_input_view_override_excludes_debug_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "capture_kernel_plans", lambda *a, **kw: pytest.fail("custom input replayed"))
     x = torch.randn(8)
     x.view = lambda *args: pytest.fail("unexpected view")
     gm = torch.fx.symbolic_trace(lambda x: x.relu())

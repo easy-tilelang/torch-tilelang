@@ -538,7 +538,7 @@
     <h2 id="pipeline-title"><svg class="section-icon" aria-hidden="true"><use href="#i-route"/></svg>编译流程</h2>
     <p class="flow-example">
       <code>torch.relu(x + bias) * bias</code>
-      <span><a href="01_install.md#first-run">运行示例</a> · <a href="02_usage.md#diagnostics">读编译报告</a></span>
+      <span><a href="01_install.md#first-run">运行示例</a> · <a href="02_usage.md#debug">读调试报告</a></span>
     </p>
   </div>
   <div class="flow-card">
@@ -954,7 +954,7 @@
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 501,
+    "start": 500,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -971,7 +971,7 @@
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 361,
+    "start": 360,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",

@@ -8,7 +8,7 @@ import torch
 
 
 def graph_digest(gm, inputs):
-    from .ordered import target_name
+    from ..ordered import target_name
 
     indices = {node: i for i, node in enumerate(gm.graph.nodes)}
 

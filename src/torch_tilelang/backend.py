@@ -20,7 +20,7 @@ from .capabilities.views import is_dtype_query
 from .compat import profiler
 from .compat.tilelang import KernelReport
 from .config import GraphConfig
-from .diagnostics import Diagnostics, record
+from .debug import DebugSession, record, report_timing
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
 from .fx_embedding_bag import BAG_SUM_TARGETS, materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
@@ -62,7 +62,7 @@ class GraphReport:
     partitions: list[PartitionReport] = field(default_factory=list)
     fallback_reason: str | None = None
     native_nodes: list[NativeNodeReport] = field(default_factory=list)
-    diagnostics_path: str | None = None
+    debug_report_path: str | None = None
 
 
 def _expand_rms_norm_modules(gm):
@@ -185,7 +185,7 @@ class _CompiledPartition(torch.nn.Module):
         self._plans: list[_CompiledPartition._Plan] = []
         self._reported_plan = None
         self._target_backend = report.target_backend
-        self.diagnostics = None
+        self.debug_session: DebugSession | None = None
         self._compile_lock = threading.Lock()
 
     def _import(self, args):
@@ -245,8 +245,7 @@ class _CompiledPartition(torch.nn.Module):
         runner = self._optimize(mod, baseline, args, pool, joint)
         if native and not runner.has_runtime_guards:
             compare_native(runner, self.reference, args, device, pool=pool if joint and runner.runner is baseline else None)
-        if self.diagnostics:
-            from .diagnostics import report_timing
+        if self.debug_session is not None:
             report_timing(baseline, getattr(runner, "runner", runner), args)
         return runner, None, mode
 
@@ -288,16 +287,16 @@ class _CompiledPartition(torch.nn.Module):
 
     def _new_plan(self, signature, args):
         prepare = self._prepare_dispatch if signature is None else self._prepare
-        if self.diagnostics is None:
+        if self.debug_session is None:
             runner, reason, mode = prepare(args)
         else:
-            with self.diagnostics.capture(self.report.name, args):
+            with self.debug_session.capture(self.report.name, args):
                 runner, reason, mode = prepare(args)
                 record("event", "final", fallback=reason, execution=getattr(runner, "execution_backend", None),
                        decision=getattr(runner, "backend_decision", None) or getattr(runner, "fusion_decision", None))
                 record("finish", runner)
                 if reason is None:
-                    self.diagnostics.benchmark(self.reference, runner, args)
+                    self.debug_session.benchmark(self.reference, runner, args)
         if reason is None:
             dispatch = tuple((i, True) for i in runner.reshape_inputs)
         else:
@@ -453,28 +452,28 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         if not debug:
             return compile_graph(gm, example_inputs, local_config, context)
         try:
-            dump = Diagnostics(debug, gm, example_inputs, local_config)
+            debug_session = DebugSession(debug, gm, example_inputs, local_config)
         except Exception:
-            logger.warning("Cannot initialize graph diagnostics", exc_info=True)
+            logger.warning("Cannot initialize debug session", exc_info=True)
             return compile_graph(gm, example_inputs, local_config, context)
         try:
-            return compile_graph(gm, example_inputs, local_config, context, dump)
+            return compile_graph(gm, example_inputs, local_config, context, debug_session)
         except Exception as error:
-            dump.data["error"] = f"{type(error).__name__}: {error}"
+            debug_session.data["error"] = f"{type(error).__name__}: {error}"
             try:
-                dump.save()
-                logger.warning("Compilation failed. Diagnostics in %s", dump.root)
+                debug_session.save()
+                logger.warning("Compilation failed. Debug report in %s", debug_session.root)
             except Exception:
-                logger.warning("Cannot write graph diagnostics", exc_info=True)
+                logger.warning("Cannot write debug report", exc_info=True)
             raise
 
-    def compile_graph(gm, example_inputs, local_config, context, dump=None):
+    def compile_graph(gm, example_inputs, local_config, context, debug_session=None):
         def publish(run, graph=None, sources=None):
-            if dump is not None:
+            if debug_session is not None:
                 try:
-                    dump.plan(run.graph_report, graph, sources)
+                    debug_session.plan(run.graph_report, graph, sources)
                 except Exception:
-                    logger.warning("Cannot publish graph diagnostics", exc_info=True)
+                    logger.warning("Cannot publish debug report", exc_info=True)
             return run
 
         # Exported graphs retain their original compile ID. Only a graph from

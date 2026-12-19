@@ -1,19 +1,20 @@
-"""Find original FX graphs and selected kernels in offline diagnostics."""
+"""Find original FX graphs and selected kernels in offline debug reports."""
 
 import argparse
 from pathlib import Path
 
-from .diagnostic_index import graph_text, reports, row_text
+from .debug import DEFAULT_DEBUG_DIR
+from .debug.index import graph_text, reports, row_text
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("query", nargs="?", default="", help="Graph or kernel hash, kernel name, FX node or module")
-    parser.add_argument("--root", type=Path, default=Path("torch_tilelang_debug"))
+    parser.add_argument("--root", type=Path, default=Path(DEFAULT_DEBUG_DIR))
     args = parser.parse_args(argv)
     root = args.root.expanduser().absolute()
     if not root.is_dir():
-        parser.error(f"Diagnostic directory does not exist: {root}")
+        parser.error(f"Debug report directory does not exist: {root}")
     query = args.query.strip().lower()
     count = 0
     for item in reports(root):

@@ -124,7 +124,7 @@ def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
 
 
 @tilelang.testing.requires_ascend
-def test_one_click_diagnostics_tracks_grouped_launch(tmp_path):
+def test_debug_report_tracks_grouped_launch(tmp_path):
     import json
 
     def model(idx, off, a, b):

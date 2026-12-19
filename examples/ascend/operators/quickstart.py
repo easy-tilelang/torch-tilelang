@@ -1,4 +1,4 @@
-"""编译一个 PyTorch 函数，对照原生结果并生成编译报告。"""
+"""编译一个 PyTorch 函数，对照原生结果并生成调试报告。"""
 
 import torch
 import torch_npu  # noqa: F401 - 注册 NPU 设备

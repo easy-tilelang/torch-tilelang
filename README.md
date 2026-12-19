@@ -23,8 +23,8 @@
 
 | 篇目 | 读完能做什么 |
 | --- | --- |
-| 01 · [安装与首次运行](docs/01_install.md) | 在 NPU 上跑通上面的例子，生成编译报告 |
-| 02 · [使用与诊断](docs/02_usage.md) | 看懂报告，把后端接入已有代码 |
+| 01 · [安装与首次运行](docs/01_install.md) | 在 NPU 上跑通上面的例子，生成调试报告 |
+| 02 · [使用与调试](docs/02_usage.md) | 看懂报告，把后端接入已有代码 |
 | 03 · [编译原理](docs/03_compilation.md) | 从 PyTorch 计算图追到内核，理解方案选择和复用 |
 | 04 · [项目路线图](docs/04_roadmap.md) | 了解已知限制、后续优先级和验收标准 |
 
@@ -37,7 +37,7 @@
 | 如何配置环境和编译目标 | [工具链检查](docs/01_install.md#toolchain) · [后端选项](docs/02_usage.md#options) |
 | 有哪些可直接运行的示例 | [首次编译](examples/ascend/operators/quickstart.py) · [混合分区](examples/ascend/operators/partition.py) · [整网分类](examples/ascend/end_to_end/classification.py) |
 | 哪些输入和算子可以编译 | [输入范围](docs/02_usage.md#scope) · [算子支持表](docs/operators.md#operators) |
-| 如何从内核追到 PyTorch 代码 | [读编译报告](docs/02_usage.md#diagnostics) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
+| 如何从内核追到 PyTorch 代码 | [读调试报告](docs/02_usage.md#debug) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
 | 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [历史实验结论](docs/benchmarks.md#findings) |
 | 哪个模块负责哪一步 | [交互式编译流程](docs/architecture.html#pipeline) · [模块依赖图](docs/architecture.html#modules) |
 | 如何扩展算子 | [准入规则](docs/operators.md#operator-registry) · [新增算子](docs/operators.md#add-operator) · [验证命令](docs/01_install.md#verification) |

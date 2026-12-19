@@ -20,7 +20,7 @@ from torch.utils import _pytree
 from tilelang import tvm
 from tvm import relax, tirx
 
-from .diagnostics import record
+from .debug import record
 from .compat import profiler
 from .errors import MeasurementUnavailableError
 from .layout import compute_device, storage_op

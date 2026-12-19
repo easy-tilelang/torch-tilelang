@@ -1,6 +1,6 @@
 # 编译原理
 
-[← 使用与诊断](02_usage.md) · 第 3 / 4 篇 · [项目路线图 →](04_roadmap.md)
+[← 使用与调试](02_usage.md) · 第 3 / 4 篇 · [项目路线图 →](04_roadmap.md)
 
 回到[首次运行](01_install.md#first-run)的 `torch.relu(x + bias) * bias`。打开这次的 `index.html`，跟着文件链接看三个 FX 调用如何变成设备内核。若最终保留了三个内核，可对照「候选与调优记录」看融合在哪一步停下。
 
@@ -150,7 +150,7 @@ print(mod["main"].script())
 
 两者处理的输出都有 `7 × 65 = 455` 个元素。按当前[逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py)，一个 1024 元素的块就能覆盖输出。末维 65 不适合四路向量访存，128 个线程按标量处理。搜索 `threadIdx.x` 可以核对线程数，搜索 `455` 可以看到防止越界的条件。
 
-调度后，[编译适配层](../src/torch_tilelang/compat/tilelang.py) 调用 `tilelang.compile(func, target=config.target, out_idx=[])`。输出缓冲区由 PyTorch 分配。内核名中的 8 位 ID 来自编译目标和调度后的 TIR，便于在[诊断报告](02_usage.md#diagnostics)与性能工具之间查找同一内核。
+调度后，[编译适配层](../src/torch_tilelang/compat/tilelang.py) 调用 `tilelang.compile(func, target=config.target, out_idx=[])`。输出缓冲区由 PyTorch 分配。内核名中的 8 位 ID 来自编译目标和调度后的 TIR，便于在[调试报告](02_usage.md#debug)与性能工具之间查找同一内核。
 
 <details>
 <summary>其他算子如何选择调度？</summary>
@@ -210,7 +210,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 ## 5. 怎样判定候选更快
 
-分区选优要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。报告顶部的[整图性能对比](02_usage.md#diagnostics)在选优完成后单独采集，结果只用于诊断。
+分区选优要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。调试报告顶部的[FX 图实测](02_usage.md#debug)在选优完成后单独采集，结果不参与选优。
 
 | 比较 | [采用候选的条件](../src/torch_tilelang/fusion.py) |
 | --- | --- |

@@ -36,7 +36,7 @@ def _run(run):
 def _timings(run):
     timings = run["timings"]
     comparison = " 与 ".join(_e(name) for name in timings)
-    yield f'<h3 id="timings">FX 图诊断实测 · {comparison}</h3>'
+    yield f'<h3 id="timings">FX 图实测 · {comparison}</h3>'
     if "speedup" in run:
         ratio = run["speedup"]
         yield (f'<p class="speedup">TileLang 相对 Eager 加速比　<b>{ratio:.3f}×</b>'
@@ -254,7 +254,7 @@ def _sections(data):
     yield (f'<p><a href="../graphs.html">← 搜索全部报告</a>　{_e(data["model"])}　'
            f'Graph Hash <b title="{_e(data["graph_digest"])}">{_e(data["graph_hash"])}</b>　'
            f'{_e(data["created_at"])}</p>')
-    yield '<header>TORCH · TILELANG　 /　 ASCEND</header><h1>编译诊断</h1>'
+    yield '<header>TORCH · TILELANG　 /　 ASCEND</header><h1>调试报告</h1>'
     versions = [f'{name} {_e(data[key])}' for key, name in
                 (("torch_version", "PyTorch"), ("torch_npu_version", "torch_npu"), ("tilelang_version", "TileLang")) if data.get(key)]
     if versions:
@@ -323,7 +323,7 @@ def render(data):
 
 
 _HEAD = """<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TileLang · 编译诊断</title><style>
+<title>TileLang · 调试报告</title><style>
 *{box-sizing:border-box}body{margin:auto;padding:32px 4%;max-width:1550px;background:#f5f7fa;color:#182f45;font:14px/1.6 system-ui}
 header,b{color:#07675e}header{letter-spacing:2px;font-weight:700}section{background:white;padding:18px 24px;border:1px solid #d8e1eb;
 border-radius:12px;margin-bottom:24px}nav{position:sticky;top:0;background:#182f45;padding:12px;border-radius:8px;z-index:1}
