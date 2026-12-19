@@ -1,7 +1,7 @@
 """Check a parameterized Bias + ReLU + Scale module through torch.compile.
 
 Run directly or with pytest; --device, --dtype and --seed are optional:
-    python examples/ascend/test_torch_compile_elementwise.py
+    python examples/ascend/operators/test_torch_compile_elementwise.py
 """
 
 import sys
@@ -10,7 +10,6 @@ import pytest
 import torch
 
 
-pytestmark = pytest.mark.ascend
 SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
 
 

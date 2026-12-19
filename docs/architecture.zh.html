@@ -579,7 +579,7 @@
 <section id="pipeline" class="content-section" aria-labelledby="pipeline-title">
   <div class="section-heading">
     <h2 id="pipeline-title"><svg class="section-icon" aria-hidden="true"><use href="#i-route"/></svg>编译流程</h2>
-    <p>五个阶段都跟踪 <code>torch.relu(x + bias) * bias</code>。输入 <code>x</code> 有 7 行、65 列，每一行共用同一组 65 个偏置值。后端自动比较原始基线与融合候选。<a data-preview="example" href="../examples/ascend/test_torch_compile.py">查看仓库示例</a></p>
+    <p>五个阶段都跟踪 <code>torch.relu(x + bias) * bias</code>。输入 <code>x</code> 有 7 行、65 列，每一行共用同一组 65 个偏置值。后端自动比较原始基线与融合候选。<a data-preview="example" href="../examples/ascend/operators/test_torch_compile.py">查看仓库示例</a></p>
   </div>
   <div class="flow-card">
     <div class="flow-steps" aria-label="编译流程阶段">
@@ -1046,7 +1046,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
           <div class="trace-shapes"><code>x [7, 65]</code><code>bias [65]</code></div>
           <p><code>bias</code> 广播到 7 行。三个相邻算子都受支持，Dynamo 交付的 FX 图可划成一个 TileLang 分区。</p>
           <p>原始基线包含三个 <code>call_tir</code>，融合后只需一个内核。两种方案都要对照 PyTorch eager 校验形状为 <code>[7, 65]</code> 的结果。本例使用默认配置，融合候选胜出时只启动一个内核，否则执行三个基线内核。</p>
-          <a class="source-link" data-preview="example" href="../examples/ascend/test_torch_compile.py"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>预览示例源码</a>
+          <a class="source-link" data-preview="example" href="../examples/ascend/operators/test_torch_compile.py"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>预览示例源码</a>
         </div>
       </div>
       <div class="related"><strong>继续阅读</strong><a data-preview="install" href="install.zh.md">安装与环境验证</a><a data-preview="walkthrough" href="ascend-walkthrough.zh.md">Ascend 后端详细走读</a><a data-preview="test" href="../tests/ascend/test_backend.py">后端集成测试</a></div>
@@ -1428,9 +1428,9 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
     ]
   },
   "example": {
-    "file": "../examples/ascend/test_torch_compile.py",
+    "file": "../examples/ascend/operators/test_torch_compile.py",
     "symbol": "test_torch_compile",
-    "start": 17,
+    "start": 16,
     "lines": [
       "@pytest.mark.parametrize(\"options\", [",
       "    pytest.param({}, id=\"default\"),",

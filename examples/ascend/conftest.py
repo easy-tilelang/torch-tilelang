@@ -1,4 +1,4 @@
-"""Optional pytest settings for the standalone Ascend functional examples."""
+"""Shared pytest settings for Ascend operator and end-to-end examples."""
 
 import pytest
 import torch
@@ -24,7 +24,9 @@ def pytest_generate_tests(metafunc):
     names = supported if requested == "all" else (requested,)
     values = []
     for name in names:
-        marks = () if name in supported else pytest.mark.skip(reason=f"{metafunc.module.__name__} supports {', '.join(supported)}")
+        marks = [pytest.mark.ascend]
+        if name not in supported:
+            marks.append(pytest.mark.skip(reason=f"{metafunc.module.__name__} supports {', '.join(supported)}"))
         values.append(pytest.param(getattr(torch, name), id=name, marks=marks))
     metafunc.parametrize("dtype", values)
 

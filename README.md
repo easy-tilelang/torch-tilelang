@@ -87,10 +87,10 @@ flowchart TD
 
 ## 如何判断优化是否有效
 
-按[安装手册](docs/install.zh.md)配置好昇腾环境后，在仓库根目录运行[三层全连接分类示例](examples/ascend/test_torch_compile_classification.py)。默认使用 Eager。要对比 TileLang 与 Eager 的性能并保存报告，运行以下命令。
+昇腾示例按用途分为[算子与子图验证](examples/ascend/operators/)和[整网推理](examples/ascend/end_to_end/)。按[安装手册](docs/install.zh.md)配置好环境后，在仓库根目录运行[三层全连接分类示例](examples/ascend/end_to_end/test_torch_compile_classification.py)。默认使用 Eager。要对比 TileLang 与 Eager 的性能并保存报告，运行以下命令。
 
 ```bash
-python examples/ascend/test_torch_compile_classification.py --backend=tilelang --debug
+python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=tilelang --debug
 ```
 
 示例是一个可独立运行的 Python 文件，使用固定种子生成合成数据，在 CPU 上训练，在 NPU 上推理。无需下载数据或安装 pytest。可用 `--backend` 选择当前环境中支持该计算的 `torch.compile` 后端，例如 `--backend=npugraph_ex`。

@@ -6,7 +6,6 @@ import pytest
 import torch
 
 
-pytestmark = pytest.mark.ascend
 SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
 
 

@@ -200,7 +200,7 @@
           <div>
             <dt>FX 转 Relax 与 TIR</dt>
             <dd><code>import_partition</code> 按实际操作数复核分区并导入 Relax，用 <code>LegalizeOps</code> 生成 <code>call_tir</code>。例如 <code>relu(x + bias) * bias</code> 的原始基线包含三次内核调用。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/frontend.py">图转换</a><a href="../examples/ascend/test_torch_compile.py">最小示例</a><a href="../tests/ascend/test_backend.py">内核计数测试</a></dd>
+            <dd class="refs"><a href="../src/torch_tilelang/frontend.py">图转换</a><a href="../examples/ascend/operators/test_torch_compile.py">最小示例</a><a href="../tests/ascend/test_backend.py">内核计数测试</a></dd>
           </div>
           <div>
             <dt>分区与回退</dt>
@@ -249,12 +249,12 @@
           <div>
             <dt>归约、Softmax 与 RMSNorm</dt>
             <dd><code>sum</code>、<code>mean</code>、<code>amax</code> 和 Softmax 有末轴及三维输入中间轴的调度路径。四维及以上浮点张量支持沿倒数第二轴求和。满足融合条件的连续末两轴交替归一化可由<a href="../src/torch_tilelang/schedules/ascend/normalization.py">单内核</a>执行。通用归约沿归约轴每块最多处理 16384 个元素。部分 BF16 和 FP32 末轴 Softmax 可用单内核。标准 <code>nn.RMSNorm</code> 复用末轴归约，支持有无权重以及默认或显式 <code>eps</code>。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
+            <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/operators/test_torch_compile_softmax.py">Softmax</a><a href="../examples/ascend/operators/test_torch_compile_rmsnorm.py">RMSNorm</a></dd>
           </div>
           <div>
             <dt>矩阵乘与后处理</dt>
             <dd>二维 GEMM 和三维 <code>torch.bmm</code> 支持类型一致的 FP16、BF16 或 FP32 静态输入，Cube 路径的 M、N、K 尾块依赖 TileLang 提供 <code>AscendInsertOOBPadding</code>。三维批量矩阵乘要求两个输入批次数相同。二维 GEMM 还支持融合匹配的 bias + ReLU。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 规则</a><a href="../examples/ascend/test_torch_compile_gemm_bias_relu.py">组合示例</a><a href="../tests/ascend/test_operators.py">边界测试</a></dd>
+            <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 规则</a><a href="../examples/ascend/operators/test_torch_compile_gemm_bias_relu.py">组合示例</a><a href="../tests/ascend/test_operators.py">边界测试</a></dd>
           </div>
         </dl>
       </section>
@@ -325,7 +325,7 @@
           <dd>一维输入的 <code>mean</code> 返回标量时由 Torch 执行，包括 <code>x.mean()</code> 和 <code>x.mean(-1)</code>。<code>x.mean(-1, keepdim=True)</code>、<code>x.sum()</code> 和 <code>x.amax(-1)</code> 可编译。对于连续输入 <code>[B,M,N]</code>，指定 <code>dim=1</code> 或 <code>dim=-2</code> 时，内核直接沿 M 读取每一列，返回 <code>[B,N]</code> 或 <code>[B,1,N]</code>。尾块只读有效元素，均值按完整归约轴长度缩放。<code>amax</code> 传递 NaN，全为负无穷时返回负无穷。紧凑输入缓冲区最多容纳 2<sup>31</sup>−1 个元素。带索引的 <code>max(dim)</code> 仍由 Torch 处理。</dd>
           <dd>末轴 Softmax 满足<a href="ascend-walkthrough.zh.md#453-调度">单内核调度条件</a>时，前端生成一个包含完整计算的 <code>call_tir</code>。调度器核对函数体后，在一个内核中用 FP32 逐行计算最大值、指数、总和及归一化结果。其他受支持的 Softmax 沿用分解计算。<a href="../src/torch_tilelang/softmax.py">前端计算定义</a> · <a href="../src/torch_tilelang/schedules/ascend/softmax.py">专用调度</a></dd>
           <dd>三维中间轴长度为 1 时，<code>sum</code> 和 <code>mean</code> 将该值写入独立输出，保留负零。已在 Ascend 950PR 上复现：FP32 <code>[2,9,3]</code> 全为 <code>-0.0</code> 时，中间轴求和和均值在 AscendC、PTO 返回 <code>+0.0</code>，同设备 eager 返回 <code>-0.0</code>。末轴归约也存在这种零符号差异。若基线首次校验遇到该差异，后端会报告错误。相同输入签名的后续调用会复用已选内核。</dd>
-          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/test_torch_compile_softmax.py">Softmax 示例</a></dd>
+          <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">归约规则</a><a href="../examples/ascend/operators/test_torch_compile_softmax.py">Softmax 示例</a></dd>
         </div>
         <div>
           <dt>拼接、成对索引与分段求和</dt>
@@ -342,7 +342,7 @@
           <dd class="refs"><a href="../src/torch_tilelang/schedules/ascend/operators.py">GEMM 调度</a><a href="../tests/ascend/test_backend.py">批量矩阵乘与融合图测试</a></dd>
         </div>
       </dl>
-      <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。<code>width</code> 必须等于输入的末轴长度，整个输入最多包含 2<sup>31</sup>−1 个元素。宽度为 32769 时，均方值的归约分三块计算，分母为 32769。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。真机数值测试包含宽度 32769。对宽度 2<sup>31</sup>−1 的模型，<a href="../tests/ascend/test_operators.py">边界测试</a>使用 meta 输入检查生成的内核源码。<a href="../examples/ascend/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
+      <p class="section-intro"><strong>RMSNorm。</strong> <code>torch.compile(nn.RMSNorm(width), backend="tilelang")</code> 在静态推理图上复用平方、末轴均值、rsqrt 和乘法内核。<code>width</code> 必须等于输入的末轴长度，整个输入最多包含 2<sup>31</sup>−1 个元素。宽度为 32769 时，均方值的归约分三块计算，分母为 32769。输入和可选权重支持 FP16、BF16、FP32。中间计算和权重乘法使用 FP32，最后转回输入类型。<code>eps=None</code> 使用 FP32 的机器精度。真机数值测试包含宽度 32769。对宽度 2<sup>31</sup>−1 的模型，<a href="../tests/ascend/test_operators.py">边界测试</a>使用 meta 输入检查生成的内核源码。<a href="../examples/ascend/operators/test_torch_compile_rmsnorm.py">标准模块与手写公式示例</a></p>
       <p class="section-intro"><strong>原生边界。</strong> <code>sin</code>、<code>cos</code>、<code>tanh</code> 在图中可交给 Torch 执行。GELU 的 <code>approximate="tanh"</code> 模式及 FP16、FP32 输入也由 Torch 执行。有序分区将 <code>F.silu(x, inplace=True)</code> 和 <code>aten.silu.out</code> 留给 Torch，以保留写回和返回别名。<a href="../src/torch_tilelang/capabilities/registry.py">FX 算子准入</a></p>
     </section>
 

@@ -1,8 +1,8 @@
 """Train a small classifier on synthetic data and run inference.
 
-    python examples/ascend/test_torch_compile_classification.py
-    python examples/ascend/test_torch_compile_classification.py --backend=npugraph_ex
-    python examples/ascend/test_torch_compile_classification.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/test_torch_compile_classification.py
+    python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=npugraph_ex
+    python examples/ascend/end_to_end/test_torch_compile_classification.py --backend=tilelang --debug
 """
 
 import argparse

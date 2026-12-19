@@ -28,7 +28,7 @@
 | 顺序 | 建议交付 | 验收 |
 | --- | --- | --- |
 | P0　已完成：登记 ATen 重载并检查命名空间 | 分区器会检查调用目标，外部算子可保留原实现。直接 FX 入口也核对调用身份，拒绝未支持的 ATen 重载与同名外部函数。[算子身份与重载检查](../src/torch_tilelang/fx_ops.py) | 已在 AscendC、PTO 上验证：当 `vendor::add(x,y)` 执行减法时，`aten.add.Tensor(vendor::add(x,y),y)` 的结果始终等于 `x`。仅编译标准加法。[回归用例](../tests/unit/test_runtime.py) |
-| P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/test_torch_compile_rmsnorm.py) |
+| P1a　已完成：常见推理入口 | 非原位 SiLU 使用单内核。标准 `nn.RMSNorm` 使用 FP32 计算末轴统计量和可选的权重乘法。 | AscendC、PTO 均用三种浮点类型对照 eager。RMSNorm 覆盖有无权重、默认及显式 `eps`，以及首次编译后的权重更新。[真机用例](../tests/ascend/test_backend.py) · [RMSNorm 示例](../examples/ascend/operators/test_torch_compile_rmsnorm.py) |
 | P1b　已完成：扩展归约 | `sum/mean/amax` 支持长末轴和三维输入的中间轴。Softmax 复用这两种归约，单末轴 RMSNorm 复用长行均值。 | 通过 `torch.compile` 验证。中间轴用 `[2,16385,7]` 的单元素尾块及等长轴上的非对称数据检查寻址、均值分母和 `keepdim`。另覆盖 NaN、全负无穷、部分零符号组合和 RMSNorm 权重更新。[真机回归](../tests/ascend/test_backend.py) |
 | P1c　已完成二维 GEMM 尾块和三维批量矩阵乘 | `torch.bmm`、`Tensor.bmm` 和 `aten.bmm.default` 支持 `[B,M,K] × [B,K,N] → [B,M,N]`。Cube 按批次读写有效行列并补齐 K 尾块。K 为 1 时，三维 `bmm` 以及二维 FP16 矩阵乘用逐元素乘法保留零的符号。 | AscendC 和 PTO 已覆盖二维尾块与 bias + ReLU，以及三维 B 为 1、3 的对齐和非对齐输入。`[3,17,33] × [3,33,19]` 的稀疏样例在三个批次的末行末列分别得到 10、16、22。[图执行测试](../tests/ascend/test_backend.py) · [直接内核测试](../tests/ascend/test_operators.py) |
 | P1d　已完成 BF16 末轴 Softmax 热点 | 五种 PyTorch 入口共用参数解析。连续、零偏移的 BF16 `[B,M,128]` 沿末轴计算并输出 BF16 时，在一个内核中完成 FP32 归约和归一化。 | 两条后端上，`[4,128,128]` 的独立 Softmax 从 7 次内核调用降至 1 次，完整注意力从 14 次降至 8 次，保留单分区、两次编译的 `bmm` 和零回退。[真机用例](../tests/ascend/test_softmax_backend.py) · [配对计时](benchmarks/transformer/README.zh.md) |

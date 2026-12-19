@@ -182,12 +182,14 @@ python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 
 ### 4.3 NPU 端到端验证
 
+用 pytest 运行 [算子与子图示例](../examples/ascend/operators/) 或 [整网示例](../examples/ascend/end_to_end/) 时，两者共用 `--device`、`--dtype` 和 `--seed`。直接用 Python 运行整网示例时，参见 [后端选择与性能对比](../README.md#如何判断优化是否有效)。
+
 ```bash
 # 在可见设备中的第一张卡验证 AscendC 的默认行为和显式开启原生比较的行为
-TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/test_torch_compile.py -m "not pto" --device npu:0
+TILELANG_DEFAULT_TARGET=ascendc python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m "not pto" --device npu:0
 
 # 验证显式 PTO，并指定 dtype 和随机种子
-python -m pytest -q -ra examples/ascend/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
+python -m pytest -q -ra examples/ascend/operators/test_torch_compile.py -m pto --device npu:0 --dtype bfloat16 --seed 0
 
 # 分别验证 AscendC 和 PTO 目标下的编译分区、内核数和执行报告
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels

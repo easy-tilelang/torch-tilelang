@@ -1,6 +1,6 @@
 # Ascend 后端编译流程走读
 
-本文跟踪 `torch.relu(x + bias) * bias` 从 Dynamo 捕获到 NPU 执行的过程。第 4 节说明如何查看实际分区、内核调用和回退原因，第 8 节给出完整示例的运行命令。[示例源码](../examples/ascend/test_torch_compile.py) · [安装手册](install.zh.md)
+本文跟踪 `torch.relu(x + bias) * bias` 从 Dynamo 捕获到 NPU 执行的过程。第 4 节说明如何查看实际分区、内核调用和回退原因，第 8 节给出完整示例的运行命令。[示例源码](../examples/ascend/operators/test_torch_compile.py) · [安装手册](install.zh.md)
 
 ## 1. 阅读前准备
 
@@ -133,7 +133,7 @@ def model(x, bias):
 | 3 | 后端在 FX 图中划出分区，返回带 `graph_report` 的可调用对象 | [分区与报告](../src/torch_tilelang/backend.py) |
 | 4 | 分区首次收到实际输入时，转换 FX、调度并编译内核，校验后评估调度和融合候选。开启原生比较后再评估 Torch 方案 | [_CompiledPartition](../src/torch_tilelang/backend.py) |
 | 5 | 按签名复用选中的执行方案，在当前 NPU 流上计算并返回 Torch 张量 | [TorchGraphRunner](../src/torch_tilelang/runtime.py) |
-| 6 | 示例用 `torch.testing.assert_close` 比较编译版与 eager 结果 | [test_torch_compile](../examples/ascend/test_torch_compile.py) |
+| 6 | 示例用 `torch.testing.assert_close` 比较编译版与 eager 结果 | [test_torch_compile](../examples/ascend/operators/test_torch_compile.py) |
 
 ### 4.2 阶段 1：测试入口与 fixture
 
@@ -624,13 +624,13 @@ python -m pip install --no-deps -e .
 
 ```bash
 # 主示例的全部九种组合，default 和 compare-native 组使用 AscendC，pto 组显式指定 PTO
-TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/test_torch_compile.py
+TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/operators/test_torch_compile.py
 
 # 指定 AscendC，运行 default 和 compare-native 参数组
-TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/test_torch_compile.py -m "not pto"
+TILELANG_DEFAULT_TARGET=ascendc python examples/ascend/operators/test_torch_compile.py -m "not pto"
 
 # 指定设备/dtype/seed
-python examples/ascend/test_torch_compile.py --device npu:0 --dtype bfloat16 --seed 0
+python examples/ascend/operators/test_torch_compile.py --device npu:0 --dtype bfloat16 --seed 0
 ```
 
 ---

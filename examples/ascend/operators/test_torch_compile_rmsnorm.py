@@ -1,7 +1,7 @@
-"""Check last-axis Softmax through the installed torch.compile backend.
+"""Check both standard and explicitly decomposed RMSNorm through torch.compile.
 
 Run directly or with pytest; --device, --dtype and --seed are optional:
-    python examples/ascend/test_torch_compile_softmax.py
+    python examples/ascend/operators/test_torch_compile_rmsnorm.py
 """
 
 import sys
@@ -10,13 +10,25 @@ import pytest
 import torch
 
 
-pytestmark = pytest.mark.ascend
 SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
 
 
-def test_torch_compile_softmax(device, dtype, seed):
+class RMSNorm(torch.nn.Module):
+    def __init__(self, width, eps=1e-5):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(width) * 0.125 + 1)
+        self.eps = eps
+
+    def forward(self, x):
+        value = x.float()
+        normalized = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.eps)
+        return normalized.to(x.dtype) * self.weight
+
+
+@pytest.mark.parametrize("module_cls", [torch.nn.RMSNorm, RMSNorm], ids=["standard", "composed"])
+def test_torch_compile_rmsnorm(device, dtype, seed, module_cls):
     torch.manual_seed(seed)
-    model = torch.nn.Softmax(dim=-1).eval().to(device=device, dtype=dtype)
+    model = module_cls(128).eval().to(device=device, dtype=dtype)
     compiled = torch.compile(
         model,
         backend="tilelang",
