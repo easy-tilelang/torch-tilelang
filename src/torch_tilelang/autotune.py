@@ -20,7 +20,7 @@ from .diagnostics import record
 from .layout import compute_device
 from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
-from .config import GraphConfig
+from .config import GraphConfig, device_vector_cores
 from .errors import MeasurementUnavailableError
 from .fusion import (
     MIN_SPEEDUP, TIMING_TOLERANCE, FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _kernel_decision, validate_runner,
@@ -129,7 +129,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 8
+_CACHE_VERSION = 9
 
 
 def _key(plan: LoweredPlan, args):
@@ -138,7 +138,8 @@ def _key(plan: LoweredPlan, args):
     inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in args]
     versions = (torch.__version__, getattr(sys.modules.get("torch_npu"), "__version__", None),
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
-    signature = (_CACHE_VERSION, versions, name, inputs, plan.config.target, astuple(plan.default), plan.mod.script())
+    signature = (_CACHE_VERSION, versions, name, device_vector_cores(device), inputs, plan.config.target,
+                 astuple(plan.default), plan.mod.script())
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 

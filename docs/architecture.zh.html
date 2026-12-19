@@ -1146,7 +1146,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 377,
+    "start": 380,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1167,7 +1167,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 556,
+    "start": 559,
     "lines": [
       "                    if value.device == device:",
       "                        value.record_stream(stream)",
@@ -1183,7 +1183,7 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 567,
+    "start": 570,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1320,13 +1320,13 @@ torch.testing.<span class="tok-fn">assert_close</span>(compiled(x, bias), model(
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 523,
+    "start": 564,
     "lines": [
-      "    tile_size, threads, num_cores = schedule_limits(config)",
+      "    size = math.prod(shape)",
+      "    tile_size, threads, num_cores = _launch_shape(expression, size, config)",
       "    vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)",
       "    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:",
       "        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))",
-      "    size = math.prod(shape)",
       "    num_tiles = (size + tile_size - 1) // tile_size",
       "    grid = min(num_cores, num_tiles)",
       "    tiles_per_core = (num_tiles + grid - 1) // grid",

@@ -459,6 +459,47 @@ def _vector_width(expression, coordinates, shape, tile_size, threads, config):
     return 4 if contiguous else 1
 
 
+def _arithmetic_ops(expression):
+    """Identify long floating-point computations after producer inlining."""
+    operations = 0
+
+    def count(node):
+        nonlocal operations
+        if isinstance(node, (tirx.Add, tirx.Sub, tirx.Mul, tirx.Div, tirx.Call)) and str(node.dtype) in _FLOAT_DTYPES:
+            operations += 1
+
+    tirx.stmt_functor.post_order_visit(expression, count)
+    return operations
+
+
+def _launch_shape(expression, size, config):
+    """Choose a single launch from the inlined work and available vector cores."""
+    tile, threads, cores = schedule_limits(config)
+    if any(hasattr(config, key) for key in ("tile_size", "threads", "num_cores", "vector_width")):
+        return tile, threads, cores
+
+    cores = getattr(config, "vector_cores", cores)
+    full_threads = tile // 4
+    if size > tile:
+        threads = full_threads
+    if size <= cores * tile:
+        # Smaller tiles spread long arithmetic chains across otherwise idle cores.
+        # Require more work per value as scalar execution needs more waves.
+        waves = (size + cores * full_threads - 1) // (cores * full_threads)
+        if _arithmetic_ops(expression) >= 8 * waves:
+            threads = 64
+            while threads < full_threads and threads * cores < size:
+                threads *= 2
+            return threads, threads, cores
+    elif size % tile == 0:
+        # Balance full tiles only if the busiest core needs no additional trip.
+        tiles = size // tile
+        trips = (tiles + cores - 1) // cores
+        if tiles % trips == 0:
+            cores = tiles // trips
+    return tile, threads, cores
+
+
 @tirx.functor.mutator
 class _ReplaceInputLoads(tirx.PyStmtExprMutator):
     def __init__(self, buffers, index):
@@ -520,11 +561,11 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
     inlined = preserve_product_rounding(inlined, expression)
     expression = legalize_scalar_arithmetic(expression)
 
-    tile_size, threads, num_cores = schedule_limits(config)
+    size = math.prod(shape)
+    tile_size, threads, num_cores = _launch_shape(expression, size, config)
     vector_width = _vector_width(expression, coordinates, shape, tile_size, threads, config)
     if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:
         vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))
-    size = math.prod(shape)
     num_tiles = (size + tile_size - 1) // tile_size
     grid = min(num_cores, num_tiles)
     tiles_per_core = (num_tiles + grid - 1) // grid

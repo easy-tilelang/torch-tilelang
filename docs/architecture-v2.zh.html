@@ -242,7 +242,7 @@
           </div>
           <div>
             <dt>逐元素、广播与转换</dt>
-            <dd>覆盖四则运算、部分一元函数和浮点类型转换。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
+            <dd>覆盖四则运算、部分一元函数和浮点类型转换。编译时按数据量、计算量和设备向量核数<a href="ascend-walkthrough.zh.md#453-调度">确定分块</a>，不增加调度测速。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/frontend.py">算子转换</a><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">调度测试</a></dd>
           </div>
           <div>
