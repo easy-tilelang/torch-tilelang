@@ -9,7 +9,7 @@ from tilelang import tvm
 
 from torch_tilelang import GraphConfig, fx_to_relax
 from torch_tilelang import autotune as at
-from torch_tilelang.compat.profiler import _kernel_samples
+from torch_tilelang.compat.profiler import _samples, _trace_kernels
 from torch_tilelang.errors import MeasurementUnavailableError
 from torch_tilelang.fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner
 
@@ -33,9 +33,9 @@ def test_three_way_trace_uses_variable_kernel_counts_and_rotates_start():
                 for i in range(counts[index]):
                     events.append(dict(pid=4, tid=1, ph="X", name=f"k{index}.{i}", ts=len(events)*20,
                                        dur=index + 2, args={"Task Type": "KERNEL_AIV"}))
-    assert _kernel_samples(events, counts, 3, 2) == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
+    assert _samples(_trace_kernels(events), counts, 3, 2) == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
     with pytest.raises(MeasurementUnavailableError):
-        _kernel_samples(events[:-1], counts, 3, 2)
+        _samples(_trace_kernels(events[:-1]), counts, 3, 2)
 
 
 def test_only_horizontal_functions_get_overrides():

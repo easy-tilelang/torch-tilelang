@@ -59,9 +59,23 @@ def _paired_trace():
 def test_kernel_time_uses_hardware_duration_not_stream_gaps():
     events = _paired_trace()
     events += [dict(events[1], pid=2), dict(events[1], args={"Task Type": "EVENT RECORD"})]
-    base, fused = profiler._kernel_samples(events[::-1], (2, 1), 3, 2)
+    base, fused = profiler._samples(profiler._trace_kernels(events[::-1]), (2, 1), 3, 2)
     assert base == pytest.approx([0.008] * 3)
     assert fused == pytest.approx([0.006] * 3)
+
+
+def test_per_launch_samples_average_each_position_even_for_repeated_names():
+    events = _paired_trace()
+    # Two launches of the same kernel, with different durations on every invocation.
+    for i, event in enumerate(e for e in events if e["name"] in ("mm", "relu")):
+        event.update(name="mm", dur=(i // 2 + 1) * (1 if i % 2 == 0 else 3))
+    base, fused = profiler._samples(profiler._trace_kernels(events[::-1]), (("mm", "mm"), ("fused",)), 3, 2)
+    assert base.names == ("mm", "mm")
+    first, second = base.kernel_samples_ms
+    assert first == pytest.approx((0.0015, 0.0035, 0.0055))
+    assert second == pytest.approx((0.0045, 0.0105, 0.0165))
+    assert base.samples_ms == pytest.approx((0.006, 0.014, 0.022))
+    assert fused.kernel_samples_ms == (fused.samples_ms,)
 
 
 @pytest.mark.parametrize("invalid", ["missing", "extra", "other_stream", "wrong_sequence", "nan"])
@@ -78,7 +92,7 @@ def test_kernel_time_requires_complete_trace(invalid):
     else:
         events[-1]["dur"] = float("nan")
     with pytest.raises(MeasurementUnavailableError):
-        profiler._kernel_samples(events, (2, 1), 3, 2)
+        profiler._samples(profiler._trace_kernels(events), (2, 1), 3, 2)
 
 
 class _Monitor:
@@ -110,7 +124,7 @@ def test_mspti_matches_trace_with_large_ns_timestamps_and_reverse_flush(monkeypa
                                        start=start, end=start + event["dur"] * 1000))
     monitor = _Monitor(records)
     monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
-    assert profiler._measure_mspti(lambda: None, (2, 1), 3, 2) == profiler._kernel_samples(events, (2, 1), 3, 2)
+    assert profiler._measure_mspti(lambda: None, (2, 1), 3, 2) == profiler._samples(profiler._trace_kernels(events), (2, 1), 3, 2)
     assert monitor.stopped == 1
 
 
@@ -175,3 +189,63 @@ def test_missing_mspti_uses_npu_trace(fake_capture, monkeypatch):
     monkeypatch.setattr(profiler, "_monitor", unavailable)
     monkeypatch.setattr(profiler, "_measure_trace", lambda *a: "trace")
     assert profiler.measure_kernel_plans(*fake_capture) == "trace"
+
+
+def test_benchmark_discovers_launches_of_plain_callables(fake_capture, monkeypatch):
+    _, _, device, repeats = fake_capture
+    records = []
+
+    def monitor():
+        records.clear()
+        return _Monitor(records), _Monitor
+
+    def launch(name, duration_ns):
+        start = len(records) * 100_000
+        records.append(SimpleNamespace(name=name, type="KERNEL_AICORE", device_id=0, stream_id=3,
+                                       start=start, end=start + duration_ns))
+
+    def eager(x):
+        launch("mm", x)
+        launch("relu", 3000)
+
+    def compiled(x):
+        launch("fused", x + 1000)
+
+    monkeypatch.setattr(profiler, "_monitor", monitor)
+    base, fused = profiler.benchmark_kernel_calls((eager, compiled), (5000,), device, repeats)
+    assert base.names == ("mm", "relu")
+    assert fused.names == ("fused",)
+    assert base.samples_ms == pytest.approx([0.008] * repeats)
+    assert fused.samples_ms == pytest.approx([0.006] * repeats)
+    assert base.kernel_samples_ms == ((0.005,) * repeats, (0.003,) * repeats)
+    assert fused.kernel_samples_ms == (fused.samples_ms,)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_benchmark_trace_checks_probed_names_even_when_all_rounds_agree(fake_capture, monkeypatch, changed):
+    _, inputs, device, repeats = fake_capture
+    names = []
+
+    def capture(run):
+        names.clear()
+        run()
+        # A different kernel is used for every timed call, with the same launch count.
+        paired = "mm" in names and "fused" in names
+        events = [{"name": "process_name", "pid": 1, "args": {"name": "Ascend Hardware"}}]
+        for i, name in enumerate(names):
+            if changed and paired and name == "fused":
+                name = "other"
+            events.append(dict(name=name, dur=3, ts=i * 100, tid=2, pid=1, ph="X", args={"Task Type": "KERNEL_AICORE"}))
+        return profiler._trace_kernels(events)
+
+    monkeypatch.setattr(profiler, "_monitor", lambda: (_Monitor(status=1), _Monitor))
+    monkeypatch.setattr(profiler, "_capture_trace", capture)
+    runners = (lambda: names.append("mm"), lambda: names.append("fused"))
+    if changed:
+        with pytest.raises(MeasurementUnavailableError, match="inconsistent NPU kernel sequence"):
+            profiler.benchmark_kernel_calls(runners, inputs, device, repeats)
+    else:
+        base, fused = profiler.benchmark_kernel_calls(runners, inputs, device, repeats)
+        assert (base.names, fused.names) == (("mm",), ("fused",))
+        assert base.samples_ms == fused.samples_ms == pytest.approx([0.003] * repeats)
+        assert base.kernel_samples_ms == fused.kernel_samples_ms == (base.samples_ms,)

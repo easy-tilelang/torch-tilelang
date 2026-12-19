@@ -3,6 +3,7 @@
 from html import escape
 import json
 from statistics import median
+from urllib.parse import quote
 
 
 def _e(value):
@@ -15,7 +16,96 @@ def _details(title, value):
 
 
 def _link(path, title):
-    return f'<a href="{_e(path)}">{_e(title)}</a>'
+    return f'<a href="{quote(path, safe="/#")}">{_e(title)}</a>'
+
+
+def _run(run):
+    yield '<section id="run"><h2>运行信息</h2><dl>'
+    labels = {"backend": "执行后端", "device": "设备", "dtype": "数据类型", "batch_size": "批大小"}
+    fields = [(label, run[key]) for key, label in labels.items() if key in run]
+    for name, value in (*fields, *run.get("metrics", {}).items()):
+        yield f'<div><dt>{_e(name)}</dt><dd>{_e(value)}</dd></div>'
+    yield '</dl>'
+    if run.get("timing_error"):
+        yield f'<p class="warn">计时未完成 · {_e(run["timing_error"])}</p>'
+    if run.get("timings"):
+        yield from _timings(run)
+    yield '</section>'
+
+
+def _timings(run):
+    timings = run["timings"]
+    comparison = " 与 ".join(_e(name) for name in timings)
+    yield f'<h3 id="timings">FX 图诊断实测 · {comparison}</h3>'
+    if "speedup" in run:
+        ratio = run["speedup"]
+        yield (f'<p class="speedup">TileLang 相对 Eager 加速比　<b>{ratio:.3f}×</b>'
+               f'　内核耗时变化　<b>{1 / ratio - 1:+.2%}</b></p>')
+    if "calls_per_round" in run:
+        rounds = len(next(iter(timings.values()))["samples_ms"])
+        yield (f'<p>每种实现预热 {_e(run["warmup_calls"])} 次，测量 {rounds} 轮，每轮 {_e(run["calls_per_round"])} 次。'
+               '每轮先计算单次执行的平均 NPU 内核累计耗时，再取各轮中位数。耗时不含主机调度间隙。</p>')
+    yield ('<table class="comparison"><tr><th>后端</th><th>内核启动次数</th><th>整图中位数 μs</th>'
+           '<th>累计耗时 · 越短越好</th></tr>')
+    longest = max(row["median_us"] for row in timings.values())
+    for backend, row in timings.items():
+        yield (f'<tr><td>{_e(backend)}</td><td>{len(row["kernels"])}</td><td><b>{row["median_us"]:.3f}</b></td>'
+               f'<td><meter value="{row["median_us"]:f}" max="{longest:f}" aria-label="整图内核累计耗时"></meter></td></tr>')
+    yield '</table><h3>算子耗时</h3>'
+    yield ('<p>每行对应一次内核启动。各行中位数之和可能与整图中位数不同。'
+           '融合内核的耗时无法拆分到各个 FX 节点。</p>')
+    for backend, row in timings.items():
+        yield f'<h4>{_e(backend)}</h4>'
+        yield _details(f'整图耗时 · {len(row["samples_ms"])} 轮样本（毫秒）', row["samples_ms"])
+        yield ('<table class="timings"><tr><th>启动</th><th>内核</th><th>分区 / FX 来源</th>'
+               '<th class="num">中位数 μs</th><th>样本</th></tr>')
+        for i, kernel in enumerate(row["kernels"], 1):
+            name = _link("#" + kernel["anchor"], kernel["name"]) if kernel.get("anchor") else _e(kernel["name"])
+            origin = "<br>".join(_e(s) for s in (kernel.get("partition"), ", ".join(kernel.get("fx", ()))) if s)
+            yield (f'<tr class="item"><td>#{i}</td><td>{name}</td><td>{origin or "—"}</td>'
+                   f'<td class="num">{kernel["median_us"]:.3f}</td><td>{_details("毫秒", kernel["samples_ms"])}</td></tr>')
+        yield '</table>'
+
+
+def _strategy(version):
+    if version.get("error"):
+        return f'<span class="warn">执行计划失败 · {_e(version["error"])}</span>'
+    final = next((e for e in version["events"] if e["stage"] == "final"), {})
+    if final.get("fallback"):
+        return f'<span class="warn">回退到 PyTorch · {_e(final["fallback"])}</span>'
+    strategy = _e(version.get("strategy", "未生成执行计划"))
+    decision = final.get("decision")
+    if decision and not decision["accepted"]:
+        strategy += '<br><small>' + _e(decision["reason"]) + '</small>'
+    return strategy
+
+
+def _partition_summary(parts):
+    yield ('<h2 id="fusion">分区融合</h2><p>每个输入规格单独列出。基线与最终启动数均指 TileLang 方案。'
+           '融合组列出一次启动所对应的多个 FX 调用，包含被折叠的算子。</p>')
+    yield ('<table class="fusion"><tr><th>分区 / 规格</th><th>FX 节点数</th><th>基线启动数</th>'
+           '<th>最终启动数</th><th>融合组</th><th>策略与回退原因</th></tr>')
+    for name, part in parts.items():
+        count = len({n for names in part["nodes"].values() for n in names})
+        if not part["versions"]:
+            yield f'<tr class="item"><td>{_link("#" + name, name)}</td><td>{count}</td><td colspan="4">等待首次执行</td></tr>'
+        for index, v in enumerate(part["versions"], 1):
+            device = v.get("device", {})
+            events = v["events"]
+            baseline = next((e.get("kernels") for e in events if e["stage"] == "baseline"), None)
+            baseline = device.get("baseline_kernels", baseline)
+            selected = device.get("selected_kernels", len(v["launches"]) if "selected_plan" in v else None)
+            groups = []
+            for launch in v["launches"]:
+                sources = dict.fromkeys(launch["fx"])
+                if len(sources) > 1:
+                    pos = launch["position"]
+                    groups.append(_link(f'#{v["directory"]}-{pos}', f'#{pos} · {" + ".join(sources)}'))
+            title = _link("#" + v["directory"], f"{name} · 规格 {index}")
+            yield (f'<tr class="item"><td>{title}{_details("输入规格", v["inputs"])}</td><td>{count}</td>'
+                   f'<td>{_e(baseline) if baseline is not None else "—"}</td><td>{_e(selected) if selected is not None else "—"}</td>'
+                   f'<td>{"<br>".join(groups) or "—"}</td><td>{_strategy(v)}</td></tr>')
+    yield '</table>'
 
 
 def _events(events):
@@ -37,31 +127,50 @@ def _events(events):
     yield '</table>'
 
 
+def _launches(v, nodes):
+    yield '<h4>算子融合</h4>'
+    yield ('<table class="launches"><tr><th>启动</th><th>FX 来源 / 算子 / 模块</th>'
+           '<th class="num">中位数 μs</th><th>内核 · 设备源码与调度后 TIR</th></tr>')
+    for launch in v["launches"]:
+        kernel = launch["kernel"] or {}
+        label = kernel.get("name", launch["primitive"])
+        fx = []
+        for n in dict.fromkeys(launch["fx"]):
+            node = nodes.get(n, {})
+            fx.append(" · ".join(_e(s) for s in (n, node.get("target"), node.get("module")) if s))
+        badge = "融合 / 折叠" if len(fx) > 1 else "单节点" if fx else "未解析"
+        anchor = f'{v["directory"]}-{launch["position"]}'
+        time = f'{launch["median_us"]:.3f}' if "median_us" in launch else "—"
+        yield (f'<tr id="{_e(anchor)}" class="item"><td>#{_e(launch["position"])}<br><small>{badge}</small></td>'
+               f'<td>{"<br>".join(fx) or "—"}</td><td class="num">{time}</td>'
+               f'<td><b>{_e(label)}</b> {_e(launch.get("schedule", ""))}<br>')
+        if kernel:
+            yield _details("缓冲区形状与类型", kernel)
+        if launch.get("source"):
+            yield _link(launch["source"], "设备源码文件")
+        if launch.get("tir"):
+            yield _link(launch["tir"], "完整 TIR 文件")
+        if launch.get("source_error"):
+            yield f'<p class="warn">无法获取设备源码 · {_e(launch["source_error"])}</p>'
+        if launch.get("source_text"):
+            yield _details("展开设备源码", launch["source_text"])
+        if launch.get("script"):
+            yield _details("展开调度后 TIR", launch["script"])
+        yield "</td></tr>"
+    yield "</table>"
+
+
 def _version(v, nodes):
-    yield f'<h3>{_e(v.get("strategy", "未生成执行计划"))}</h3>'
+    yield f'<p>{_strategy(v)}</p>'
     yield _details("输入规格", v["inputs"])
+    labels = {"baseline": "融合前 Relax", "baseline_ir": "融合前完整 IR", "selected": "最终 Relax", "lowered": "调度前 IR"}
     for key, path in v["files"].items():
-        yield _link(path, {"baseline": "融合前 Relax", "selected": "最终 Relax", "lowered": "调度前 IR"}[key])
-    for msg in [v.get("error"), *v["warnings"]]:
+        yield _link(path, labels.get(key, key))
+    for msg in v["warnings"]:
         if msg:
             yield f'<p class="warn">{_e(msg)}</p>'
     if v["launches"]:
-        yield '<table><tr><th>启动</th><th>FX 来源 / 模块</th><th>Kernel · 调度后 TIR</th></tr>'
-        for launch in v["launches"]:
-            k = launch["kernel"] or {}
-            label = k.get("name", launch["primitive"])
-            fx = "<br>".join(f'{_e(n)} · {_e(nodes[n]["target"])} {_e(nodes[n]["module"])}' for n in launch["fx"] if n in nodes)
-            badge = "融合 / 折叠" if len(launch["fx"]) > 1 else "单节点" if fx else "未解析"
-            anchor = f'{v["directory"]}-{launch["position"]}'
-            yield (f'<tr id="{_e(anchor)}" class="item"><td>#{launch["position"]}<br>{badge}</td><td>{fx}</td>'
-                   f'<td><b>{_e(label)}</b> {_e(launch.get("schedule", ""))}')
-            if k:
-                yield _details("缓冲区形状与类型", k)
-            if "tir" in launch:
-                yield _link(launch["tir"], "完整 TIR 文件")
-                yield _details("展开调度后 TIR", launch["script"])
-            yield "</td></tr>"
-        yield "</table>"
+        yield from _launches(v, nodes)
     if v.get("views"):
         yield f'<p>共享存储视图 · {_e(", ".join(v["views"]))}</p>'
     if v.get("unmapped"):
@@ -84,16 +193,18 @@ def _version(v, nodes):
 def _device_summary(summary):
     if not summary["partitions"]:
         return
-    yield '<h2>设备计算耗时</h2><p>各分区最新规格的 NPU 计算内核累计耗时中位数。合计仅包含 TileLang 分区，缺少样本时不计算合计。</p>'
-    yield ('<table><tr><th>分区</th><th>基线 Kernel 数</th><th>最终 Kernel 数</th>'
+    yield ('<h2>编译阶段设备计算耗时 · TileLang 分区内部对比</h2>'
+           '<p>原始基线为融合前的 TileLang 方案。各分区按最新规格取 NPU 内核累计耗时中位数，'
+           '合计仅包含 TileLang 分区，缺少样本时不计算合计。</p>')
+    yield ('<table class="device"><tr><th>分区</th><th>基线 Kernel 数</th><th>最终 Kernel 数</th>'
            '<th>原始基线 μs</th><th>最终方案 μs</th><th>加速比</th></tr>')
     rows = list(summary["partitions"].items())
     if summary["total"]:
         rows.append(("合计", summary["total"]))
     for name, row in rows:
         title = _link("#" + name, name) if name in summary["partitions"] else name
-        yield (f'<tr><td>{title}</td><td>{row.get("baseline_kernels", "—")}</td>'
-               f'<td>{row.get("selected_kernels", "—")}</td>')
+        yield (f'<tr><td>{title}</td><td>{_e(row.get("baseline_kernels", "—"))}</td>'
+               f'<td>{_e(row.get("selected_kernels", "—"))}</td>')
         if "reason" in row:
             yield f'<td colspan="3">未测量 · {_e(row["reason"])}</td></tr>'
         else:
@@ -122,14 +233,30 @@ def _sections(data):
            f'Graph Hash <b title="{_e(data["graph_digest"])}">{_e(data["graph_hash"])}</b>　'
            f'{_e(data["created_at"])}</p>')
     yield '<header>TORCH · TILELANG　 /　 ASCEND</header><h1>编译诊断</h1>'
+    versions = [f'{name} {_e(data[key])}' for key, name in
+                (("torch_version", "PyTorch"), ("torch_npu_version", "torch_npu"), ("tilelang_version", "TileLang")) if data.get(key)]
+    if versions:
+        yield '<p>' + '　·　'.join(versions) + '</p>'
     yield (f'<p>{len(calls)} 个 FX 调用　{len(parts)} 个分区　{len(calls)-len(owners)} 个分区外调用　'
            f'{_e(config["target"])}</p>')
-    yield '<nav><input placeholder="搜索节点、模块、Kernel、原因…" aria-label="搜索">'
+    yield '<nav><input type="search" placeholder="搜索节点、模块、Kernel、原因、日志…" aria-label="搜索">'
+    if data.get("run"):
+        yield _link("#run", "运行信息")
+        if data["run"].get("timings"):
+            yield _link("#timings", "算子耗时")
+    if parts:
+        yield _link("#fusion", "分区融合")
+    if data.get("log"):
+        yield _link("#log", "运行日志")
     yield _link("#fx", "FX 与断点") + _link("#plans", "执行计划") + _link("report.json", "JSON") + "</nav>"
     for msg in (data.get("error"), data.get("fallback_reason")):
         if msg:
             yield f'<p class="warn">{_e(msg)}</p>'
     yield _details("编译配置", config)
+    if data.get("run"):
+        yield from _run(data["run"])
+    if parts:
+        yield from _partition_summary(parts)
     yield from _device_summary(data["device_summary"])
     yield '<h2 id="plans">执行计划</h2>'
     for name, p in parts.items():
@@ -139,7 +266,8 @@ def _sections(data):
         if not p["versions"]:
             yield "<p>等待首次执行</p>"
         for i, v in enumerate(p["versions"]):
-            yield f'<h3>规格 {i+1} · {len(v["launches"])} 次 Kernel 启动</h3>'
+            launches = f' · {len(v["launches"])} 次 Kernel 启动' if "selected_plan" in v else ""
+            yield f'<h3 id="{_e(v["directory"])}">规格 {i+1}{launches}</h3>'
             yield from _version(v, nodes)
         yield "</section>"
     yield '<h2 id="fx">Dynamo FX 与分区断点</h2>'
@@ -158,6 +286,13 @@ def _sections(data):
                f'<td>{_e(n["module"])}<br>{_e(n["target"])}</td>'
                f'<td>{_details(", ".join(n["inputs"]) or "输入", n["tensor"])}</td><td>{region}</td></tr>')
     yield "</table>"
+    if data.get("log"):
+        yield '<section id="log"><h2>运行日志</h2>'
+        yield _link("run.log", "打开 run.log")
+        yield '<pre>'
+        for line in data["log"].splitlines(keepends=True):
+            yield f'<span class="item">{_e(line)}</span>'
+        yield '</pre></section>'
 
 
 def render(data):
@@ -173,13 +308,26 @@ nav a{color:#b1f6e6}a,summary{cursor:pointer;color:#08649a}a{margin-right:16px}i
 table{border-collapse:collapse;table-layout:fixed;width:100%;margin:16px 0}td,th{padding:10px;border-bottom:1px solid #dae4ef;text-align:left;
 vertical-align:top;overflow-wrap:anywhere}th{background:#eaf0f6}th:first-child{width:16%}th:last-child{width:42%}tr:hover{background:#f1faf8}tr:target{background:#cefae7}
 pre{background:#102235;color:#d0f6ee;padding:12px;overflow:auto;max-height:60vh;font-size:13px}
+#log pre{white-space:pre-wrap}
 .warn{color:#893e08;background:#fff4de}details{margin:4px 0}[id]{scroll-margin-top:85px}
+body{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}nav{display:flex;align-items:center;white-space:nowrap;overflow-x:auto}
+nav input{flex:1;min-width:210px}section{margin-top:16px}section h2:first-child{margin-top:0}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}
+dl div{border-left:3px solid #39a798;background:#f1faf8;padding:8px 12px}dt,small{color:#536882}
+dd{margin:0;font-size:17px;font-weight:600}h4{font-size:16px;margin:20px 0 6px}meter{width:100%;height:22px}
+.speedup{font-size:16px}.speedup b{font-size:21px}
+td.num,th.num{text-align:right}table{background:white}.device th:last-child{width:14%}
+.fusion th:nth-child(5){width:24%}.fusion th:last-child{width:30%}.launches th:first-child{width:11%}
+.launches th:nth-child(2){width:32%}.timings th:first-child{width:9%}.timings th:nth-child(2){width:32%}
+.timings th:nth-child(3){width:27%}.timings th:last-child{width:18%}
+@media(max-width:850px){body{padding:16px}section{padding:12px}table{display:block;overflow-x:auto}
+td,th{min-width:96px;padding:7px}td:last-child{min-width:180px}td pre{max-width:65vw}}
 </style><body>"""
 
 _END = """<script>
 const filter = document.querySelector('input');
 document.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = () => {
- if (filter.value) { filter.value = ''; filter.dispatchEvent(new Event('input')); }
+ if (a.hash !== '#log' && filter.value) { filter.value = ''; filter.dispatchEvent(new Event('input')); }
 });
 filter.oninput = event => {
  const q = event.target.value.toLowerCase().trim();
