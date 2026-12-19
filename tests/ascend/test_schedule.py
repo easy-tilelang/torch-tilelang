@@ -11,6 +11,7 @@ from tilelang.ascend.analysis import VFChecker
 from torch_tilelang.schedules.ascend.elementwise import ElementwiseScheduleError, legalize_scalar_arithmetic, schedule_elementwise
 from torch_tilelang import GraphConfig
 from torch_tilelang.compat.tilelang import lower_for_source
+from torch_tilelang.config import _DeviceConfig, _ScheduleConfig
 from tvm import te, tirx
 
 from tests.ascend._targets import TARGETS, compile_kernel, runtime_targets
@@ -33,6 +34,38 @@ def _collect(body, cls):
     nodes = []
     tirx.stmt_functor.post_order_visit(body, lambda node: nodes.append(node) if isinstance(node, cls) else None)
     return nodes
+
+
+def _launch(scheduled):
+    extents = {node.node.thread_tag: int(node.value) for node in _collect(scheduled.body, tirx.AttrStmt)
+               if node.attr_key == "thread_extent"}
+    return extents["blockIdx.x"], extents["threadIdx.x"], int(scheduled.attrs["tl.graph_vector_width"])
+
+
+@pytest.mark.parametrize("size,stages,expected", [
+    (512, 4, (8, 64, 1)),
+    (516, 4, (5, 128, 1)),
+    (1032, 4, (5, 256, 1)),
+    (2052, 4, (3, 256, 4)),  # A second scalar wave needs more work per element.
+    (2052, 8, (8, 256, 1)),
+])
+def test_elementwise_launch_accounts_for_inlined_arithmetic(size, stages, expected):
+    source = te.placeholder((size,), "float32", name="source")
+    value = source
+    for index in range(stages):
+        value = te.compute((size,), lambda i: value[i] * 0.75 + 1, name=f"stage_{index}")
+    func = te.create_prim_func([source, value])
+    assert _launch(schedule_elementwise(func, _DeviceConfig(vector_cores=8))) == expected
+    fixed = _ScheduleConfig(tile_size=512, threads=128, num_cores=3)
+    assert _launch(schedule_elementwise(func, fixed)) == (min(3, (size + 511) // 512), 128, 4)
+
+
+def test_elementwise_launch_balances_full_tiles_without_extra_trips():
+    config = _DeviceConfig(vector_cores=12)
+    # 22 full tiles fit two trips on 11 cores. Balancing 32 would require a fourth trip.
+    for rows, grid in ((8, 1), (9, 2), (176, 11), (223, 12), (256, 12)):
+        func = _injective((rows, 128), "bfloat16", broadcast=True)
+        assert _launch(schedule_elementwise(func, config)) == (grid, 128 if rows == 8 else 256, 4)
 
 
 def test_injective_producer_chain_has_no_gm_intermediate():

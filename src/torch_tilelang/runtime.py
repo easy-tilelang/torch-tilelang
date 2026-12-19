@@ -16,7 +16,7 @@ from tilelang import tvm
 from tvm import relax, tirx
 
 from .diagnostics import record
-from .config import GraphConfig
+from .config import GraphConfig, _DeviceConfig, device_vector_cores
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
 from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor
 from .guards import GuardPlan, check_guards
@@ -131,7 +131,7 @@ def _transposed_return_buffers(main, *, native):
 
 
 def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
-    from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
+    from .schedules.ascend.schedule import schedule_primfunc
 
     scheduled = schedule_primfunc(func, config)
     return compile_scheduled_kernel(scheduled, config)
@@ -140,12 +140,15 @@ def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
 class KernelPool:
     """Reuse native kernels for one partition search, after layout specialization."""
 
-    def __init__(self):
+    def __init__(self, device=None):
+        self._vector_cores = device_vector_cores(device)
         self._entries = {}
         self.hits = 0
         self.misses = 0
 
     def compile(self, func, config):
+        if self._vector_cores is not None and type(config) is GraphConfig:
+            config = _DeviceConfig(**vars(config), vector_cores=self._vector_cores)
         key = (config, tvm.ir.structural_hash(func))
         bucket = self._entries.setdefault(key, [])
         for previous, kernel in bucket:

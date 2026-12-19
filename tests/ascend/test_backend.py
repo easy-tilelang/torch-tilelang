@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang.config import _ScheduleConfig
+from torch_tilelang.config import _ScheduleConfig, device_vector_cores
 from torch_tilelang import GraphConfig, UnsupportedGraphError, make_backend
 from torch_tilelang.frontend import fx_to_relax
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate, validate_runner
@@ -75,6 +75,22 @@ def test_torch_compile_uses_ascend_kernels(dtype, target, monkeypatch):
     for partition in reports[-1].partitions:
         assert partition.target_backend == kernels[0].backend.name
         assert partition.execution_backend == kernels[0].execution_backend
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_single_elementwise_kernel_needs_no_timing(target, monkeypatch, kernel_count_timer):
+    device = torch.device("npu", torch.npu.current_device())
+    cores = device_vector_cores(device) or _ScheduleConfig.num_cores
+    x = torch.randn(cores + 1, 256, device=device, dtype=torch.bfloat16)
+    graph = torch.fx.symbolic_trace(lambda x: torch.nn.functional.gelu(x))
+    kernels = _capture_kernels(monkeypatch)
+    run = make_backend(GraphConfig(target=target))(graph, (x,))
+    for value in (x, -x):
+        torch.testing.assert_close(run(value), graph(value), rtol=0.01, atol=0, check_stride=True)
+    kernel, = kernels
+    assert int(kernel.prim_func.attrs["tl.graph_vector_width"]) == 1
+    assert not kernel_count_timer
 
 
 @tilelang.testing.requires_ascend

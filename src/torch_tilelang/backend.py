@@ -203,7 +203,7 @@ class _CompiledPartition(torch.nn.Module):
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
 
-        pool = KernelPool()
+        pool = KernelPool(device)
         baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
             baseline._check_device(device)

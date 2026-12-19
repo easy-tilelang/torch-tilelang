@@ -37,6 +37,23 @@ class _ScheduleConfig(GraphConfig):
     vector_width: int = 0
 
 
+@dataclass(frozen=True)
+class _DeviceConfig(GraphConfig):
+    """Device capacity for default schedules in one partition."""
+
+    vector_cores: int = field(kw_only=True)
+
+
+def device_vector_cores(device) -> int | None:
+    """Return the device capacity when known, leaving offline schedules portable."""
+    if device is None or device.type != "npu":
+        return None
+    import torch
+
+    cores = getattr(torch.npu.get_device_properties(device), "vector_core_num", None)
+    return cores if type(cores) is int and cores > 0 else None
+
+
 def schedule_limits(config):
     """Resolve the resource limits shared by the Ascend schedule families."""
     tile = int(getattr(config, "tile_size", _ScheduleConfig.tile_size))

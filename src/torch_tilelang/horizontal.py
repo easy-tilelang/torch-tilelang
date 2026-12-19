@@ -9,7 +9,7 @@ from typing import TypeVar
 import torch
 from torch import fx
 
-from .config import _ScheduleConfig
+from .config import _ScheduleConfig, device_vector_cores
 
 Operand = TypeVar("Operand")
 Output = TypeVar("Output")
@@ -117,8 +117,4 @@ def core_ranges(tiles: Sequence[int], cores: int) -> list[range]:
 
 def vector_core_budget(device: torch.device, configured: int) -> int:
     """Respect the graph budget and the available vector cores on this NPU."""
-    if device.type != "npu":
-        return configured
-    properties = torch.npu.get_device_properties(device)
-    available = getattr(properties, "vector_core_num", None)
-    return min(configured, available) if isinstance(available, int) and available > 0 else configured
+    return min(configured, device_vector_cores(device) or configured)
