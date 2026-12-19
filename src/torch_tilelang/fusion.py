@@ -29,7 +29,7 @@ from .layout import compute_device, storage_op
 # Compare paired device samples. Allow limited variation around the minimum gain.
 MEASUREMENT_ROUNDS = 3
 MIN_SPEEDUP = 0.05
-MIN_SPEEDUP_VS_TORCH = 0.04
+MIN_SPEEDUP_VS_TORCH = 0.03
 TIMING_TOLERANCE = 0.02
 
 
@@ -258,21 +258,25 @@ class SelectedRunner:
             raise
 
 
-def _clear_win(samples):
-    """Only shorten a repeatable win, well outside the selection noise margin."""
-    margin = TIMING_TOLERANCE
-    if any((max(series) - min(series)) > margin * statistics.median(series) for series in samples):
-        return False
-    # A staged comparison can choose either earlier plan as the reference.
-    # The last plan must beat both, in every round, with room to spare.
+def _clear_win(samples, *, native=False):
+    """End a pilot only if the same plan clearly beats every rival in every round."""
+    if native:
+        # Absolute times may drift together. Only the first round's winner
+        # can win all paired rounds, whether Torch or a compiled schedule.
+        winner = min(range(len(samples)), key=lambda i: samples[i][0])
+    else:
+        # Only a stable win by the cached schedule can bypass a fresh search.
+        if any(max(s) - min(s) > TIMING_TOLERANCE * statistics.median(s) for s in samples):
+            return False
+        winner = len(samples) - 1
     return all(
-        1 - trial / base > MIN_SPEEDUP + margin
-        for series in samples[:-1]
-        for base, trial in zip(series, samples[-1], strict=True)
+        1 - trial / base > MIN_SPEEDUP + TIMING_TOLERANCE
+        for i, series in enumerate(samples) if i != winner
+        for base, trial in zip(series, samples[winner], strict=True)
     )
 
 
-def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP):
+def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP, aggregate=statistics.median):
     if (len(base) != len(candidate) or len(base) < MEASUREMENT_ROUNDS
             or any(not math.isfinite(t) or t <= 0 for t in (*base, *candidate))):
         return FusionDecision(False, "missing or invalid kernel samples")
@@ -287,7 +291,7 @@ def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEED
     if same_graph:
         if min(gains) <= TIMING_TOLERANCE:
             return FusionDecision(False, "schedule improvement within timing noise", **evidence)
-    elif statistics.median(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
+    elif aggregate(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
         return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
 
@@ -437,7 +441,7 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
     try:
         capture = selected.measure(
             plans, inputs, profiler.capture_kernel_plans,
-            accept_short=lambda times: any(_clear_win(times[i:] + times[:i]) for i in range(len(times))),
+            accept_short=lambda times: _clear_win(times, native=True),
         )
     except MeasurementUnavailableError as error:
         decision = FusionDecision(False, f"measurement unavailable: {error}")
@@ -450,7 +454,7 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
             record("event", "elementwise schedule", runner=plans[1], decision=launch)
             if launch.accepted:
                 selected.runner, compiled_ms = plans[1], capture.samples[1]
-        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH)
+        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH, aggregate=statistics.fmean)
     selected.backend_decision = decision
     record("event", "Torch vs TileLang", runner=selected.runner, decision=decision, native_kernels=native.kernel_count)
     if decision.baseline_device_ms and not decision.accepted:

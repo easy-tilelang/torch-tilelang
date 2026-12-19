@@ -199,15 +199,27 @@ def test_kernel_decision_uses_paired_improvements(ratios, accepted):
     assert decision.candidate_device_ms == candidate
 
 
-@pytest.mark.parametrize("compiled,accepted", [
+def test_native_pilot_requires_one_clear_winner_despite_common_clock_drift():
+    from torch_tilelang.fusion import _clear_win
+
+    baseline, alternate, native = (10., 12., 9.), (8., 9.6, 7.2), (11., 13., 10.)
+    assert _clear_win((baseline, alternate, native), native=True)
+    assert _clear_win((baseline, native, alternate), native=True)
+    assert not _clear_win((baseline, native, alternate))  # Cache hits still require stable absolute times.
+    assert not _clear_win((baseline, alternate, (11., 9., 10.)), native=True)
+    assert not _clear_win((baseline, alternate, (11., 10., 10.)), native=True)
+
+
+@pytest.mark.parametrize("ratios,accepted", [
     ((1.3, 1.2, 1.3), False),
     ((0.6, 0.65, 0.64), True),
     ((0.8, 1.1, 0.8), False),
-    ((0.98, 0.96, 0.95), True),
-    ((0.98, 0.961, 0.95), False),
-    ((0.981, 0.96, 0.95), False),
+    ((0.99, 0.97, 0.95), True),
+    ((0.98, 0.98, 0.94), True),     # Mean gain above 3%, median below.
+    ((0.99, 0.965, 0.965), False),  # Median gain above 3%, mean below.
+    ((0.991, 0.97, 0.94), False),   # Mean passes, but one round misses 1%.
 ])
-def test_native_candidate_competes_with_the_selected_partition(monkeypatch, compiled, accepted):
+def test_native_candidate_competes_with_the_selected_partition(monkeypatch, ratios, accepted):
     from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native
 
     gm = torch.fx.symbolic_trace(lambda x: (x + 1).relu())
@@ -219,14 +231,16 @@ def test_native_candidate_competes_with_the_selected_partition(monkeypatch, comp
     fused.kernel_count = 1
     selected = SelectedRunner(fused, FusionDecision(True, "fused"))
     x = torch.arange(-3., 3.)
-    native = (1.0,) * 3
+    # Give each round equal weight even when absolute times drift.
+    native = (2.0, 1.0, 0.5)
+    compiled = tuple(t * ratio for t, ratio in zip(native, ratios))
 
     def capture(plans, inputs, device, repeats, *, accept_short):
         assert plans[0] is fused and plans[1].kernel_count is None
         assert not torch.is_grad_enabled()
         torch.testing.assert_close(plans[1](*inputs), plans[0](*inputs))
         # The lower final threshold must not shorten sampling for a 6.5% lead.
-        assert not accept_short(((0.935,) * repeats, native))
+        assert not accept_short((tuple(0.935 * t for t in native), native))
         return profiler.KernelCapture((("fused",), ("add", "relu")), (compiled, native))
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", capture)

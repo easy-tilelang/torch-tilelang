@@ -295,7 +295,7 @@ python -m pip install --no-deps -e .
 
 ### 6.7 融合计时不可用
 
-在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。若采集器已被占用、设备记录不完整或无法确认内核顺序，框架保留已校验的方案。排查时先关闭同一进程中的其他采集任务。内核执行和设备同步错误会直接抛出。
+在 `torch.compile` 中传入 `options={"debug": True}`，查看[设备耗时和调优记录](ascend-walkthrough.zh.md#一键查看编译诊断)。检测到外部采集时，框架会延后选优。若 MSPTI 记录包含多条流且无法可靠区分，框架保留已校验方案，该次比较不触发重试。可在单流环境下重新建图验证。[计时与重试规则](ascend-walkthrough.zh.md#selection-timing)
 
 用当前环境验证两种目标的融合选择、[原生比较](ascend-walkthrough.zh.md#native-comparison)和采集异常处理。
 

@@ -12,16 +12,18 @@ from ..errors import MeasurementUnavailableError
 logger = logging.getLogger(__name__)
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
-# Split the existing 64 calls per selection round into interleaved batches.
-_BATCHES_PER_ROUND = 8
 
 
 class _MonitorBusy(MeasurementUnavailableError):
     """Do not start a competing profiler while another subscriber owns capture."""
 
 
-class _NoNativeKernels(MeasurementUnavailableError):
-    """The reference has no compute time to compare for this specialization."""
+class _AmbiguousLaunches(MeasurementUnavailableError):
+    """Other threads may have submitted work on the same stream."""
+
+
+class _UnscorableTrace(MeasurementUnavailableError):
+    """A second profiler or a new plan cannot resolve this comparison."""
 
     retryable = False
 
@@ -82,7 +84,40 @@ def _kernel_samples(events, counts, repeats, batches):
     return _samples(kernels, counts, repeats, batches)
 
 
-def _samples(kernels, counts, repeats, batches):
+def _current_mspti_stream():
+    """Map Torch's user device and stream handle to the IDs in MSPTI records."""
+    import torch
+
+    try:
+        import acl
+
+        stream = torch.npu.current_stream()
+        # Torch's stream_id identifies a pool entry, not the hardware stream.
+        stream_id, status = acl.rt.stream_get_id(stream.npu_stream)
+        if status:
+            return None
+        device_id, status = acl.rt.get_logic_dev_id_by_user_dev_id(stream.device.index)
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+        return None
+    return None if status else (device_id, stream_id)
+
+
+def _samples(kernels, counts, repeats, batches, *, current_stream=None):
+    # MSPTI captures process-wide activity. Isolate the submitting stream
+    # before inferring Torch's launch count. Chrome trace IDs are not ACL IDs.
+    streams = {event.stream for event in kernels}
+    if len(streams) <= 1:
+        return _stream_samples(kernels, counts, repeats, batches)
+    stream = current_stream() if current_stream is not None else None
+    if stream not in streams:
+        raise _UnscorableTrace("ambiguous multi-stream NPU trace")
+    try:
+        return _stream_samples([e for e in kernels if e.stream == stream], counts, repeats, batches)
+    except MeasurementUnavailableError as error:
+        raise _UnscorableTrace(f"unusable multi-stream NPU trace: {error}") from error
+
+
+def _stream_samples(kernels, counts, repeats, batches):
     """Sum individual kernel durations, excluding all inter-launch gaps."""
     if any(count is not None and count <= 0 for count in counts):
         raise MeasurementUnavailableError("invalid compiled kernel count")
@@ -92,13 +127,14 @@ def _samples(kernels, counts, repeats, batches):
     if None in counts:
         total, remainder = divmod(len(kernels), repeats * batches)
         if counts.count(None) != 1 or remainder:
-            raise MeasurementUnavailableError("ambiguous NPU kernel count")
+            raise _AmbiguousLaunches("ambiguous NPU kernel count")
         observed = total - sum(c for c in counts if c is not None)
         counts = tuple(observed if c is None else c for c in counts)
-    if min(counts) < 0 or len(kernels) != sum(counts) * repeats * batches:
-        raise MeasurementUnavailableError("missing or extra NPU kernels")
-    if len({e.stream for e in kernels}) != 1:
-        raise MeasurementUnavailableError("ambiguous multi-stream NPU trace")
+    expected = sum(counts) * repeats * batches
+    if min(counts) < 0 or len(kernels) < expected:
+        raise MeasurementUnavailableError("missing NPU kernels")
+    if len(kernels) > expected:
+        raise _AmbiguousLaunches("extra NPU kernels")
     kernels.sort(key=lambda e: e.start)
     launches = [[[] for _ in range(count)] for count in counts]
     names = [None] * len(counts)
@@ -118,7 +154,7 @@ def _samples(kernels, counts, repeats, batches):
                         raise MeasurementUnavailableError("missing NPU kernel name")
                     names[version] = sequence
                 elif sequence != names[version]:
-                    raise MeasurementUnavailableError("inconsistent NPU kernel sequence")
+                    raise _AmbiguousLaunches("inconsistent NPU kernel sequence")
                 for position, event in enumerate(group):
                     duration = event.duration_ns
                     if not math.isfinite(duration) or duration <= 0:
@@ -129,7 +165,7 @@ def _samples(kernels, counts, repeats, batches):
     # Only a complete, repeatable compiled trace distinguishes a reference
     # without compute launches from a broken capture. Never score it as free.
     if 0 in counts:
-        raise _NoNativeKernels("no native compute kernels to compare")
+        raise _UnscorableTrace("no native compute kernels to compare")
     samples = tuple(tuple(map(sum, zip(*plan))) for plan in launches)
     return KernelCapture(tuple(names), samples, tuple(tuple(map(tuple, plan)) for plan in launches))
 
@@ -163,7 +199,7 @@ def _measure_mspti(run, counts, repeats, batches):
             _Kernel((r.device_id, r.stream_id), r.name, r.start, r.end - r.start)
             for r in records if r.type.startswith("KERNEL")
         ]
-        return _samples(kernels, counts, repeats, batches)
+        return _samples(kernels, counts, repeats, batches, current_stream=_current_mspti_stream)
     except (AttributeError, TypeError, ValueError) as error:
         raise MeasurementUnavailableError(f"invalid MSPTI kernel records: {error}") from error
 
@@ -195,10 +231,9 @@ def measure_kernel_plans(runners, inputs, device, repeats, **kwargs):
     return capture_kernel_plans(runners, inputs, device, repeats, **kwargs).samples
 
 
-def _median_rounds(capture):
+def _median_rounds(capture, size):
     """Reduce interleaved batches by whole-plan time, preserving launch contributions."""
     launches = []
-    size = _BATCHES_PER_ROUND
     for totals, plan in zip(capture.samples, capture.launch_samples, strict=True):
         # Use the same two middle batches for every launch of a plan. Taking
         # independent per-kernel medians could invent an unrealistically fast plan.
@@ -236,16 +271,26 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None,
             for runner in runners:
                 runner(*inputs)
         torch.npu.synchronize()
-        groups = 1 if raw else _BATCHES_PER_ROUND
+        # Regular search uses four interleaved batches. A pilot without
+        # a clear winner warrants twice as many batches for confirmation.
+        groups = 4 if accept_short is None else 8
+        batch_size = 8
+        if raw:
+            groups, batch_size = 1, 64
         try:
             if accept_short is not None:
                 pilot = collect(_measure_mspti, repeats, 16)
                 if accept_short(pilot.samples):
                     return pilot
-            capture = collect(_measure_mspti, repeats * groups, 64 // groups)
-        except (_MonitorBusy, _NoNativeKernels):
+            capture = collect(_measure_mspti, repeats * groups, batch_size)
+        except (_MonitorBusy, _UnscorableTrace):
             raise
+        except _AmbiguousLaunches:
+            # Shared streams cannot disambiguate submissions by thread. The
+            # previous capture synchronized the device, so inputs are ready.
+            with torch.npu.stream(torch.npu.Stream()):
+                capture = collect(_measure_mspti, repeats * groups, batch_size)
         except MeasurementUnavailableError as error:
             logger.debug("Using NPU trace fallback: %s", error)
-            capture = collect(_measure_trace, repeats * groups, 64 // groups)
-        return capture if raw else _median_rounds(capture)
+            capture = collect(_measure_trace, repeats * groups, batch_size)
+        return capture if raw else _median_rounds(capture, groups)

@@ -61,6 +61,49 @@ def test_external_monitor_defers_selection_until_first_free_call():
 
 
 @tilelang.testing.requires_ascend
+@pytest.mark.parametrize("shared", [False, True], ids=["separate-stream", "shared-stream"])
+def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, shared):
+    from torch_tilelang.compat import profiler
+
+    x = torch.arange(-4., 4., device="npu")
+    if profiler._current_mspti_stream() is None:
+        pytest.skip("Cannot identify the current hardware stream")
+    with _external_kernel_names() as native:
+        expected = x.relu()
+    if not native:
+        pytest.skip("MSPTI did not capture the native kernel")
+
+    caller = torch.npu.current_stream()
+    other = caller if shared else torch.npu.Stream()
+    measure = profiler._measure_mspti
+    sequences = []
+
+    def measure_with_noise(run, *args):
+        def submit():
+            # Enqueue unrelated work inside the capture without racing a worker thread.
+            with torch.npu.stream(other):
+                x.cos()
+            run()
+
+        capture = measure(submit, *args)
+        sequences.append((torch.npu.current_stream(), capture.names[-1]))
+        return capture
+
+    monkeypatch.setattr(profiler, "_measure_mspti", measure_with_noise)
+    monkeypatch.setattr(profiler, "_measure_trace", lambda *args: pytest.fail("unexpected trace fallback"))
+    run = make_backend()(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
+    part, = run.graph_report.partitions
+    torch.testing.assert_close(run(x), expected)
+    assert torch.npu.current_stream() == caller
+    assert sequences and all((stream != caller) == shared and names == tuple(native) for stream, names in sequences)
+    decision = part.backend_decision
+    assert decision.candidate_device_ms
+    sequences.clear()
+    torch.testing.assert_close(run(-x), (-x).relu())
+    assert not sequences and part.backend_decision is decision
+
+
+@tilelang.testing.requires_ascend
 def test_native_copy_without_compute_kernels_keeps_validated_plan():
     x = torch.arange(1024., device="npu").reshape(1024, 1)
     gm = torch.fx.symbolic_trace(lambda x: torch.cat([x], 0))
