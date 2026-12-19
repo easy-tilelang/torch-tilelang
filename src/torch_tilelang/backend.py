@@ -19,8 +19,8 @@ from .capabilities.registry import MODULES
 from .capabilities.views import is_dtype_query
 from .compat import profiler
 from .compat.tilelang import KernelReport
-from .diagnostics import Diagnostics, record
 from .config import GraphConfig
+from .diagnostics import Diagnostics, record
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
 from .fx_embedding_bag import BAG_SUM_TARGETS, materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
@@ -296,6 +296,8 @@ class _CompiledPartition(torch.nn.Module):
                 record("event", "final", fallback=reason, execution=getattr(runner, "execution_backend", None),
                        decision=getattr(runner, "backend_decision", None) or getattr(runner, "fusion_decision", None))
                 record("finish", runner)
+                if reason is None:
+                    self.diagnostics.benchmark(self.reference, runner, args)
         if reason is None:
             dispatch = tuple((i, True) for i in runner.reshape_inputs)
         else:
@@ -470,7 +472,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         def publish(run, graph=None, sources=None):
             if dump is not None:
                 try:
-                    dump.plan(run, graph, sources)
+                    dump.plan(run.graph_report, graph, sources)
                 except Exception:
                     logger.warning("Cannot publish graph diagnostics", exc_info=True)
             return run

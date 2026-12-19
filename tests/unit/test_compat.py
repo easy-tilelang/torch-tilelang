@@ -298,6 +298,35 @@ def test_infer_one_plan_count_from_repeated_hardware_sequence(counts):
     assert capture.samples == ((0.008,) * 3, (0.006,) * 3)
 
 
+def test_raw_capture_measures_native_and_compiled_launches_together(fake_capture, monkeypatch):
+    _, _, device, repeats = fake_capture
+    records = []
+
+    def monitor():
+        records.clear()
+        return _Monitor(records), _Monitor
+
+    def launch(name, duration_ns):
+        start = len(records) * 100_000
+        records.append(SimpleNamespace(name=name, type="KERNEL_AICORE", device_id=0, stream_id=3,
+                                       start=start, end=start + duration_ns))
+
+    def eager(x):
+        launch("mm", x)
+        launch("relu", 3000)
+
+    def compiled(x):
+        launch("fused", x + 1000)
+
+    eager.kernel_count, compiled.kernel_count = None, 1
+    monkeypatch.setattr(profiler, "_monitor", monitor)
+    result = profiler.capture_kernel_plans((eager, compiled), (5000,), device, repeats, raw=True)
+    assert len(records) == 3 * repeats * profiler.CALLS_PER_ROUND
+    assert result.names == (("mm", "relu"), ("fused",))
+    assert result.samples == ((0.008,) * repeats, (0.006,) * repeats)
+    assert result.launch_samples == (((0.005,) * repeats, (0.003,) * repeats), ((0.006,) * repeats,))
+
+
 @pytest.mark.parametrize("failure", ["ambiguous", "partial", "empty", "unnamed", "reordered", "stream"])
 def test_unknown_launch_count_still_requires_a_complete_repeatable_trace(failure):
     events, counts = _paired_trace(), (None, 1)

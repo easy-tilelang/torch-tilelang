@@ -19,7 +19,9 @@ with torch.inference_mode():
     output = compiled(*inputs)
 ```
 
-第一次调用时，终端打印单图报告 `index.html` 和跨图索引 `graphs.html` 的路径。使用 `make_backend` 时可从 `run.graph_report.diagnostics_path` 获取单图入口。
+第一次调用时，终端打印单图报告 `index.html` 和跨图索引 `graphs.html` 的路径。使用 `make_backend` 时可从 `run.graph_report.diagnostics_path` 获取单图入口。[整网示例](../README.md#如何判断优化是否有效)默认运行 Eager，传入 `--backend=tilelang --debug` 可生成对比报告。
+
+`debug` 和 [`compare_native`](#native-comparison) 可以独立开启。`debug` 在选优完成后测量整张 FX 图相对 Eager 的性能，结果仅用于诊断。`compare_native` 让原生 Torch 参与分区选优，可能改变实际执行后端。
 
 **从 msprof 反查 FX**　在浏览器打开根目录的 `graphs.html`，粘贴 Kernel 名称或末尾的 8 位 Hash。点击命中的 Kernel 可跳到分区内具体启动位置，点击“原始 FX”或“TIR”可查看代码。搜索还支持 Graph Hash、目录名、分区、模块路径和最终 Kernel 关联的 FX 节点。索引只收录最终执行计划，候选方案和回退原因见单图报告。拷贝到其他机器时保留根目录及子目录结构。
 
@@ -34,14 +36,17 @@ python -m torch_tilelang.lookup grouped_embedding_bag_d3e8373d_kernel --root ./r
 
 Graph Hash 取原始 FX 拓扑、算子、常用字面量和输入规格等信息的 SHA-256 前 8 位，完整摘要见 `report.json` 的 `graph_digest`。模型标签、时间、权重数值和融合策略不参与计算。该标识用于检索，不能证明两张图语义相同。捕获方式、设备或输入规格变化可能改变摘要。短 Hash 可能碰撞，同一 Kernel 也可能多次出现，查询会保留全部匹配项。跨图搜索只读取各图的 `summary.json`。
 
-- **设备计算耗时** 对照原始 TileLang 基线与最终执行方案。基线已通过 Torch 参考校验，尚未参加融合选优。即使中途选中多个候选，基线也保持不变。每个分区取最近一次准备的规格，列出内核启动次数、每轮设备样本的中位数（μs）和加速比。合计为各分区中位数之和，加速比为两列合计之比。合计包括实测选用 Torch 的分区，排除分区外调用、主机开销和编译时间。
+- **运行信息与算子耗时** 当一个已验证、可安全重放的 TileLang 分区覆盖整张 FX 图时，后端用同一批实际参数交替测量改写前的 PyTorch 计算和最终的 TileLang 计划。复用计划时不会重复计时。图中存在分区外的原生调用、多个分区、分区回退或实测选中 Torch 时，报告说明跳过整图对比的原因。没有计算内核、含动态索引检查、输入为非标准张量或带有自定义分派时也会跳过。
+- **逐次启动与日志** `report.json` 的 `run` 保存整图与逐次启动的各轮毫秒样本。只有实测名称与启动顺序完全吻合才展示加速比和内核映射。同名内核按启动位置分开统计，融合内核只计一次。整图中位数由每轮累计值计算。页面中的「运行日志」与 `run.log` 对应，可搜索环境版本、编译事件、融合方案、内核、计时和失败原因。
+- **分区融合与算子融合** 按分区和输入规格查看 FX 节点数、基线与最终方案的启动次数、融合组、选中策略和回退原因。点击融合组可查看同一次启动对应的算子、模块路径、调度后 TIR 和设备源码。多个 FX 调用对应同一启动也可能来自算子折叠。
+- **编译阶段设备计算耗时** 对照原始 TileLang 基线与最终执行方案。基线已通过 Torch 参考校验，尚未参加融合选优。即使中途选中多个候选，基线也保持不变。每个分区取最近一次准备的规格，列出内核启动次数、每轮设备样本的中位数（μs）和加速比。合计为各分区中位数之和，加速比为两列合计之比。合计包括实测选用 Torch 的分区，排除分区外调用、主机开销和编译时间。
 - **原始样本** `report.json` 的 `device_summary` 包含各分区和合计。调试模式为尚无样本的方案补测，基线与最终方案相同时只测一次。`versions[].device` 保存完整的毫秒样本或计时不可用的原因。若补测时内核启动或同步失败，报告在该版本的 `error` 中记录异常，页面显示失败原因，设备异常继续向上传播。任一分区缺少样本时，合计为 `null`。
 - **FX 与分区断点** 展示 Dynamo 传给后端的节点、输入依赖、模块路径、源码栈和张量规格。模块路径和源码取决于 FX 元数据。点击 Kernel 名称可跳到对应启动位置。原生边界和编译回退分开记录。后端看不到 Dynamo 捕获前的代码或图间断点原因，排查图间中断可另开 `TORCH_LOGS=graph_breaks`。
 - **执行计划** 原生方案胜出时，单图报告、跨图索引和命令行查询都按实测顺序展示每次启动的内核名称，保留重复启动和候选记录。原生内核关联所属分区的 FX 节点和模块，无法从计时数据确认的逐核节点对应关系、TIR 和缓冲区信息留空。选中 TileLang 时按启动顺序列出来源节点、实际符号、缓冲区 ABI、调度和 TIR。映射通过 FX 原始节点、导入时的 Relax 变量及融合前后数据依赖恢复。图中显式的共享存储视图单独列出。高维线性投影恢复输出形状时，来源节点归到投影内核。无法核对的映射保留为空。相同符号的多次启动分别展示。源码中相邻的算子未合并，并不能说明已尝试过该组合。
-- **候选与调优记录** 可查看候选分组、失败的 PrimFunc、失败 IR、正确性与时间判定、缓存和最终选择。调优时间是分区测量结果，原始样本为毫秒，页面显示中位数微秒。通过收益阈值的方案可能在后续择优中被替换。未执行的候选没有测量值。逐算子时间需用实际 Kernel 名称及启动次序关联 msprof。
-- **文件** 包括 `report.json`、原始及分区后的 FX 代码、各分区改写前后的 FX、基线与最终 Relax、调度前 IR，以及按启动编号保存的 `launch-*.tir.txt`。TIR 来自交给 TileLang 编译的调度后 PrimFunc，包含实际 global_symbol。下载离线报告时保留整个子目录以使用相对链接。
+- **候选与调优记录** 可查看候选分组、失败的 PrimFunc、失败 IR、正确性与时间判定、缓存和最终选择。调优时间是分区测量结果，原始样本为毫秒，页面显示中位数微秒。通过收益阈值的方案可能在后续择优中被替换。未执行的候选没有测量值。
+- **文件** 包括 `report.json`、原始及分区后的 FX 代码、各分区改写前后的 FX、基线与最终 Relax、融合前完整 IR 和调度前 IR。按启动编号保存的 `launch-*.tir.txt` 来自交给 TileLang 编译的调度后 PrimFunc，包含实际 global_symbol。对应的 `launch-*.asc` 或 `launch-*.py` 从最终选中的 AscendC 或 PTO 编译产物读取。无法获取源码时报告会显示原因，保留已有的 IR。下载离线报告时保留整个子目录以使用相对链接。
 
-诊断默认关闭。开启后会增加文件写入以及必要的补测开销，补测结果不参与选优。报告可能包含本地路径、源码片段、形状及 IR 常量，分享前请检查内容。
+诊断默认关闭。开启后会增加文件写入、预热和重复测量的开销，补测结果不参与选优。报告可能包含本地路径、源码片段、形状及 IR 常量，分享前请检查内容。
 
 ## 2. 系统定位与架构
 
@@ -157,7 +162,7 @@ Dynamo 通过 `options` 传递后端参数。直接用 `make_backend(GraphConfig
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `target` | `TILELANG_DEFAULT_TARGET` 或 `{"kind":"ascend","mcpu":"dav-3510"}` | 编译目标，可用 `"ascendc"` 或 `"pto"` 选择后端 |
-| `debug` | `False` | `True` 启用[离线报告](#一键查看编译诊断)，也可指定目录字符串 |
+| `debug` | `False` | `True` 启用[整图性能对比和离线报告](#一键查看编译诊断)，也可指定目录字符串 |
 | `compare_native` | `False` | 设为 `True` 时，[按分区比较 Torch 与 TileLang 的耗时](#native-comparison)并选择执行方案 |
 
 #### 4.3.3 backend context 解析
@@ -224,35 +229,27 @@ y
 
 <a id="partition-report"></a>
 
-下面的片段可以独立运行。它保留后端回调的报告，用 `sin` 演示“图已完整捕获，但仍有一个原生节点”。后端用 `native_nodes` 记录原生节点及原因。报告还提供分区的 `node_names`、`targets`、内核数和编译、回退调用计数。[报告结构](../src/torch_tilelang/backend.py)
+下面的片段用 `sin` 演示图已完整捕获、其中仍有原生节点时的诊断结果。这样可以查看分区边界及其原因，不需要手写后端回调。[报告结构](../src/torch_tilelang/backend.py)
 
 ```python
 import torch
-from torch_tilelang import GraphConfig, make_backend
 
 def model(x, bias, scale):
     return torch.sin(torch.relu(x + bias)) * scale
 
-reports = []
-backend = make_backend(GraphConfig(target="ascendc"))
-
-def capture(gm, inputs):
-    run = backend(gm, inputs)
-    reports.append(run.graph_report)
-    return run
-
 x = torch.ones((7, 65), device="npu")
 bias = torch.ones(65, device="npu")
 scale = torch.full_like(bias, 2)
-compiled = torch.compile(model, backend=capture, dynamic=False, fullgraph=True)
+compiled = torch.compile(
+    model, backend="tilelang", dynamic=False, fullgraph=True,
+    options={"target": "ascendc", "debug": True},
+)
 torch.testing.assert_close(compiled(x, bias, scale), model(x, bias, scale))
-report, = reports
-print([node.target for node in report.native_nodes])
-print([(p.kernel_count, p.compiled_calls, p.native_calls, p.fallback_calls) for p in report.partitions])
-print([(p.target_backend, p.execution_backend) for p in report.partitions])
 ```
 
-本例应看到一个 `sin` 原生节点，以及两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核。一次图调用后，两个分区均有 `compiled_calls == 1`、`native_calls == 0`、`fallback_calls == 0`。分区外的 `sin` 不计入分区调用次数。`kernel_count` 只统计选中方案每次执行的启动次数，首次选优可能编译更多候选内核。最后一行显示编译目标和最终执行后端。切换到 `target="pto"` 后可用同一段代码核对执行情况。
+本例的 `index.html` 会显示一个 `sin` 原生节点和两个分区。第一个分区根据选优结果启动 1 或 2 个内核，第二个分区启动 1 个内核。报告保留分区内部的设备计时，跳过带原生调用的整图重放。打开同目录下的 `report.json`，可通过 `native_nodes` 查阅原生节点及原因，通过 `partitions` 查看各分区的输入规格、内核和融合决策。
+
+使用 `make_backend` 时，还可从 `run.graph_report.partitions` 读取各分区的 `target_backend`、`execution_backend` 和调用次数。按上例的默认选优设置执行一次，两个分区均有 `compiled_calls == 1`、`native_calls == 0`、`fallback_calls == 0`。分区外的 `sin` 不计入分区调用次数。`kernel_count` 只统计选中方案每次执行的启动次数，首次选优可能编译更多候选内核。
 
 直接向 `make_backend` 提供已有 FX 图时，运行器在执行前核对图引用的属性、子模块、已折入图中的选项和前向 hook。原位更新 buffer 的值时仍可复用计划。替换根模块的 buffer、修改 ReLU 的 `inplace` 或新加局部 hook 时，执行当前原图并在报告中记录原因。还原这些状态后可以继续复用。要按新状态编译或更改 FX 图结构，需重新构造运行器。[状态回归测试](../tests/unit/test_fx_state.py)
 
@@ -469,7 +466,7 @@ FX 导入器只对 FP32 且 `include_last_offset=False` 的 EmbeddingBag 分组�
 
 <a id="native-comparison"></a>
 
-**与原生分区比较。** `compare_native` 默认为 `False`。此时后端只比较 TileLang 调度和融合方案的耗时，仍用 Torch 校验结果。超出编译支持范围的分区仍会回退到 Torch。
+**与原生分区比较。** `compare_native` 默认为 `False`。此时后端只在 TileLang 调度和融合方案之间实测选优，仍用 Torch 校验结果。超出编译支持范围的分区仍会回退到 Torch。
 
 要让原生 Torch 也参与选优，可在编译时传入 `options={"compare_native": True}`，或使用 `make_backend(GraphConfig(compare_native=True))`。开启后，后端在相同输入上交替测量选出的 TileLang 方案与原始 Torch 分区。可安全重放的单内核基线若没有被其他改写替换，其主备调度与 Torch 在同一次采集中比较，省去独立的调度采样。零内核计划、含动态索引检查的计划、非标准张量和自定义分派输入跳过原生比较。
 
@@ -483,7 +480,7 @@ Torch 函数和模块可能间接调用用户代码。自定义张量子类（�
 
 <a id="selection-timing"></a>
 
-**计时与判定。** 数值校验通过后，[采集器](../src/torch_tilelang/compat/profiler.py) 预热每个方案 10 次，再交替采集三轮。每次调用只累加分区内计算内核的设备耗时。下表列出 MSPTI 每轮对每个方案的采样次数。
+**分区选优的计时与判定。** 数值校验通过后，[采集器](../src/torch_tilelang/compat/profiler.py) 预热每个方案 10 次，再交替采集三轮。每次调用只累加分区内计算内核的设备耗时。下表列出 MSPTI 每轮对每个方案的采样次数。
 
 | 比较阶段 | 每轮执行次数 | 何时采用短采样结果 |
 | --- | --- | --- |
@@ -492,7 +489,7 @@ Torch 函数和模块可能间接调用用户代码。自定义张量子类（�
 | 与原生 Torch 比较（仅在开启时） | 先 16 次，必要时另采 8 批 × 8 次 | 同一方案每轮相对其余各方案的耗时降幅均超过 7% |
 | 水平调优缓存命中 | 先 16 次，必要时另采 8 批 × 8 次 | 缓存方案每轮相对其余各方案的耗时降幅均超过 7%，且各方案的轮间极差均不超过各自中位数的 2% |
 
-短采样取每轮均值，未满足提前结束条件时只使用后续分批采集的结果。分批采集每批轮换起始方案，每轮取各批均值的中位数。多内核方案按整份计划的累计耗时排序，各内核取相同的两个中间批次。[预分配回放基准](benchmarks/launches.zh.md) 单独使用 `raw=True`，每轮回放 64 次并取算术平均值。
+短采样取每轮均值，未满足提前结束条件时只使用后续分批采集的结果。分批采集每批轮换起始方案，每轮取各批均值的中位数。多内核方案按整份计划的累计耗时排序，各内核取相同的两个中间批次。[预分配回放基准](benchmarks/launches.zh.md) 和[整图诊断](#一键查看编译诊断)使用 `raw=True`，每轮回放 64 次并取算术平均值。
 
 每轮降幅为 `1 - 候选时间 / 基线时间`。仅调整同一张图的内核调度时，每轮降幅都须超过 2% 的计时噪声范围。所有调度候选与同一个默认方案配对，取通过门槛且中位耗时最低的方案。改变图结构时，降幅中位数须至少为 5%，每轮降幅至少为 3%。仅在启用原生比较且取得有效样本时，才以同一轮的原生 Torch 耗时为基线。若三轮降幅的算术平均值至少为 3%，且每轮降幅至少为 1%，则选用 TileLang，否则选用 Torch。
 

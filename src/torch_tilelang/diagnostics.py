@@ -10,14 +10,17 @@ import json
 import logging
 from pathlib import Path
 from statistics import median
+import sys
 import threading
 from weakref import WeakKeyDictionary
 
 import torch
 from tvm import relax
 
+from .compat.profiler import CALLS_PER_ROUND, WARMUP_CALLS, capture_kernel_plans
 from .compat.tilelang import describe_kernel
 from .errors import MeasurementUnavailableError
+from .fx_reference import can_profile_reference
 from .layout import compute_device
 from .provenance import launch_sources
 
@@ -152,6 +155,7 @@ class _Trace:
         self.lineage[mod["main"]] = (mod["main"], {}, origins, strategy)
         if not options:
             self.data["files"]["baseline"] = self.write("baseline.relax.txt", mod["main"].script())
+            self.data["files"]["baseline_ir"] = self.write("baseline.ir.txt", mod.script(show_meta=True))
 
     def fused(self, before, grouped, after, strategy):
         main, _, origins, previous = self.lineage[before["main"]]
@@ -181,6 +185,18 @@ class _Trace:
                 if kernel:
                     item["name"] = kernel.name
             plan["operations"].append(item)
+
+    def _save_source(self, entry, kernel, target):
+        """Read the selected JIT artifact, including cache hits, without recompiling it."""
+        try:
+            source = kernel.get_kernel_source()
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError("TileLang returned empty device source")
+            extension = {"ascend": "asc", "pto": "py"}.get(target, "txt")
+            entry["source_text"] = source
+            entry["source"] = self.write(f"launch-{entry['position']:03}.{extension}", source)
+        except Exception as exc:
+            entry["source_error"] = f"{type(exc).__name__}: {exc}"
 
     def finish(self, runner):
         if getattr(runner, "uses_native", False):
@@ -218,9 +234,67 @@ class _Trace:
                 entry["tir"] = self.write(f"launch-{i:03}.tir.txt", func.script(show_meta=True))
                 entry["script"] = func.script()
                 entry["schedule"] = str(func.attrs.get("tl.graph_schedule", "")) if func.attrs is not None else ""
+            self._save_source(entry, kernel, runner.target_backend)
             self.data["launches"].append(entry)
         used = {n for entry in self.data["launches"] for n in entry["fx"]}
         self.data["unmapped"] = [n for n in self.data["fx"] if n not in used and n not in self.data.get("views", ())]
+
+
+def _timing_summary(capture, index):
+    """Summarize the whole plan and each launch position, including repeated names."""
+    def stats(samples):
+        return dict(median_us=median(samples) * 1000, samples_ms=samples)
+
+    kernels = [dict(name=name, **stats(samples))
+               for name, samples in zip(capture.names[index], capture.launch_samples[index], strict=True)]
+    return dict(kernels=kernels, **stats(capture.samples[index]))
+
+
+def _performance_lines(run):
+    if run.get("timing_error"):
+        yield f"跳过性能对比  |  {run['timing_error']}"
+    elif run.get("timings"):
+        timings = run["timings"]
+        rounds = len(timings["TileLang"]["samples_ms"])
+        longest = max(row["median_us"] for row in timings.values())
+        yield f"NPU 内核累计耗时 · {rounds} 轮中位数 · 越短越好"
+        for name, row in timings.items():
+            us = row["median_us"]
+            bar = "█" * round(32 * us / longest)
+            yield f"  {name:<8}  {len(row['kernels']):2d} 次启动  {us:8.3f} µs  {bar}"
+        ratio = run["speedup"]
+        yield f"相对 Eager 加速比 {ratio:.3f}×  |  内核耗时变化 {1 / ratio - 1:+.2%}"
+
+
+def _log_lines(data):
+    """Render the same per-graph events to a text log and the offline page."""
+    yield f"{data['created_at']}  Graph Hash={data['graph_hash']}  target={data['config']['target']}"
+    for package in ("torch", "torch_npu", "tilelang"):
+        if version := data.get(package + "_version"):
+            yield f"{package} {version}"
+    for node in data["native_nodes"]:
+        yield f"native {node['name']}  {node['reason']}"
+    for part in data["partitions"].values():
+        for version in part["versions"]:
+            yield f"[{version['directory']}]  inputs={version['inputs']}"
+            for event in version["events"]:
+                yield json.dumps(event, default=str, ensure_ascii=False)
+            for launch in version["launches"]:
+                kernel = (launch["kernel"] or {}).get("name", launch["primitive"])
+                yield f"  #{launch['position']} {kernel}  FX={launch['fx']}"
+                if launch.get("source_error"):
+                    yield launch["source_error"]
+            yield from version["warnings"]
+            if version.get("error"):
+                yield version["error"]
+    if data.get("error"):
+        yield data["error"]
+    run = data.get("run", {})
+    if "device" in run:
+        yield f"{run['device']}  {run['dtype']}"
+    for key, value in run.get("metrics", {}).items():
+        yield f"{key} {value}"
+    yield from _performance_lines(run)
 
 
 class Diagnostics:
@@ -248,12 +322,16 @@ class Diagnostics:
         self.data = dict(version=1, graph_hash=digest[:8], graph_digest=digest, model=model,
                          created_at=now.isoformat(timespec="microseconds"), config=asdict(config), nodes=list(_nodes(gm, inputs)), partitions={},
                          native_nodes=[], fallback_reason=None, torch_version=str(torch.__version__))
+        for package in ("torch_npu", "tilelang"):
+            version = getattr(sys.modules.get(package), "__version__", None)
+            if version:
+                self.data[f"{package}_version"] = str(version)
         self.data["config"]["debug"] = True
         (self.root / "original.fx.py").write_text(gm.code, encoding="utf-8")
         self.names = {}
+        self.full_graph = False
 
-    def plan(self, run, graph, sources):
-        report = run.graph_report
+    def plan(self, report, graph, sources):
         report.diagnostics_path = str(self.root / "index.html")
         self.data.update(fallback_reason=report.fallback_reason, native_nodes=[asdict(n) for n in report.native_nodes])
         if graph is not None:
@@ -278,15 +356,82 @@ class Diagnostics:
                 if n["op"].startswith("call_") and n["name"] not in owned and n["name"] not in native:
                     self.data["native_nodes"].append(dict(name=n["name"], target=n["target"],
                         reason="Outside planned partitions (partitioner supplied no detailed reason)"))
+        self.full_graph = len(self.data["partitions"]) == 1 and not self.data["native_nodes"] and not report.fallback_reason
+        if not self.full_graph:
+            native = self.data["native_nodes"]
+            reason = native[0]["reason"] if native else report.fallback_reason or "图包含多个独立分区"
+            self.data["run"] = dict(timing_error=reason)
+            print(*_performance_lines(self.data["run"]), sep="\n", flush=True)
         self.save()
         print(f"[torch-tilelang] {report.diagnostics_path}  Graph Hash={self.data['graph_hash']}", flush=True)
         print(f"[torch-tilelang] Search: {self.root.parent / 'graphs.html'}", flush=True)
+
+    def benchmark(self, reference, runner, args):
+        """Replay only the validated, pure partition when it covers the entire FX graph."""
+        from .runtime import NativeRunner
+
+        trace = _current.get()
+        if trace is None or not self.full_graph:
+            return
+        if getattr(runner, "uses_native", False):
+            trace.data["timing_error"] = "分区选优已选择 Torch 原生执行"
+            return
+        launches = trace.data["launches"]
+        if not launches:
+            trace.data["timing_error"] = "没有可测量的内核启动"
+            return
+        if runner.has_runtime_guards or not can_profile_reference(args):
+            trace.data["timing_error"] = "存在运行时检查或自定义张量行为，跳过原生分区重放"
+            return
+        device = compute_device(args)
+        eager = NativeRunner(reference, runner.reshape_inputs, device)
+        try:
+            with torch.no_grad():
+                capture = capture_kernel_plans((eager, runner), args, device, repeats=7, raw=True)
+        except MeasurementUnavailableError as error:
+            trace.data["timing_error"] = str(error)
+            return
+        if capture.names[1] != tuple((entry["kernel"] or {}).get("name") for entry in launches):
+            trace.data["timing_error"] = "Measured kernels do not match the compiled graph"
+            return
+        timings = {"Eager": _timing_summary(capture, 0), "TileLang": _timing_summary(capture, 1)}
+        name, = self.data["partitions"]
+        for row, launch in zip(timings["TileLang"]["kernels"], launches, strict=True):
+            row.update(partition=name, fx=launch["fx"], anchor=f"{trace.path.name}-{launch['position']}")
+            launch["median_us"] = row["median_us"]
+        trace.data["comparison"] = dict(
+            timings=timings, warmup_calls=WARMUP_CALLS, calls_per_round=CALLS_PER_ROUND,
+            speedup=timings["Eager"]["median_us"] / timings["TileLang"]["median_us"],
+        )
+
+    def _publish_comparison(self, trace, inputs):
+        """Replace the graph summary on specialization, including failed or skipped plans."""
+        version = trace.data
+        fallback = next((e["fallback"] for e in version["events"] if e.get("fallback")), None)
+        device = compute_device(inputs)
+        device_name = str(device)
+        if device is not None and device.type == "npu":
+            device_name = f"{torch.npu.get_device_name(device)} ({device})"
+        dtype = ", ".join(dict.fromkeys(str(x.dtype) for x in inputs if isinstance(x, torch.Tensor)))
+        backend = "Torch" if "native_kernels" in version or fallback else "TileLang"
+        run = dict(backend=backend, device=device_name, dtype=dtype)
+        if not fallback and not version.get("error") and "selected_plan" in version:
+            run["metrics"] = {"数值校验": "通过", "FX 节点": len(set(version["fx"])), "内核启动": len(version["launches"])}
+        error = version.get("error") or fallback or version.get("timing_error")
+        if error:
+            run["timing_error"] = error
+        else:
+            run.update(version.get("comparison", {}))
+        self.data["run"] = run
+        print(*_performance_lines(run), sep="\n", flush=True)
 
     def save(self):
         from .diagnostic_html import render
 
         self.data["device_summary"] = _device_summary(self.data["partitions"])
-        for name, content in (("report.json", json.dumps(self.data, indent=2, default=str, ensure_ascii=False)),
+        self.data["log"] = "\n".join(_log_lines(self.data)) + "\n"
+        for name, content in (("run.log", self.data["log"]),
+                              ("report.json", json.dumps(self.data, indent=2, default=str, ensure_ascii=False)),
                               ("index.html", render(self.data))):
             tmp = self.root / (name + ".tmp")
             tmp.write_text(content, encoding="utf-8")
@@ -322,6 +467,8 @@ class Diagnostics:
             with self.lock:
                 versions.append(trace.data)
                 try:
+                    if self.full_graph:
+                        self._publish_comparison(trace, inputs)
                     self.save()
                 except Exception:
                     _log.warning("Could not write partition diagnostics", exc_info=True)

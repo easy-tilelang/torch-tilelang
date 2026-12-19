@@ -1,14 +1,15 @@
 """Compilation diagnostics must not change execution or guess launch ownership."""
 
 import json
+from html import escape
 from pathlib import Path
 
 import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from torch_tilelang import GraphConfig
-from torch_tilelang.compat.tilelang import named_primfunc
+from torch_tilelang import GraphConfig, diagnostics
+from torch_tilelang.compat.tilelang import named_primfunc, resolve_graph_context
 from torch_tilelang.frontend import UnsupportedGraphError
 from tests.unit.test_runtime import _cpu_backend, _cpu_kernel_compiler
 
@@ -36,9 +37,49 @@ def test_zero_kernel_plan_records_selected_ir_without_timing(tmp_path, monkeypat
     assert version["selected_plan"] == version["plans"][0]["id"]
     assert (root / version["files"]["selected"]).is_file()
     assert not version["launches"] and not version["warnings"] and "device" not in version
+    assert data["run"]["timing_error"] and "speedup" not in data["run"]
+
+
+def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monkeypatch):
+    from torch_tilelang.compat import profiler
+
+    measured = []
+
+    def measure(runners, inputs, device, repeats, *, raw):
+        assert raw
+        reference, selected = runners
+        measured.append(inputs[0].numel())
+        torch.testing.assert_close(selected(*inputs), reference(*inputs))
+        name = selected.kernel_reports[0].name
+        eager, compiled = (0.004,) * repeats, (0.002,) * repeats
+        return profiler.KernelCapture((("relu",), (name,)), (eager, compiled), ((eager,), (compiled,)))
+
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", measure)
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    backend = _cpu_backend(monkeypatch, compiler=_compiler)
+    run = backend(gm, (torch.randn(4),), options={"debug": str(tmp_path)})
+    for size in (4, 4, 8, 4):
+        x = torch.randn(size)
+        torch.testing.assert_close(run(x), gm(x))
+    assert measured == [4, 8]
+    assert run.graph_report.partitions[0].compiled_calls == 4
+    root, data = _load(run)
+    assert data["run"]["speedup"] == 2.0
+    assert data["log"] == (root / "run.log").read_text()
+    versions = next(iter(data["partitions"].values()))["versions"]
+    assert [v["launches"][0]["median_us"] for v in versions] == [2.0, 2.0]
+    assert data["run"]["timings"]["TileLang"]["kernels"][0]["anchor"] == versions[-1]["directory"] + "-1"
+
+    # A later execution on unsupported inputs cannot inherit the old speedup.
+    x = torch.arange(8)
+    torch.testing.assert_close(run(x), gm(x))
+    _, data = _load(run)
+    assert measured == [4, 8] and run.graph_report.partitions[0].fallback_calls == 1
+    assert "speedup" not in data["run"] and "int64" in data["run"]["timing_error"]
 
 
 def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native graph replayed"))
     config = GraphConfig(debug=str(tmp_path))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.sin(torch.relu(torch.relu(x)))))
     x = torch.randn(4)
@@ -56,6 +97,7 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
     assert "execution_backend" not in data["config"]
     assert len(data["partitions"]) == 2
     assert data["native_nodes"][0]["name"] == "sin" and data["native_nodes"][0]["reason"]
+    assert data["run"]["timing_error"] == data["native_nodes"][0]["reason"]
     calls = []
     for part in data["partitions"].values():
         assert len(part["versions"]) == 2
@@ -68,6 +110,63 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
     assert len({c["kernel"]["name"] for c in calls}) == 1
     html = (root / "index.html").read_text()
     assert "&lt;script&gt;bad()" in html and "<script>bad()" not in html
+
+
+@pytest.mark.parametrize(("target", "suffix"), [("ascendc", ".asc"), ("pto", ".py")])
+def test_device_source_saved_per_launch(tmp_path, monkeypatch, target, suffix):
+    source = "// device code <script>text()</script>\n" if target == "ascendc" else "import pto\n"
+
+    def compiler(func, config):
+        kernel = _compiler(func, config)
+        kernel.backend_context = resolve_graph_context(config)
+        kernel.get_kernel_source = lambda: source
+        return kernel
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.relu(x)))
+    x = torch.randn(4)
+    config = GraphConfig(target=target, debug=str(tmp_path))
+    run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    root, data = _load(run)
+    part, = data["partitions"].values()
+    version, = part["versions"]
+    first, second = version["launches"]
+    assert first["kernel"] == second["kernel"] and first["source"] != second["source"]
+    html = (root / "index.html").read_text()
+    assert escape(source) in html and "<script>text()" not in html
+    for launch in version["launches"]:
+        path = root / launch["source"]
+        assert path.suffix == suffix and path.parent == root / version["directory"]
+        assert path.read_text() == launch["source_text"] == source
+        assert launch["source"] in html
+        assert (root / launch["tir"]).is_file()
+
+
+def test_missing_device_source_preserves_tir_and_other_launches(tmp_path, monkeypatch):
+    def compiler(func, config):
+        kernel = _compiler(func, config)
+
+        def source():
+            if str(func.attrs["global_symbol"]).startswith("add"):
+                raise OSError("device source missing from cache")
+            return "  " if str(func.attrs["global_symbol"]).startswith("relu") else "device code"
+
+        kernel.get_kernel_source = source
+        return kernel
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + 1) * x)
+    x = torch.randn(4)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    root, data = _load(run)
+    part, = data["partitions"].values()
+    version, = part["versions"]
+    missing, empty, saved = version["launches"]
+    assert "missing from cache" in missing["source_error"] and "source" not in missing
+    assert "empty" in empty["source_error"] and "source" not in empty
+    assert (root / saved["source"]).read_text() == "device code"
+    assert all((root / launch["tir"]).is_file() for launch in version["launches"])
+    assert "missing from cache" in (root / "index.html").read_text()
 
 
 def test_projection_owns_its_launch_and_preserves_explicit_view(tmp_path, monkeypatch):
@@ -149,6 +248,7 @@ def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
             out.copy_(torch.relu(x + y) * y)
 
         kernel.prim_func = named_primfunc(func, config)
+        kernel.get_kernel_source = lambda: "selected fused kernel"
         return kernel
 
     def measure(runners, args, device, repeats):
@@ -160,9 +260,14 @@ def test_actual_fusion_dag_maps_all_inputs(tmp_path, monkeypatch):
     args = (torch.randn(8), torch.randn(8))
     run = _cpu_backend(monkeypatch, config=config, compiler=compiler)(gm, args)
     torch.testing.assert_close(run(*args), gm(*args))
-    _, data = _load(run)
+    root, data = _load(run)
     version = next(iter(data["partitions"].values()))["versions"][0]
     assert version["strategy"] == "FuseOps + FuseTIR"
+    files = version["files"]
+    assert (root / files["baseline"]).is_file()
+    assert (root / files["baseline_ir"]).read_text().count("@T.prim_func") == 3
+    assert (root / files["lowered"]).read_text().count("@T.prim_func") == 1
+    assert (root / version["launches"][0]["source"]).read_text() == "selected fused kernel"
     assert data["device_summary"]["total"] == dict(
         baseline_kernels=3, selected_kernels=1, baseline_us=3.0, selected_us=1.0, speedup=3.0,
     )
@@ -253,11 +358,11 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
     assert main(["no-such-kernel", "--root", str(tmp_path)]) == 1
 
 
-def test_native_launches_keep_order_and_partition_scope(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def native_backend(tmp_path, monkeypatch):
     from torch_tilelang import candidates
     from torch_tilelang.compat import profiler
     from torch_tilelang.fusion import compare_native
-    from torch_tilelang.lookup import main
 
     original_capture = profiler.capture_kernel_plans
 
@@ -276,12 +381,44 @@ def test_native_launches_keep_order_and_partition_scope(tmp_path, monkeypatch, c
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
     monkeypatch.setattr(candidates, "profile_rewrites", choose)
+    cfg = GraphConfig(debug=str(tmp_path), compare_native=True)
+    return _cpu_backend(monkeypatch, config=cfg, compiler=_compiler)
+
+
+def test_native_winner_keeps_selection_evidence_without_tilelang_speedup(native_backend, monkeypatch):
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native winner replayed"))
+    gm = torch.fx.symbolic_trace(lambda x: x.relu().relu())
+    x = torch.randn(8)
+    run = native_backend(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    _, data = _load(run)
+    assert data["run"]["backend"] == "Torch"
+    assert "Torch" in data["run"]["timing_error"] and "speedup" not in data["run"]
+    assert data["device_summary"]["total"]["selected_us"] == 2.0
+    assert run.graph_report.partitions[0].native_calls == 1
+
+
+def test_input_view_override_excludes_diagnostic_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr(diagnostics, "capture_kernel_plans", lambda *a, **kw: pytest.fail("custom input replayed"))
+    x = torch.randn(8)
+    x.view = lambda *args: pytest.fail("unexpected view")
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    config = GraphConfig(debug=str(tmp_path))
+    run = _cpu_backend(monkeypatch, config=config, compiler=_compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    _, data = _load(run)
+    assert run.graph_report.partitions[0].compiled_calls == 1
+    assert "自定义张量" in data["run"]["timing_error"] and "speedup" not in data["run"]
+
+
+def test_native_launches_keep_order_and_partition_scope(native_backend, tmp_path, capsys):
+    from torch_tilelang.lookup import main
+
     gm = torch.fx.symbolic_trace(lambda x: x.relu().relu().sin().relu())
     x = torch.randn(8)
     FakeTensorProp(gm).propagate(x)
     next(n for n in gm.graph.nodes if n.name == "relu").meta["nn_module_stack"] = {"root": ("block", "Activation")}
-    cfg = GraphConfig(debug=str(tmp_path), compare_native=True)
-    run = _cpu_backend(monkeypatch, config=cfg, compiler=_compiler)(gm, (x,))
+    run = native_backend(gm, (x,))
     torch.testing.assert_close(run(x), gm(x))
     path, data = _load(run)
     assert data["config"]["compare_native"] is True

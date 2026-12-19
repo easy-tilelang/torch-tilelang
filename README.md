@@ -55,7 +55,7 @@ with torch.inference_mode():
 | 参数 | 默认值 | 用法 |
 | --- | --- | --- |
 | `target` | `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | `"pto"` 选择 PTO，`"ascendc"` 选择 AscendC。[编译目标](docs/install.zh.md#5-后端选择) |
-| `debug` | `False` | `True` 写入 `./torch_tilelang_debug`，也可给出目录字符串。[编译报告](docs/ascend-walkthrough.zh.md#一键查看编译诊断) |
+| `debug` | `False` | `True` 启用与 Eager 的性能对比和[编译报告](docs/ascend-walkthrough.zh.md#一键查看编译诊断)，计时结果仅用于诊断。默认写入 `./torch_tilelang_debug`，也可指定目录字符串。 |
 | `compare_native` | `False` | 传入 `options={"compare_native": True}`，让可安全重复执行的分区额外与原生 Torch 比较耗时。计时有效且 TileLang 未达到[收益阈值](docs/ascend-walkthrough.zh.md#native-comparison)时，执行原生 Torch 分区。 |
 
 ## torch-tilelang 架构设计
@@ -87,6 +87,25 @@ flowchart TD
 
 ## 如何判断优化是否有效
 
-传入 `options={"debug": True}`，打开首次调用时打印的 `index.html`。在「设备计算耗时」中查看每个分区的原始 TileLang 基线、最终方案、内核数和加速比。计时不可用时，报告会标明原因。参见[采样、并发与重试规则](docs/ascend-walkthrough.zh.md#selection-timing)。
+按[安装手册](docs/install.zh.md)配置好昇腾环境后，在仓库根目录运行[三层全连接分类示例](examples/ascend/test_torch_compile_classification.py)。默认使用 Eager。要对比 TileLang 与 Eager 的性能并保存报告，运行以下命令。
+
+```bash
+python examples/ascend/test_torch_compile_classification.py --backend=tilelang --debug
+```
+
+示例是一个可独立运行的 Python 文件，使用固定种子生成合成数据，在 CPU 上训练，在 NPU 上推理。无需下载数据或安装 pytest。可用 `--backend` 选择当前环境中支持该计算的 `torch.compile` 后端，例如 `--backend=npugraph_ex`。
+
+| 参数 | 行为 |
+| --- | --- |
+| 省略 `--backend`、`--backend=` 或 `--backend=eager` | 直接运行 PyTorch Eager，输出分类准确率。 |
+| `--backend=名称` | 用指定后端编译整图，用相同权重和输入与 Eager 校验 1,024 条样本，显示准确率、误差和预测一致数。 |
+| `--debug` | 使用 TileLang 时，对比内核启动次数和耗时，在终端显示条形图和加速比，同时保存日志、编译产物与离线报告。其他后端和 Eager 会提示并跳过 TileLang 诊断，保持所选执行方式。 |
+| `--device npu:1` | 指定可见的逻辑设备，默认使用 `npu:0`。 |
+
+调试时每次运行在 `./torch_tilelang_debug/` 下创建独立目录，也可用 `--debug=./reports` 指定根目录。打开终端打印的 `index.html`，可查看 `run.log`，从算子耗时或分区融合表跳转到对应的 FX 节点、TIR 和设备源码。报告记录 FX 图的数值校验和计时，示例在终端另外显示整个测试集的准确率、预测一致数和最大绝对误差。
+
+示例的整图计时使用首批 256 条 FP32 输入。预热后交替测量 Eager 与 TileLang 共 7 轮，每轮每种实现执行 64 次，计算该轮每批的平均内核累计耗时，最后取 7 轮的中位数。加速比小于 1 表示本次 TileLang 较慢。发生回退或无法确认内核序列时，报告会说明原因并跳过加速比。
+
+在自己的程序中，使用 `backend="tilelang"` 并传入 `options={"debug": True}` 即可生成同样的报告。「编译阶段设备计算耗时」单独列出每个分区的原始 TileLang 基线、最终方案、内核数和加速比。计时不可用时，报告会标明原因。参见[分区选优的采样、并发与重试规则](docs/ascend-walkthrough.zh.md#selection-timing)。
 
 比较不同后端时，固定设备、输入和计算精度，先以 Eager 校验输出，再分别预热并重复测量。每次推理累加设备内核耗时，各组取中位数。**相对 Eager 的设备加速比 = Eager 中位数 ÷ 对应后端中位数**。这个指标不包含主机提交任务的间隙。评估图回放等调度优化时，还需单独测量端到端延迟。

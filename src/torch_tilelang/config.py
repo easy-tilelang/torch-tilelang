@@ -14,8 +14,9 @@ class GraphConfig:
     """Options for torch.compile(backend="tilelang") and make_backend.
 
     The target defaults to TILELANG_DEFAULT_TARGET or AscendC on dav-3510.
-    Set debug to True or an output directory to save an offline report.
-    Set compare_native=True to time eligible partitions against native Torch.
+    Set debug to True or an output directory to save logs and an offline
+    report, including an eager comparison for eligible single-partition graphs.
+    Set compare_native=True to include native Torch in partition selection.
     """
 
     target: str = field(default_factory=lambda: os.environ.get("TILELANG_DEFAULT_TARGET", DEFAULT_ASCEND_TARGET))
