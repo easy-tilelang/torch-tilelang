@@ -214,9 +214,9 @@ def test_native_pilot_requires_one_clear_winner_despite_common_clock_drift():
     ((1.3, 1.2, 1.3), False),
     ((0.6, 0.65, 0.64), True),
     ((0.8, 1.1, 0.8), False),
-    ((0.98, 0.96, 0.95), True),
-    ((0.98, 0.961, 0.95), False),
-    ((0.981, 0.96, 0.95), False),
+    ((0.99, 0.97, 0.95), True),
+    ((0.99, 0.971, 0.95), False),
+    ((0.991, 0.97, 0.95), False),
 ])
 def test_native_candidate_competes_with_the_selected_partition(monkeypatch, compiled, accepted):
     from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native

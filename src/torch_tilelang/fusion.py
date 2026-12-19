@@ -29,7 +29,7 @@ from .layout import compute_device, storage_op
 # Compare paired device samples. Allow limited variation around the minimum gain.
 MEASUREMENT_ROUNDS = 3
 MIN_SPEEDUP = 0.05
-MIN_SPEEDUP_VS_TORCH = 0.04
+MIN_SPEEDUP_VS_TORCH = 0.03
 TIMING_TOLERANCE = 0.02
 
 
