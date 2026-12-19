@@ -17,6 +17,7 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
 from .capabilities.views import is_dtype_query
+from .compat import profiler
 from .compat.tilelang import KernelReport
 from .diagnostics import Diagnostics, record
 from .config import GraphConfig
@@ -27,7 +28,7 @@ from .fx_ops import (
     is_plain_reshape_source, is_plain_tensor, npu_matmul_mode, paired_index, paired_index_args, rms_norm_argument_reason,
     reshape_contiguous, transpose_view_input,
 )
-from .fx_reference import PLAIN_TENSORS, PartitionSources, has_dispatch_mode, requires_native_dispatch
+from .fx_reference import PLAIN_TENSORS, PartitionSources, can_profile_reference, has_dispatch_mode, requires_native_dispatch
 from .fx_views import materialize_views, rewrite_bmm_transposes
 from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
 from .ordered import NativeNodeReport, partition_in_order
@@ -44,9 +45,11 @@ class PartitionReport:
     compiled: bool = False
     kernel_count: int = 0
     compiled_calls: int = 0
+    native_calls: int = 0
     fallback_calls: int = 0
     fallback_reason: str | None = None
     fusion_decision: object | None = None
+    backend_decision: object | None = None
     target_backend: str | None = None
     execution_backend: str | None = None
     node_names: tuple[str, ...] = ()
@@ -133,7 +136,10 @@ def _build_fusion_runner(mod, config, pool):
     from .fusion import linear_relu_candidate, make_fusion_candidate
 
     try:
-        return build_runner(make_fusion_candidate(mod), config, kernel_pool=pool), None
+        fused = make_fusion_candidate(mod)
+        if fused is mod:
+            return None, None
+        return build_runner(fused, config, kernel_pool=pool), None
     except Exception as error:
         # A different producer (e.g. a reduction) can block whole-partition
         # fusion even though all the GEMM epilogues are schedulable.
@@ -146,13 +152,27 @@ def _build_fusion_runner(mod, config, pool):
 
 
 class _CompiledPartition(torch.nn.Module):
-    @dataclass(frozen=True, slots=True)
+    _PLAN_LIMIT = 16
+
+    @dataclass(slots=True)
     class _Plan:
         signature: tuple | None
         runner: Callable
         fallback_reason: str | None
         matmul_mode: str | None = None
         reshape_dispatch: tuple[tuple[int, bool], ...] = ()
+        retry_interval: int = 0
+        remaining: int = 0
+
+        def retry_due(self):
+            if not self.retry_interval:
+                return False
+            if self.remaining:
+                self.remaining -= 1
+                return False
+            # An external session can span many matching calls. Leave the
+            # retry due so the first call after it ends can measure again.
+            return not profiler.profiling_active()
 
     def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, *, reference=None):
         super().__init__()
@@ -162,7 +182,7 @@ class _CompiledPartition(torch.nn.Module):
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
         self._view_inputs, self._access_view_inputs = _view_dependencies(original.graph)
-        self._plan = None
+        self._plans: list[_CompiledPartition._Plan] = []
         self._reported_plan = None
         self._target_backend = report.target_backend
         self.diagnostics = None
@@ -193,17 +213,17 @@ class _CompiledPartition(torch.nn.Module):
         return reference, reason, None
 
     def _prepare(self, args):
-        from .fusion import validate_runner
+        from .fusion import compare_native, validate_runner
 
         # A supported FX region can still receive an unsupported runtime layout
-        # or matmul mode. Only explicit capability rejections may use Torch.
+        # or matmul mode. A capability rejection is distinct from a timing win.
         try:
             device, mod = self._import(args)
         except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
 
-        pool = KernelPool()
+        pool = KernelPool(device)
         baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
             baseline._check_device(device)
@@ -217,24 +237,34 @@ class _CompiledPartition(torch.nn.Module):
             # DCE can leave only aliases, views and input guards. Run those
             # instructions on every call, with no fusion or timing to do.
             return baseline, None, mode
-        runner = self._optimize(mod, baseline, args, pool)
+        # An unguarded single launch can compare its schedules with Torch
+        # directly. Rewrites with index checks must retain those guards.
+        native = (self.config.compare_native and device.type == "npu"
+                  and not baseline.has_runtime_guards and can_profile_reference(args))
+        joint = native and baseline.kernel_count == 1
+        runner = self._optimize(mod, baseline, args, pool, joint)
+        if native and not runner.has_runtime_guards:
+            compare_native(runner, self.reference, args, device, pool=pool if joint and runner.runner is baseline else None)
         if self.diagnostics:
             from .diagnostics import report_timing
             report_timing(baseline, getattr(runner, "runner", runner), args)
         return runner, None, mode
 
-    def _optimize(self, mod, baseline, args, pool):
+    def _optimize(self, mod, baseline, args, pool, joint):
         from .candidates import profile_rewrites
 
-        selected, comparison = self._initial_fusion(mod, baseline, args, pool)
-        return profile_rewrites(self.original, selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison)
+        comparison = self._initial_fusion(mod, baseline, args, pool)
+        if not joint:
+            comparison.add_schedules(pool, self.reference, args)
+        return profile_rewrites(self.original, comparison.selected, args, self.config, reference=self.reference,
+                                pool=pool, comparison=comparison)
 
     def _initial_fusion(self, mod, baseline, args, pool):
         """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""
         from .fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, validate_runner
 
         if baseline.kernel_count < 2:
-            return SelectedRunner(baseline, FusionDecision(False, "no kernels to combine")), None
+            return KernelComparison(SelectedRunner(baseline, FusionDecision(False, "no kernels to combine")))
 
         candidate = None
         try:
@@ -244,15 +274,17 @@ class _CompiledPartition(torch.nn.Module):
             logger.debug("Ascend fusion candidate compilation failed", exc_info=True)
             selected = SelectedRunner(baseline, FusionDecision(False, f"candidate compilation failed: {type(error).__name__}: {error}"))
         else:
+            if candidate is None:
+                return KernelComparison(SelectedRunner(baseline, FusionDecision(False, "no fusion groups")))
             selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
             try:
                 validate_runner(candidate, self.reference, args)
             except GraphValidationError as error:
                 selected.fusion_decision = FusionDecision(False, str(error))
             else:
-                return selected, KernelComparison(selected, candidate, full_failure)
+                return KernelComparison(selected, candidate, full_failure)
         record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
-        return selected, None
+        return KernelComparison(selected)
 
     def _new_plan(self, signature, args):
         prepare = self._prepare_dispatch if signature is None else self._prepare
@@ -261,7 +293,8 @@ class _CompiledPartition(torch.nn.Module):
         else:
             with self.diagnostics.capture(self.report.name, args):
                 runner, reason, mode = prepare(args)
-                record("event", "final", fallback=reason, decision=getattr(runner, "fusion_decision", None))
+                record("event", "final", fallback=reason, execution=getattr(runner, "execution_backend", None),
+                       decision=getattr(runner, "backend_decision", None) or getattr(runner, "fusion_decision", None))
                 record("finish", runner)
         if reason is None:
             dispatch = tuple((i, True) for i in runner.reshape_inputs)
@@ -269,24 +302,53 @@ class _CompiledPartition(torch.nn.Module):
             # Import can reject an override before a plan exists. Retry
             # when standard dispatch is restored on any such input.
             dispatch = tuple((i, False) for i, value in enumerate(args) if not is_plain_reshape_source(value))
-        return self._Plan(signature, runner, reason, mode, dispatch)
+        pending = getattr(runner, "measurement_pending", False) and compute_device(args).type == "npu"
+        return self._Plan(signature, runner, reason, mode, dispatch, retry_interval=int(pending))
 
     def _select_plan(self, signature, args):
         if signature is None:
-            # User dispatch can change without any change in the tensor layout.
+            # Two tensors with identical layouts may run different Python code.
             return self._new_plan(None, args), False
-        plan = self._plan
-        if (plan is None or plan.signature != signature
-                or (plan.matmul_mode is not None and npu_matmul_mode(compute_device(args)) != plan.matmul_mode)
-                or any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch)):
-            self._plan = self._new_plan(signature, args)
-            return self._plan, False
-        return plan, True
+        # Guards depend on the actual lowering. Check only the inputs and
+        # precision settings used by a matching plan, most recent first.
+        mode = None
+        for index, plan in enumerate(self._plans):
+            if plan.signature != signature:
+                continue
+            if plan.matmul_mode is not None:
+                if mode is None:
+                    mode = npu_matmul_mode(compute_device(args))
+                if mode != plan.matmul_mode:
+                    continue
+            if plan.reshape_dispatch and any(is_plain_reshape_source(args[i]) != plain for i, plain in plan.reshape_dispatch):
+                continue
+            if plan.retry_due():
+                # Retry on the next matching call. Repeated failures back
+                # off per signature. A real compile error leaves the old plan intact.
+                fresh = self._new_plan(signature, args)
+                if fresh.retry_interval:
+                    fresh.retry_interval = min(2 * plan.retry_interval, 32)
+                    fresh.remaining = fresh.retry_interval - 1
+                self._plans.pop(index)
+                self._plans.insert(0, fresh)
+                return fresh, False
+            if index:
+                self._plans.insert(0, self._plans.pop(index))
+            return plan, True
+
+        # Publish only after successful preparation so a failed signature
+        # cannot evict another entry or overwrite the last successful report.
+        plan = self._new_plan(signature, args)
+        self._plans.insert(0, plan)
+        if len(self._plans) > self._PLAN_LIMIT:
+            self._plans.pop()
+        return plan, False
 
     def _publish_plan(self, plan):
         runner = plan.runner
         self.report.kernel_count = getattr(runner, "kernel_count", 0)
-        self.report.compiled = plan.fallback_reason is None
+        self.report.backend_decision = getattr(runner, "backend_decision", None)
+        self.report.compiled = plan.fallback_reason is None and not getattr(runner, "uses_native", False)
         self.report.kernels = getattr(runner, "kernel_reports", ())
         self.report.fallback_reason = plan.fallback_reason
         self.report.fusion_decision = getattr(runner, "fusion_decision", None)
@@ -305,6 +367,8 @@ class _CompiledPartition(torch.nn.Module):
                 self._publish_plan(plan)
             if self.report.compiled:
                 self.report.compiled_calls += 1
+            elif self.report.fallback_reason is None:
+                self.report.native_calls += 1
             else:
                 self.report.fallback_calls += 1
         if cached:

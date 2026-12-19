@@ -7,3 +7,5 @@ class UnsupportedGraphError(ValueError):
 
 class MeasurementUnavailableError(RuntimeError):
     """Profiling produced no usable measurements; device failures are separate."""
+
+    retryable = True

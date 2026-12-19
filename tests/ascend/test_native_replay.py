@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from torch.utils._pytree import tree_map_only
 
 import tilelang.testing
-from torch_tilelang import make_backend
+from torch_tilelang import GraphConfig, make_backend
 
 
 @tilelang.testing.requires_ascend
@@ -17,7 +17,7 @@ from torch_tilelang import make_backend
 def test_indirect_method_override_is_never_profiled(fn):
     x = torch.randn(1, 2, 128, device="npu")
     expected = fn(x)
-    run = make_backend()(torch.fx.symbolic_trace(fn), (x,))
+    run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(fn), (x,))
     part, = run.graph_report.partitions
     calls = []
 
@@ -27,15 +27,15 @@ def test_indirect_method_override_is_never_profiled(fn):
 
     x.softmax = activate
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert len(calls) == part.fallback_calls == 1
+    assert len(calls) == part.fallback_calls == 1 and part.backend_decision is None
 
     del x.softmax
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert part.compiled and part.fallback_reason is None
+    assert part.backend_decision is not None and part.fallback_reason is None
 
     x.softmax = activate
     torch.testing.assert_close(run(x), expected, check_stride=True)
-    assert len(calls) == part.fallback_calls == 2
+    assert len(calls) == part.fallback_calls == 2 and part.backend_decision is None
 
 
 @tilelang.testing.requires_ascend
@@ -91,11 +91,12 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
     gm = torch.fx.symbolic_trace(lambda x, y, i, j: y[:, i, j].to(x.reshape(-1)))
     x = torch.randn(2, 3, device="npu")
     y = torch.arange(24., device="npu").reshape(2, 3, 4)
-    i = torch.tensor([0, 2])
+    i, j = torch.tensor([0, 2]), torch.tensor([0, 1, 2])
     run = make_backend()(gm, (x, y, i, i))
     part, = run.graph_report.partitions
     torch.testing.assert_close(run(x, y, i, i), gm(x, y, i, i))
     first = part.fusion_decision
+    torch.testing.assert_close(run(x, y, j, j), gm(x, y, j, j))
     reversed_rows = i.flip(0)
     expected = y[:, reversed_rows, i]
     torch.testing.assert_close(run(x, y, (reversed_rows + 1).as_subclass(CustomIndex), i), expected)
@@ -150,7 +151,6 @@ def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
 @torch.inference_mode()
 def test_index_bounds_follow_custom_table_view(dynamo, bag):
     from tests.ascend.test_backend import _capture_backend
-    from torch_tilelang import GraphConfig
 
     def read(table, rows, aux):
         if bag:

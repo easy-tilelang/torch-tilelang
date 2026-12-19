@@ -194,7 +194,7 @@
         <dl class="entries">
           <div>
             <dt>Dynamo 入口与编译目标</dt>
-            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>。后端选项只有 <code>target</code> 和 <code>debug</code>。编译目标默认读取 <code>TILELANG_DEFAULT_TARGET</code>，未设置时使用 AscendC。指定 <code>target="pto"</code> 可切换到 PTO。TileLang 自动选择执行适配器。</dd>
+            <dd>安装后即可使用 <code>torch.compile(backend="tilelang")</code>。后端支持 <code>target</code>、<code>debug</code> 和 <code>compare_native</code>。编译目标默认读取 <code>TILELANG_DEFAULT_TARGET</code>，未设置时使用 AscendC。指定 <code>target="pto"</code> 可切换到 PTO。TileLang 自动选择执行适配器。</dd>
             <dd class="refs"><a href="../pyproject.toml">入口注册</a><a href="../src/torch_tilelang/compat/tilelang.py">目标与代码生成能力检查</a><a href="../tests/ascend/test_backend.py">执行报告测试</a></dd>
           </div>
           <div>
@@ -209,7 +209,7 @@
           </div>
           <div>
             <dt>执行报告与调试</dt>
-            <dd>后端返回的 <code>runner.graph_report</code> 记录原生节点及原因、各分区的内核数、编译执行次数和回退次数。传入 <code>options={"debug": True}</code> 可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">离线报告</a>对照原始基线与最终方案的设备耗时。</dd>
+            <dd>后端返回的 <code>runner.graph_report</code> 记录原生节点及原因、各分区的内核数、编译执行次数、实测选中原生方案后的执行次数和回退次数。传入 <code>options={"debug": True}</code> 可在<a href="ascend-walkthrough.zh.md#一键查看编译诊断">离线报告</a>对照原始基线与最终方案的设备耗时。原生获选时按实测核名和顺序列出每次启动，索引可按所属分区检索。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/diagnostics.py">诊断报告</a><a href="../tests/unit/test_diagnostics.py">计时与异常测试</a></dd>
           </div>
           <div>
@@ -219,12 +219,13 @@
           </div>
           <div>
             <dt>结果校验与实测融合</dt>
-            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。独立的 FX 改写按各自的规则匹配。候选通过校验后，再按分区的设备内核累计耗时交替比较三轮，收益达到阈值才可替换当前方案。</dd>
-            <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a></dd>
+            <dd>基线和候选都对照 Torch 参考检查数值、布局和共享存储关系。基线至少有两个内核时自动尝试整分区融合。基线和普通融合图可按内核组合<a href="ascend-walkthrough.zh.md#453-调度">逐元素调度</a>，独立的 FX 改写按各自的规则匹配。默认只在通过校验的 TileLang 方案之间交替比较三轮，分区的设备内核累计耗时降幅达到阈值才替换当前方案。</dd>
+            <dd><code>compare_native</code> 默认为 <code>False</code>。传入 <code>options={"compare_native": True}</code> 后，后端还会对可安全重放的分区<a href="ascend-walkthrough.zh.md#native-comparison">比较 TileLang 和原生 Torch 的耗时</a>。计时有效且 TileLang 未达到收益阈值时，分区使用原生 Torch。</dd>
+            <dd class="refs"><a href="../src/torch_tilelang/fusion.py">选择规则</a><a href="../tests/unit/test_fusion.py">接受与拒绝用例</a><a href="../tests/ascend/test_native_selection.py">原生比较测试</a></dd>
           </div>
           <div>
             <dt>内核编译与缓存复用</dt>
-            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区在 Python 层仅保留最近一个输入签名及其 runner，交替传入两种对齐类别会重复准备和校验。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
+            <dd>调度后的 PrimFunc 交给 <code>tilelang.compile</code>，沿用 TileLang 编译缓存。每个分区按最近访问顺序保留最多 16 个<a href="ascend-walkthrough.zh.md#partition-plans">执行计划</a>。计时不可用时保留已校验方案，仅对<a href="ascend-walkthrough.zh.md#selection-timing">可重试的故障</a>延后补测。交替传入两种对齐类别时可分别复用，仍会核对计划所需的精度模式、视图分派和动态索引范围。PTO 测试用第一个进程填充磁盘缓存，再用新进程从中加载并执行同一组内核。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/compat/tilelang.py">编译入口</a><a href="../tests/ascend/test_pto_cache.py">PTO 缓存测试</a></dd>
           </div>
         </dl>
@@ -242,7 +243,7 @@
           </div>
           <div>
             <dt>逐元素、广播与转换</dt>
-            <dd>覆盖四则运算、部分一元函数和浮点类型转换。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
+            <dd>覆盖四则运算、部分一元函数和浮点类型转换。默认按输出规模、表达式计算量和可用向量核数分配线程与任务块。可证明访存对齐时可生成四路向量访存，否则使用标量路径。各个函数接受的参数见<a href="#operators">算子清单</a>。</dd>
             <dd class="refs"><a href="../src/torch_tilelang/frontend.py">算子转换</a><a href="../src/torch_tilelang/schedules/ascend/elementwise.py">逐元素调度</a><a href="../tests/ascend/test_schedule.py">调度测试</a></dd>
           </div>
           <div>

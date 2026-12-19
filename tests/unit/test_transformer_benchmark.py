@@ -39,6 +39,8 @@ def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, 
         assert config.target == target
         if revision == "before":
             assert config.partition_policy == "ordered" and config.strict and config.fusion == "off"
+        else:
+            assert not config.compare_native
         runtime = "other" if f"{target}/{revision}" == mismatch else "worker"
         return "device", {}, {workload: {}}, {"tilelang": "installed", "tilelang_runtime": runtime}, policy
 
@@ -63,7 +65,7 @@ def test_revision_report_uses_consistent_worker_versions(monkeypatch, tmp_path, 
         for backend in result["backends"].values():
             assert backend["policies"] == {
                 "before": {"partition_policy": "ordered", "strict": True, "fusion": "off"},
-                "after": {"partition_policy": "ordered", "fusion": "auto"},
+                "after": {"partition_policy": "ordered", "fusion": "auto", "compare_native": False},
             }
 
 

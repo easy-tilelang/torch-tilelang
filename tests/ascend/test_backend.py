@@ -19,8 +19,8 @@ def _capture_kernels(monkeypatch):
     compile_kernel = runtime._compile_kernel
     kernels = []
 
-    def capture(func, config):
-        kernel = compile_kernel(func, config)
+    def capture(func, config, **kwargs):
+        kernel = compile_kernel(func, config, **kwargs)
         kernels.append(kernel)
         return kernel
 

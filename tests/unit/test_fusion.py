@@ -197,3 +197,79 @@ def test_kernel_decision_uses_paired_improvements(ratios, accepted):
     decision = _kernel_decision(base, candidate)
     assert decision.accepted is accepted
     assert decision.candidate_device_ms == candidate
+
+
+def test_native_pilot_requires_one_clear_winner_despite_common_clock_drift():
+    from torch_tilelang.fusion import _clear_win
+
+    baseline, alternate, native = (10., 12., 9.), (8., 9.6, 7.2), (11., 13., 10.)
+    assert _clear_win((baseline, alternate, native), native=True)
+    assert _clear_win((baseline, native, alternate), native=True)
+    assert not _clear_win((baseline, native, alternate))  # Cache hits still require stable absolute times.
+    assert not _clear_win((baseline, alternate, (11., 9., 10.)), native=True)
+    assert not _clear_win((baseline, alternate, (11., 10., 10.)), native=True)
+
+
+@pytest.mark.parametrize("ratios,accepted", [
+    ((1.3, 1.2, 1.3), False),
+    ((0.6, 0.65, 0.64), True),
+    ((0.8, 1.1, 0.8), False),
+    ((0.99, 0.97, 0.95), True),
+    ((0.98, 0.98, 0.94), True),     # Mean gain above 3%, median below.
+    ((0.99, 0.965, 0.965), False),  # Median gain above 3%, mean below.
+    ((0.991, 0.97, 0.94), False),   # Mean passes, but one round misses 1%.
+])
+def test_native_candidate_competes_with_the_selected_partition(monkeypatch, ratios, accepted):
+    from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native
+
+    gm = torch.fx.symbolic_trace(lambda x: (x + 1).relu())
+
+    def fused(x):
+        return torch.relu(x + 1)
+
+    fused.reshape_inputs = (0,)
+    fused.kernel_count = 1
+    selected = SelectedRunner(fused, FusionDecision(True, "fused"))
+    x = torch.arange(-3., 3.)
+    # Give each round equal weight even when absolute times drift.
+    native = (2.0, 1.0, 0.5)
+    compiled = tuple(t * ratio for t, ratio in zip(native, ratios))
+
+    def capture(plans, inputs, device, repeats, *, accept_short):
+        assert plans[0] is fused and plans[1].kernel_count is None
+        assert not torch.is_grad_enabled()
+        torch.testing.assert_close(plans[1](*inputs), plans[0](*inputs))
+        # The lower final threshold must not shorten sampling for a 6.5% lead.
+        assert not accept_short((tuple(0.935 * t for t in native), native))
+        return profiler.KernelCapture((("fused",), ("add", "relu")), (compiled, native))
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    compare_native(selected, gm, (x,), x.device)
+    assert selected.fusion_decision.accepted and selected.backend_decision.accepted == accepted
+    assert selected.backend_decision.baseline_device_ms == native
+    assert selected.reshape_inputs == (0,) and selected.kernel_count == (1 if accepted else 2)
+    assert (selected.runner is fused) == accepted
+    if not accepted:
+        assert selected.kernel_names == ("add", "relu")
+    torch.testing.assert_close(selected(-x), gm(-x))
+
+
+def test_native_timing_unavailable_keeps_plan_and_device_failures_propagate(monkeypatch):
+    from torch_tilelang.fusion import FusionDecision, SelectedRunner, compare_native
+
+    gm = torch.fx.symbolic_trace(torch.nn.ReLU())
+    gm.reshape_inputs = ()
+    selected = SelectedRunner(gm, FusionDecision(False, "single kernel"))
+    x = torch.ones(2)
+
+    def capture(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    error = MeasurementUnavailableError("another profiler is active")
+    compare_native(selected, gm, (x,), x.device)
+    assert selected.runner is gm and not selected.backend_decision.accepted
+    assert "another profiler" in selected.backend_decision.reason
+    error = RuntimeError("device synchronization failed")
+    with pytest.raises(RuntimeError, match="device synchronization failed"):
+        compare_native(selected, gm, (x,), x.device)

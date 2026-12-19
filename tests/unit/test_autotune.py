@@ -33,7 +33,7 @@ def test_three_way_trace_uses_variable_kernel_counts_and_rotates_start():
                 for i in range(counts[index]):
                     events.append(dict(pid=4, tid=1, ph="X", name=f"k{index}.{i}", ts=len(events)*20,
                                        dur=index + 2, args={"Task Type": "KERNEL_AIV"}))
-    assert _kernel_samples(events, counts, 3, 2) == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
+    assert _kernel_samples(events, counts, 3, 2).samples == ((0.006,)*3, (0.006,)*3, (0.004,)*3)
     with pytest.raises(MeasurementUnavailableError):
         _kernel_samples(events[:-1], counts, 3, 2)
 
@@ -169,18 +169,33 @@ def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch
     assert result.fusion_decision.baseline_device_ms == (8,)*3
 
 
-def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch):
+@pytest.mark.parametrize("unavailable", [False, True], ids=["rejected", "unavailable"])
+def test_combined_measurement_retains_first_stage_when_tuning_loses(monkeypatch, unavailable):
+    from torch_tilelang.compat import profiler
+
     plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(4, 32, 128))
     baseline = SimpleNamespace(kernel_count=6)
     intermediate = SimpleNamespace(kernel_count=4)
     trial = SimpleNamespace(kernel_count=3)
     stage = _comparison(baseline, intermediate)
     monkeypatch.setattr(at, "validate_runner", lambda *args, **kwargs: None)
-    monkeypatch.setattr(at, "measure_kernel_plans", lambda runners, *args: [(10,)*3, (8,)*3] + [(7.9,)*3]*(len(runners)-2))
+
+    def measure(runners, *args):
+        assert runners[:2] == [baseline, intermediate]
+        if unavailable and len(runners) > 2:
+            raise MeasurementUnavailableError("incomplete trace")
+        return [(10,)*3, (8,)*3] + [(7.9,)*3]*(len(runners)-2)
+
+    monkeypatch.setattr(at, "measure_kernel_plans", measure)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
     args = (torch.ones(1),)
     result, _ = at.tune(plan, stage, args, None, lambda _: (trial, ()))
     assert not result.fusion_decision.accepted
-    assert result.runner is stage.finish(args).runner is intermediate
+    selected = stage.finish(args)
+    assert selected.runner is intermediate and selected.fusion_decision.accepted
+    assert selected.measurement_pending is unavailable
+    if not unavailable:
+        assert result.runner is intermediate
 
 
 def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
@@ -204,7 +219,7 @@ def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
     ((7, 7, 7), True), ((7, 7.5, 7), False), ((9.4, 9.4, 9.4), False), ((11, 11, 11), False),
 ])
 def test_only_stable_clear_cache_wins_can_stop_sampling(times, clear):
-    assert at._clear_cache_win([(12,)*3, (10,)*3, times]) is clear
+    assert at._clear_win([(12,)*3, (10,)*3, times]) is clear
 
 
 def test_resource_recovery_halves_until_viable_and_reuses_disk_choice(monkeypatch, tmp_path):

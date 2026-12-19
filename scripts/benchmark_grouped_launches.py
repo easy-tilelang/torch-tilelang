@@ -147,8 +147,8 @@ def capture_group(call, part, width):
 def run(device, target, bags, shared, rounds):
     torch._dynamo.reset()
     torch.manual_seed(0)
-    config = GraphConfig(target=target)
-    fixed = _ScheduleConfig(target=target, vector_width=4)
+    config = GraphConfig(target=target, compare_native=False)
+    fixed = _ScheduleConfig(target=target, vector_width=4, compare_native=False)
     inputs = make_inputs(device, bags, shared)
     eager = partial(sums, *inputs)
     plans = {name: prepare(inputs, fixed, width) for name, width in _WIDTHS.items()}
@@ -172,7 +172,8 @@ def run(device, target, bags, shared, rounds):
         submit()
         _check(outputs[name], expected)
 
-    samples = measure_kernel_plans(list(replay.values()), (), device, rounds)
+    # Report the arithmetic mean of all replays, independent of the selection statistic.
+    samples = measure_kernel_plans(list(replay.values()), (), device, rounds, raw=True)
     timing = benchmark_callables({
         "preallocated": replay,
         "end_to_end": {name: plans[name][0] for name in _WIDTHS},

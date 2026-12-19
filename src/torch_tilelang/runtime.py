@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 
@@ -16,7 +17,7 @@ from tilelang import tvm
 from tvm import relax, tirx
 
 from .diagnostics import record
-from .config import GraphConfig
+from .config import GraphConfig, _DeviceConfig, device_vector_cores
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
 from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor
 from .guards import GuardPlan, check_guards
@@ -130,22 +131,26 @@ def _transposed_return_buffers(main, *, native):
     return {key for key, transposed in layouts.items() if transposed}
 
 
-def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig) -> Callable:
-    from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
+def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig, *, alternatives=None) -> Callable:
+    from .schedules.ascend.schedule import schedule_primfunc
 
-    scheduled = schedule_primfunc(func, config)
+    scheduled = schedule_primfunc(func, config, alternatives=alternatives)
     return compile_scheduled_kernel(scheduled, config)
 
 
 class KernelPool:
     """Reuse native kernels for one partition search, after layout specialization."""
 
-    def __init__(self):
+    def __init__(self, device=None):
+        self._vector_cores = device_vector_cores(device)
         self._entries = {}
+        self._alternatives = {}
         self.hits = 0
         self.misses = 0
 
     def compile(self, func, config):
+        if self._vector_cores is not None and type(config) is GraphConfig:
+            config = _DeviceConfig(**vars(config), vector_cores=self._vector_cores)
         key = (config, tvm.ir.structural_hash(func))
         bucket = self._entries.setdefault(key, [])
         for previous, kernel in bucket:
@@ -153,9 +158,68 @@ class KernelPool:
                 self.hits += 1
                 return kernel
         self.misses += 1
-        kernel = _compile_kernel(func, config)
+        if isinstance(config, _DeviceConfig):
+            alternatives = []
+            kernel = _compile_kernel(func, config, alternatives=alternatives)
+            if alternatives:
+                self._alternatives[id(kernel)], = alternatives
+        else:
+            kernel = _compile_kernel(func, config)
         bucket.append((func, kernel))
         return kernel
+
+    def schedule_groups(self, runner):
+        """All launches of one compiled kernel must use the same schedule."""
+        groups = {}
+        for position, kernel in enumerate(runner._launches):
+            if id(kernel) in self._alternatives:
+                groups.setdefault(id(kernel), []).append(position)
+        return groups
+
+    def alternative(self, runner, choices=None):
+        """Rebind selected kernels without changing the graph or its ABI."""
+        if not self._alternatives or not (choices or self.schedule_groups(runner)):
+            return None
+
+        def compile_variant(func, config):
+            kernel = self.compile(func, config)
+            key = id(kernel)
+            if key in self._alternatives and (choices is None or key in choices):
+                return self.compile(func, self._alternatives[key])
+            return kernel
+
+        return TorchGraphRunner(runner.mod, runner.config, native_compiler=compile_variant)
+
+
+def _record_input_stream(inputs, device):
+    """Keep inputs alive on the consuming stream for either execution plan."""
+    if device.type == "npu":
+        stream = torch.npu.current_stream(device)
+        for value in inputs:
+            if value.device == device:
+                value.record_stream(stream)
+
+
+class NativeRunner:
+    """Replay the pure, pre-rewrite FX region with the same partition ABI."""
+
+    execution_backend = "torch"
+    uses_native = True
+    kernel_names: tuple[str, ...] = ()
+
+    def __init__(self, reference, reshape_inputs, device):
+        self.device = device
+        self.forward = reference.forward
+        self.reshape_inputs = reshape_inputs
+
+    @property
+    def kernel_count(self):
+        # Unknown until the same capture as the competing plan succeeds.
+        return len(self.kernel_names) or None
+
+    def __call__(self, *args):
+        _record_input_stream(args, self.device)
+        return self.forward(*args)
 
 
 class TorchGraphRunner:
@@ -166,7 +230,7 @@ class TorchGraphRunner:
     """
 
     def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None,
-                 *, kernel_pool: KernelPool | None = None):
+                 *, native_compiler: Callable | None = None):
         self.mod = mod
         # An injected compiler can run on builds without Ascend support.
         self._requires_npu = kernel_compiler is None
@@ -211,7 +275,7 @@ class TorchGraphRunner:
         self.output_reductions = output_reduction_flags(mod)
         compiler = kernel_compiler
         if compiler is None:
-            compiler = kernel_pool.compile if kernel_pool is not None else _compile_kernel
+            compiler = native_compiler if native_compiler is not None else _compile_kernel
         pending_kernels = {}
 
         def check(expr):
@@ -310,7 +374,7 @@ class TorchGraphRunner:
     def execution_backend(self) -> str | None:
         return self.backend_context.execution_backend.name if self.backend_context is not None else None
 
-    @property
+    @cached_property
     def kernel_reports(self):
         """Read ABI metadata only when the backend reports the selected plan."""
         return tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
@@ -545,16 +609,7 @@ class TorchGraphRunner:
         # them in TVM tensors, which would bypass that exchange hook.
         context = torch.npu.device(device) if device.type == "npu" else torch.device(device)
         with context:
-            if device.type == "npu":
-                stream = torch.npu.current_stream(device)
-                for value in args:
-                    # A custom FFI launch bypasses Torch's dispatcher. Record
-                    # consumption on this stream so an external input can be
-                    # freed after graph return without premature allocator reuse.
-                    # Producer/consumer stream ordering still follows Torch's
-                    # usual explicit wait_stream/event protocol.
-                    if value.device == device:
-                        value.record_stream(stream)
+            _record_input_stream(args, device)
             if self._input_guards:
                 check_guards(self._input_guards, values)
             for destination, execute, releases in self._execution_plan:
@@ -578,4 +633,5 @@ def build_runner(
     can execute on NPU when the layout contracts agree. Graphs with
     Ascend-specific mixed scalar rounding require NPU inputs at execution.
     """
-    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, kernel_pool=kernel_pool)
+    native_compiler = kernel_pool.compile if kernel_pool is not None else None
+    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, native_compiler=native_compiler)

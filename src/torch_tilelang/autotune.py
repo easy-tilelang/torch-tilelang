@@ -20,10 +20,10 @@ from .diagnostics import record
 from .layout import compute_device
 from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
-from .config import GraphConfig
+from .config import GraphConfig, device_vector_cores
 from .errors import MeasurementUnavailableError
 from .fusion import (
-    MIN_SPEEDUP, TIMING_TOLERANCE, FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _kernel_decision, validate_runner,
+    TIMING_TOLERANCE, FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _clear_win, _kernel_decision, validate_runner,
 )
 
 
@@ -129,7 +129,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 8
+_CACHE_VERSION = 12
 
 
 def _key(plan: LoweredPlan, args):
@@ -138,7 +138,8 @@ def _key(plan: LoweredPlan, args):
     inputs = [(str(x.device), str(x.dtype), tuple(x.shape), x.stride(), x.storage_offset()) for x in args]
     versions = (torch.__version__, getattr(sys.modules.get("torch_npu"), "__version__", None),
                 getattr(tilelang, "__version__", None), getattr(tvm, "__version__", None))
-    signature = (_CACHE_VERSION, versions, name, inputs, plan.config.target, astuple(plan.default), plan.mod.script())
+    signature = (_CACHE_VERSION, versions, name, device_vector_cores(device), inputs, plan.config.target,
+                 astuple(plan.default), plan.mod.script())
     return sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
@@ -157,20 +158,6 @@ def _winner(decisions, tolerance):
         return None
     fastest = min(times.values())
     return next(i for i, value in times.items() if value * (1 - tolerance) <= fastest)
-
-
-def _clear_cache_win(samples):
-    """Only shorten a repeatable win, well outside the selection noise margin."""
-    margin = TIMING_TOLERANCE
-    if any((max(series) - min(series)) > margin * median(series) for series in samples):
-        return False
-    # A staged comparison can choose either earlier plan as the reference.
-    # The cached plan must beat both, in every round, with room to spare.
-    return all(
-        1 - trial / base > MIN_SPEEDUP + margin
-        for series in samples[:-1]
-        for base, trial in zip(series, samples[-1], strict=True)
-    )
 
 
 def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant):
@@ -229,7 +216,7 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
         try:
             measure = measure_kernel_plans
             if choices is not schedules:
-                measure = partial(measure, accept_short=_clear_cache_win)
+                measure = partial(measure, accept_short=_clear_win)
             samples = comparison.measure(runners, args, measure)
         except MeasurementUnavailableError as error:
             notes.append(f"measurement unavailable: {error}")

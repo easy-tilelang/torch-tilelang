@@ -29,6 +29,7 @@ from .layout import compute_device, storage_op
 # Compare paired device samples. Allow limited variation around the minimum gain.
 MEASUREMENT_ROUNDS = 3
 MIN_SPEEDUP = 0.05
+MIN_SPEEDUP_VS_TORCH = 0.03
 TIMING_TOLERANCE = 0.02
 
 
@@ -37,7 +38,7 @@ class GraphValidationError(RuntimeError):
 
 
 def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
-    """Group pure call_tir producers before target scheduling.
+    """Group pure call_tir producers, returning the original module if no group forms.
 
     This deliberately uses the TVM revision shipped with TileLang instead of
     importing the reference PR's copied FuseTIR or scheduled-block canonicalizer.
@@ -46,6 +47,11 @@ def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
     retains its independently compiled baseline.
     """
     grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)
+    # FuseTIR can simplify aliases even without a fusion group. Check what
+    # FuseOps grouped before those changes disguise a duplicate plan.
+    if not any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get("Primitive")
+               for fn in grouped.functions.values()):
+        return mod
     fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)
     record("fused", mod, grouped, fused, "FuseOps + FuseTIR")
     return fused
@@ -233,6 +239,8 @@ class SelectedRunner:
     def __init__(self, runner: Callable, decision: FusionDecision):
         self.runner = runner
         self.fusion_decision = decision
+        self.backend_decision: FusionDecision | None = None
+        self.measurement_pending = False
 
     def __call__(self, *args):
         return self.runner(*args)
@@ -240,8 +248,35 @@ class SelectedRunner:
     def __getattr__(self, name):
         return getattr(self.runner, name)
 
+    def measure(self, plans, inputs, measure, **kwargs):
+        """Accumulate retry requests across all stages of partition selection."""
+        try:
+            with torch.no_grad():
+                return measure(plans, inputs, compute_device(inputs), MEASUREMENT_ROUNDS, **kwargs)
+        except MeasurementUnavailableError as error:
+            self.measurement_pending |= error.retryable
+            raise
 
-def _kernel_decision(base, candidate):
+
+def _clear_win(samples, *, native=False):
+    """End a pilot only if the same plan clearly beats every rival in every round."""
+    if native:
+        # Absolute times may drift together. Only the first round's winner
+        # can win all paired rounds, whether Torch or a compiled schedule.
+        winner = min(range(len(samples)), key=lambda i: samples[i][0])
+    else:
+        # Only a stable win by the cached schedule can bypass a fresh search.
+        if any(max(s) - min(s) > TIMING_TOLERANCE * statistics.median(s) for s in samples):
+            return False
+        winner = len(samples) - 1
+    return all(
+        1 - trial / base > MIN_SPEEDUP + TIMING_TOLERANCE
+        for i, series in enumerate(samples) if i != winner
+        for base, trial in zip(series, samples[winner], strict=True)
+    )
+
+
+def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP, aggregate=statistics.median):
     if (len(base) != len(candidate) or len(base) < MEASUREMENT_ROUNDS
             or any(not math.isfinite(t) or t <= 0 for t in (*base, *candidate))):
         return FusionDecision(False, "missing or invalid kernel samples")
@@ -251,16 +286,38 @@ def _kernel_decision(base, candidate):
     # times without changing their relative benefit.
     if min(gains) <= 0:
         return FusionDecision(False, "kernel speedup is not repeatable", **evidence)
-    if statistics.median(gains) < MIN_SPEEDUP or min(gains) < MIN_SPEEDUP - TIMING_TOLERANCE:
+    # Replacing a launch preserves the graph and its ABI. Other unchanged
+    # kernels dilute the gain, so require it to beat noise in every round.
+    if same_graph:
+        if min(gains) <= TIMING_TOLERANCE:
+            return FusionDecision(False, "schedule improvement within timing noise", **evidence)
+    elif aggregate(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
         return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
 
 
-def _measure_plans(runners, args, measure):
-    with torch.no_grad():
-        samples = measure(runners, args, compute_device(args), MEASUREMENT_ROUNDS)
-    record("samples", runners, samples)
-    return samples
+def _preferred_kernels(groups, primary, alternate):
+    """Use paired rounds, summing all occurrences of a shared kernel."""
+    def times(series, positions):
+        return tuple(map(sum, zip(*(series[i] for i in positions), strict=True)))
+
+    return {key for key, positions in groups.items()
+            if _kernel_decision(times(primary, positions), times(alternate, positions), same_graph=True).accepted}
+
+
+def _validated_schedule(pool, runner, reference, args, *choices):
+    try:
+        alternate = pool.alternative(runner, *choices)
+    except Exception as error:
+        record("event", "schedule compilation", error=f"{type(error).__name__}: {error}")
+        return None
+    if alternate is not None:
+        try:
+            validate_runner(alternate, reference, args)
+        except GraphValidationError as error:
+            record("event", "schedule validation", runner=alternate, error=str(error))
+            return None
+    return alternate
 
 
 class KernelComparison:
@@ -270,34 +327,83 @@ class KernelComparison:
         self.selected = selected
         self.candidate = candidate
         self.retry_reason = retry_reason
+        self.alternatives = []
+
+    def add_schedules(self, pool, reference, args):
+        """At most three challengers per graph, regardless of launch count."""
+        for index, runner in enumerate((self.selected.runner, self.candidate)):
+            if runner is None:
+                continue
+            alternative = _validated_schedule(pool, runner, reference, args)
+            if alternative is None:
+                continue
+            self.alternatives.append((index, alternative))
+            groups = pool.schedule_groups(runner)
+            if len(groups) < 2:
+                continue
+            if len(groups) == 2:
+                # Changing both launches can change their individual timings.
+                # Measure the two independent substitutions directly.
+                subsets = [{key} for key in groups]
+            else:
+                # For larger graphs use one short trace to propose a mix.
+                # Only actual whole-graph measurements decide the winner.
+                try:
+                    pilot = self.selected.measure(
+                        (runner, alternative), args, profiler.capture_kernel_plans, accept_short=lambda _: True,
+                    )
+                except MeasurementUnavailableError as error:
+                    record("event", "schedule pilot", error=str(error))
+                    continue
+                choices = _preferred_kernels(groups, *pilot.launch_samples)
+                subsets = [choices] if 0 < len(choices) < len(groups) else []
+            for choices in subsets:
+                mixed = _validated_schedule(pool, runner, reference, args, choices)
+                if mixed is not None:
+                    self.alternatives.append((index, mixed))
+                    record("event", "mixed schedule", runner=mixed, changed=len(choices), groups=len(groups))
 
     def measure(self, trials, args, measure):
         runners = [self.selected.runner]
         if self.candidate is not None:
             runners.append(self.candidate)
-        samples = _measure_plans([*runners, *trials], args, measure)
-        base = samples[0]
+        plans = [*runners, *(runner for _, runner in self.alternatives)]
+        all_plans = [*plans, *trials]
+        samples = self.selected.measure(all_plans, args, measure)
+        record("samples", all_plans, samples)
+        # All variants compete against the same starting plan. Comparing
+        # against the last winner would compound the threshold at every step.
+        times = list(samples[:len(runners)])
+        for offset, (index, runner) in enumerate(self.alternatives, len(runners)):
+            decision = _kernel_decision(samples[index], samples[offset], same_graph=True)
+            record("event", "elementwise schedule", runner=runner, decision=decision)
+            if decision.accepted and statistics.median(samples[offset]) < statistics.median(times[index]):
+                runners[index], times[index] = runner, samples[offset]
+        self.alternatives.clear()
+        self.selected.runner = runners[0]
+        base = times[0]
         if self.candidate is not None:
-            decision = _kernel_decision(base, samples[1])
+            self.candidate = runners[1]
+            decision = _kernel_decision(base, times[1])
             if self.retry_reason:
                 decision = replace(decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})")
             record("event", "initial fusion", runner=self.candidate, decision=decision)
+            self.selected.fusion_decision = decision
             if decision.accepted:
-                base = samples[1]
-                self.selected = SelectedRunner(self.candidate, decision)
-            else:
-                self.selected.fusion_decision = decision
+                base = times[1]
+                self.selected.runner = self.candidate
             self.candidate = None
-        return base, *samples[len(runners):]
+        return base, *samples[len(plans):]
 
     def finish(self, args):
         """No horizontal trial reached measurement. Resolve the first stage alone."""
-        if self.candidate is not None:
+        if self.candidate is not None or self.alternatives:
             try:
                 self.measure([], args, profiler.measure_kernel_plans)
             except MeasurementUnavailableError as error:
                 self.selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
                 self.candidate = None
+                self.alternatives.clear()
         return self.selected
 
 
@@ -307,9 +413,49 @@ def select_fusion(baseline, candidate, example_inputs, *, reference=None) -> Sel
         validate_runner(candidate, baseline if reference is None else reference, example_inputs)
     except GraphValidationError as error:
         return SelectedRunner(baseline, FusionDecision(False, str(error)))
+    selected = SelectedRunner(baseline, FusionDecision(False, "baseline"))
+    plans = [baseline, candidate]
     try:
-        samples = _measure_plans([baseline, candidate], example_inputs, profiler.measure_kernel_plans)
+        samples = selected.measure(plans, example_inputs, profiler.measure_kernel_plans)
     except MeasurementUnavailableError as error:
-        return SelectedRunner(baseline, FusionDecision(False, f"measurement unavailable: {error}"))
-    decision = _kernel_decision(*samples)
-    return SelectedRunner(candidate if decision.accepted else baseline, decision)
+        selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
+    else:
+        record("samples", plans, samples)
+        selected.fusion_decision = _kernel_decision(*samples)
+        if selected.fusion_decision.accepted:
+            selected.runner = candidate
+    return selected
+
+
+def compare_native(selected, reference, inputs, device, *, pool=None):
+    """Time a lone launch's schedules alongside Torch in one capture."""
+    from .runtime import NativeRunner
+
+    native = NativeRunner(reference, selected.reshape_inputs, device)
+    plans = [selected.runner]
+    if pool is not None:
+        alternative = _validated_schedule(pool, selected.runner, reference, inputs)
+        if alternative is not None:
+            plans.append(alternative)
+    plans.append(native)
+    try:
+        capture = selected.measure(
+            plans, inputs, profiler.capture_kernel_plans,
+            accept_short=lambda times: _clear_win(times, native=True),
+        )
+    except MeasurementUnavailableError as error:
+        decision = FusionDecision(False, f"measurement unavailable: {error}")
+    else:
+        native.kernel_names = capture.names[-1]
+        record("samples", plans, capture.samples)
+        compiled_ms, torch_ms = capture.samples[0], capture.samples[-1]
+        if len(plans) == 3:
+            launch = _kernel_decision(compiled_ms, capture.samples[1], same_graph=True)
+            record("event", "elementwise schedule", runner=plans[1], decision=launch)
+            if launch.accepted:
+                selected.runner, compiled_ms = plans[1], capture.samples[1]
+        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH, aggregate=statistics.fmean)
+    selected.backend_decision = decision
+    record("event", "Torch vs TileLang", runner=selected.runner, decision=decision, native_kernels=native.kernel_count)
+    if decision.baseline_device_ms and not decision.accepted:
+        selected.runner = native

@@ -67,7 +67,7 @@ def summarize_measurements(result):
 
 
 def benchmark_transformer(args, device):
-    config = GraphConfig(target=args.target)
+    config = GraphConfig(target=args.target, compare_native=False)
     with torch.no_grad():
         workload = transformer_workloads.make_workload(args.workload, device=device, dtype=getattr(torch, args.dtype), seed=args.seed)
         compiled, graph = transformer_workloads.compile_and_validate(workload, config)
@@ -164,7 +164,7 @@ def main():
             torch.randn(args.cols, device=device, dtype=dtype),
         ]
     mod = fx_to_relax(torch.fx.symbolic_trace(selected_model), inputs)
-    default_config = _ScheduleConfig(target=args.target, tile_size=args.default_tile)
+    default_config = _ScheduleConfig(target=args.target, tile_size=args.default_tile, compare_native=False)
     candidate_config = replace(default_config, tile_size=args.candidate_tile)
     variants = {
         "A_default_unfused": build_runner(mod, default_config),

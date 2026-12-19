@@ -183,6 +183,15 @@ class _Trace:
             plan["operations"].append(item)
 
     def finish(self, runner):
+        if getattr(runner, "uses_native", False):
+            # The capture identifies each launch in order. It does not say
+            # which node in the Torch region produced an individual kernel.
+            self.data.update(strategy="Torch 原生分区", native_kernels=runner.kernel_count)
+            self.data["launches"] = [
+                dict(position=i, primitive=None, fx=[], kernel=dict(name=name))
+                for i, name in enumerate(runner.kernel_names, 1)
+            ]
+            return
         runner = getattr(runner, "runner", runner)
         if runner not in self.plans:
             return

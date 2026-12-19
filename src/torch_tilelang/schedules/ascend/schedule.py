@@ -14,7 +14,7 @@ class UnsupportedScheduleError(ValueError):
     """The initial Ascend graph schedule families cannot lower this function."""
 
 
-def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
+def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:
     """Try the next family only when a rule declines the input TIR.
 
     Injective matching raises ElementwiseScheduleError on a mismatch. The
@@ -47,7 +47,7 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None) -> tirx.PrimFunc:
                 raise UnsupportedScheduleError(f"{marker} requires its canonical computation and buffer layout")
             return scheduled
     try:
-        return schedule_elementwise(func, config)
+        return schedule_elementwise(func, config, alternatives=alternatives)
     except ElementwiseScheduleError as error:
         if func.attrs is not None and (KERNEL_ALIGNMENT_ATTR in func.attrs or TIR_TRANSPOSE_ATTR in func.attrs):
             raise UnsupportedScheduleError(f"View inputs require a read-only elementwise schedule: {error}") from error

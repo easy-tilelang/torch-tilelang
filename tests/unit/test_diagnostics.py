@@ -50,6 +50,7 @@ def test_diagnostic_boundaries_and_repeated_calls(tmp_path, monkeypatch):
         torch.testing.assert_close(run(x), gm(x))
     root, data = _load(run)
     assert data["config"]["target"]
+    assert data["config"]["compare_native"] is False
     assert data["device_summary"]["total"] is None
     assert all("unavailable" in row["reason"] for row in data["device_summary"]["partitions"].values())
     assert "execution_backend" not in data["config"]
@@ -250,6 +251,61 @@ def test_graph_index_and_lookup(tmp_path, monkeypatch, capsys):
         assert str(path / "original.fx.py") in output and str(second / launch["tir"]) in output
         assert "FX: relu" in output
     assert main(["no-such-kernel", "--root", str(tmp_path)]) == 1
+
+
+def test_native_launches_keep_order_and_partition_scope(tmp_path, monkeypatch, capsys):
+    from torch_tilelang import candidates
+    from torch_tilelang.compat import profiler
+    from torch_tilelang.fusion import compare_native
+    from torch_tilelang.lookup import main
+
+    original_capture = profiler.capture_kernel_plans
+
+    def capture(plans, args, device, repeats, **kwargs):
+        if plans[-1].kernel_count is not None:
+            return original_capture(plans, args, device, repeats, **kwargs)
+        torch.testing.assert_close(plans[0](*args), plans[1](*args))
+        names = (("first", "second"), ("native_activation", "native_activation"))
+        return profiler.KernelCapture(names, ((0.004,) * repeats, (0.002,) * repeats))
+
+    def choose(original, selected, args, config, *, reference, **kwargs):
+        # Exercise the real native selection path on CPU for the first region.
+        if selected.kernel_count == 2:
+            compare_native(selected, reference, args, args[0].device)
+        return selected
+
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    monkeypatch.setattr(candidates, "profile_rewrites", choose)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu().relu().sin().relu())
+    x = torch.randn(8)
+    FakeTensorProp(gm).propagate(x)
+    next(n for n in gm.graph.nodes if n.name == "relu").meta["nn_module_stack"] = {"root": ("block", "Activation")}
+    cfg = GraphConfig(debug=str(tmp_path), compare_native=True)
+    run = _cpu_backend(monkeypatch, config=cfg, compiler=_compiler)(gm, (x,))
+    torch.testing.assert_close(run(x), gm(x))
+    path, data = _load(run)
+    assert data["config"]["compare_native"] is True
+    native, compiled = run.graph_report.partitions
+    assert native.native_calls == compiled.compiled_calls == 1
+    version, = data["partitions"][native.name]["versions"]
+    assert not version["warnings"] and version["native_kernels"] == 2
+    assert all(not launch["fx"] for launch in version["launches"])
+    first, second, last = json.loads((path / "summary.json").read_text())["rows"]
+    assert first["kernel"] == second["kernel"] == "native_activation"
+    assert last["partition"] == compiled.name and last["tir"]
+    assert "最终调用 · 3" in (tmp_path / "graphs.html").read_text()
+    html = (path / "index.html").read_text()
+    for row in (first, second):
+        assert not row["kernel_id"] and not row["tir"]
+        assert f'id="{row["anchor"]}"' in html
+    assert first["anchor"] != second["anchor"]
+    assert 'data-scope="relu block relu_1' in html
+    assert f'href="#{version["directory"]}">Torch 原生分区' in html
+    for key in ("native_activation", "relu_1", "block", native.name):
+        assert main([key, "--root", str(tmp_path)]) == 0
+        output = capsys.readouterr().out
+        assert output.count("native_activation") == 2 and "所属分区 · relu, relu_1" in output
+        assert "TIR:" not in output
 
 
 def test_debug_times_only_unmeasured_plans_and_does_not_count_old_shapes(tmp_path, monkeypatch):

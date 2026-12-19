@@ -44,6 +44,11 @@ def requires_native_dispatch(inputs, *, view_inputs=()) -> bool:
     return False
 
 
+def can_profile_reference(inputs) -> bool:
+    """Even otherwise irrelevant view overrides exclude repeated Torch calls."""
+    return not requires_native_dispatch(inputs, view_inputs=range(len(inputs)))
+
+
 class _Origin(NamedTuple):
     # Indices into the source graph. Do not keep nodes, tensors or the parent
     # GraphModule alive through metadata copied into compiled partitions.
