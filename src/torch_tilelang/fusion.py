@@ -276,7 +276,7 @@ def _clear_win(samples, *, native=False):
     )
 
 
-def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP):
+def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP, aggregate=statistics.median):
     if (len(base) != len(candidate) or len(base) < MEASUREMENT_ROUNDS
             or any(not math.isfinite(t) or t <= 0 for t in (*base, *candidate))):
         return FusionDecision(False, "missing or invalid kernel samples")
@@ -291,7 +291,7 @@ def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEED
     if same_graph:
         if min(gains) <= TIMING_TOLERANCE:
             return FusionDecision(False, "schedule improvement within timing noise", **evidence)
-    elif statistics.median(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
+    elif aggregate(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
         return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
     return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
 
@@ -454,7 +454,7 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
             record("event", "elementwise schedule", runner=plans[1], decision=launch)
             if launch.accepted:
                 selected.runner, compiled_ms = plans[1], capture.samples[1]
-        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH)
+        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH, aggregate=statistics.fmean)
     selected.backend_decision = decision
     record("event", "Torch vs TileLang", runner=selected.runner, decision=decision, native_kernels=native.kernel_count)
     if decision.baseline_device_ms and not decision.accepted:
