@@ -56,7 +56,7 @@ def parse_args(argv=None):
     parser.add_argument("--backend", nargs="?", const="", default="", type=str.strip, metavar="NAME",
                         help="torch.compile 后端，如 tilelang、npugraph_ex，省略或留空时使用 Eager")
     parser.add_argument("--debug", nargs="?", const=True, default=False, metavar="DIR",
-                        help="启用 TileLang 性能对比和诊断报告，默认目录为 torch_tilelang_debug")
+                        help="启用 TileLang 性能对比和调试报告，默认目录为 torch_tilelang_debug")
     return parser.parse_args(argv)
 
 
@@ -71,7 +71,7 @@ def infer(model, batches, labels, args):
         if backend in ("tilelang", "torch_tilelang_ascend"):
             options = {"debug": args.debug}
         else:
-            print(f"--debug 仅适用于 TileLang，继续使用 {backend}，跳过诊断报告。")
+            print(f"--debug 仅适用于 TileLang，继续使用 {backend}，跳过调试报告。")
 
     expected = predict(model)
     if backend == "eager":

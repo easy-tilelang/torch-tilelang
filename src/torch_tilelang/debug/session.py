@@ -1,4 +1,4 @@
-"""Opt-in compilation snapshots. Never add diagnostic data to executable IR."""
+"""Opt-in compilation snapshots. Never add debug data to executable IR."""
 
 from __future__ import annotations
 
@@ -17,12 +17,14 @@ from weakref import WeakKeyDictionary
 import torch
 from tvm import relax
 
-from .compat.profiler import CALLS_PER_ROUND, WARMUP_CALLS, capture_kernel_plans
-from .compat.tilelang import describe_kernel
-from .errors import MeasurementUnavailableError
-from .fx_reference import can_profile_reference
-from .layout import compute_device
-from .provenance import launch_sources
+from ..compat.profiler import CALLS_PER_ROUND, WARMUP_CALLS, capture_kernel_plans
+from ..compat.tilelang import describe_kernel
+from ..errors import MeasurementUnavailableError
+from ..fx_reference import can_profile_reference
+from ..layout import compute_device
+from ..provenance import launch_sources
+
+DEFAULT_DEBUG_DIR = "torch_tilelang_debug"
 
 _log = logging.getLogger(__name__)
 _current = ContextVar("torch_tilelang_compilation", default=None)
@@ -40,8 +42,8 @@ def record(event, *args, **kwargs):
 
 def report_timing(baseline, selected, args):
     """Use original measurements even when a later rewrite changes its reference."""
-    from .compat.profiler import measure_kernel_plans
-    from .fusion import MEASUREMENT_ROUNDS
+    from ..compat.profiler import measure_kernel_plans
+    from ..fusion import MEASUREMENT_ROUNDS
 
     trace = _current.get()
     if trace is None:
@@ -102,7 +104,7 @@ def _meta(value):
 
 
 def _nodes(gm, inputs):
-    from .ordered import target_name
+    from ..ordered import target_name
 
     examples = iter(inputs)
     for n in gm.graph.nodes:
@@ -297,13 +299,13 @@ def _log_lines(data):
     yield from _performance_lines(run)
 
 
-class Diagnostics:
+class DebugSession:
     """One directory per Dynamo invocation, one immutable IR set per specialization."""
 
     def __init__(self, root, gm, inputs, config):
-        root = Path("torch_tilelang_debug" if root is True else root).expanduser().absolute()
+        root = Path(DEFAULT_DEBUG_DIR if root is True else root).expanduser().absolute()
         root.mkdir(parents=True, exist_ok=True)
-        from .diagnostic_identity import graph_digest, model_label
+        from .identity import graph_digest, model_label
 
         digest = graph_digest(gm, inputs)
         now = datetime.now().astimezone()
@@ -332,7 +334,7 @@ class Diagnostics:
         self.full_graph = False
 
     def plan(self, report, graph, sources):
-        report.diagnostics_path = str(self.root / "index.html")
+        report.debug_report_path = str(self.root / "index.html")
         self.data.update(fallback_reason=report.fallback_reason, native_nodes=[asdict(n) for n in report.native_nodes])
         if graph is not None:
             (self.root / "partitioned.fx.py").write_text(graph.code, encoding="utf-8")
@@ -349,7 +351,7 @@ class Diagnostics:
                 )
                 for label, gm in (("original", part.reference), ("rewritten", part.original)):
                     (self.root / f"{p.name}.{label}.fx.py").write_text(gm.code, encoding="utf-8")
-                part.diagnostics = self
+                part.debug_session = self
             owned = {n for group in self.names.values() for names in group.values() for n in names}
             native = {n.name for n in report.native_nodes}
             for n in self.data["nodes"]:
@@ -363,12 +365,12 @@ class Diagnostics:
             self.data["run"] = dict(timing_error=reason)
             print(*_performance_lines(self.data["run"]), sep="\n", flush=True)
         self.save()
-        print(f"[torch-tilelang] {report.diagnostics_path}  Graph Hash={self.data['graph_hash']}", flush=True)
+        print(f"[torch-tilelang] {report.debug_report_path}  Graph Hash={self.data['graph_hash']}", flush=True)
         print(f"[torch-tilelang] Search: {self.root.parent / 'graphs.html'}", flush=True)
 
     def benchmark(self, reference, runner, args):
         """Replay only the validated, pure partition when it covers the entire FX graph."""
-        from .runtime import NativeRunner
+        from ..runtime import NativeRunner
 
         trace = _current.get()
         if trace is None or not self.full_graph:
@@ -426,7 +428,7 @@ class Diagnostics:
         print(*_performance_lines(run), sep="\n", flush=True)
 
     def save(self):
-        from .diagnostic_html import render
+        from .html import render
 
         self.data["device_summary"] = _device_summary(self.data["partitions"])
         self.data["log"] = "\n".join(_log_lines(self.data)) + "\n"
@@ -438,10 +440,10 @@ class Diagnostics:
             tmp.replace(self.root / name)
 
         try:
-            from .diagnostic_index import refresh
+            from .index import refresh
             refresh(self.root, self.data)
         except Exception:
-            _log.warning("Could not update diagnostics index", exc_info=True)
+            _log.warning("Could not update debug report index", exc_info=True)
 
     @contextmanager
     def capture(self, name, inputs):
@@ -453,7 +455,7 @@ class Diagnostics:
                 trace = _Trace(path, self.names[name], inputs)
                 trace.data["fx"] = [n for names in self.names[name].values() for n in names]
         except Exception:
-            _log.warning("Could not initialize partition diagnostics", exc_info=True)
+            _log.warning("Could not initialize partition debug capture", exc_info=True)
             yield
             return
         token = _current.set(trace)
@@ -471,4 +473,4 @@ class Diagnostics:
                         self._publish_comparison(trace, inputs)
                     self.save()
                 except Exception:
-                    _log.warning("Could not write partition diagnostics", exc_info=True)
+                    _log.warning("Could not write partition debug report", exc_info=True)

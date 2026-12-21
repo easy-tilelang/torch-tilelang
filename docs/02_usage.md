@@ -1,12 +1,12 @@
-# 使用与诊断
+# 使用与调试
 
 [← 安装与首次运行](01_install.md) · 第 2 / 4 篇 · [编译原理 →](03_compilation.md)
 
-<a id="diagnostics"></a>
+<a id="debug"></a>
 
 ## 1. 确认三个算子有没有融合
 
-打开[上一步](01_install.md#first-run)生成的 `index.html`。页面顶部应显示 **3 个 FX 调用、1 个分区、0 个分区外调用**。这说明 PyTorch 捕获的计算图（FX 图）里有三个调用，且都进入了同一个分区。接下来要看它们实际启动了几个内核。
+打开[上一步](01_install.md#first-run)生成的调试报告 `index.html`。页面顶部应显示 **3 个 FX 调用、1 个分区、0 个分区外调用**。这说明 PyTorch 捕获的计算图（FX 图）里有三个调用，且都进入了同一个分区。接下来要看它们实际启动了几个内核。
 
 | 在报告里找 | 如何判断 |
 | --- | --- |
@@ -16,7 +16,7 @@
 
 **两处加速比的基线不同。** 两者都比较 NPU 计算内核的累计耗时，排除编译时间和主机提交间隙。加速比大于 1 表示最终方案更快。
 
-- **FX 图诊断实测**用原生 PyTorch（Eager）的耗时中位数除以最终 TileLang 方案的耗时中位数。两种实现使用同一批输入，各预热 10 次，交替测量 7 轮，每轮各执行 64 次，取每轮单次平均耗时的中位数。「算子耗时」按启动顺序列出内核，同名内核分别统计，融合内核只计一次。
+- **FX 图实测**用原生 PyTorch（Eager）的耗时中位数除以最终 TileLang 方案的耗时中位数。两种实现使用同一批输入，各预热 10 次，交替测量 7 轮，每轮各执行 64 次，取每轮单次平均耗时的中位数。「算子耗时」按启动顺序列出内核，同名内核分别统计，融合内核只计一次。
 - **编译阶段设备计算耗时**用融合前的 TileLang 基线与该分区的最终方案比较。开启 [`compare_native`](#options) 后，最终方案也可能是原生 Torch。若显示「未测量」，仍可从启动列表确认是否融合。
 
 只有一个通过校验且可安全重放的 TileLang 分区覆盖整张 FX 图时，才进行整图对比。遇到分区外调用、多个分区、回退、选中原生 Torch、零内核计划、动态索引检查或自定义分派时，报告会说明跳过原因。采集不可用或内核序列无法核对时，也会保留已生成的编译产物。
@@ -26,7 +26,7 @@
 <details>
 <summary>从性能分析工具里的内核名反查 FX 节点和代码</summary>
 
-打开诊断根目录的 `graphs.html`，搜索内核名或 TileLang 内核名中 `_kernel` 前的 8 位 ID。点击匹配项可跳到对应分区和启动位置。也可按 FX 节点名、模块路径或图的哈希查找。短 ID 可能重复，请结合图、分区和启动顺序核对。
+打开调试报告根目录下的 `graphs.html`，搜索内核名或 TileLang 内核名中 `_kernel` 前的 8 位 ID。点击匹配项可跳到对应分区和启动位置。也可按 FX 节点名、模块路径或图的哈希查找。短 ID 可能重复，请结合图、分区和启动顺序核对。
 
 在运行示例的目录执行以下命令。第一条列出报告，第二条搜索包含 `relu` 的记录。使用自定义目录时，将 `--root` 改为该目录。
 
@@ -66,7 +66,9 @@ python examples/ascend/operators/partition.py
 <details>
 <summary>从 Python 读取分区信息和调用次数</summary>
 
-命中已有执行计划时，后端不会重新导出 HTML 报告。[混合分区示例](../examples/ascend/operators/partition.py)用 `capture` 包装 [make_backend](../src/torch_tilelang/backend.py) 返回的后端，保存运行器的 `graph_report`，在两次调用后读取最新计数。计数不含校验、预热和计时。
+命中已有执行计划时，后端不会重新导出调试报告。[混合分区示例](../examples/ascend/operators/partition.py)用 `capture` 包装 [make_backend](../src/torch_tilelang/backend.py) 返回的后端，保存运行器的 `graph_report`，在两次调用后读取最新计数。计数不含校验、预热和计时。
+
+示例已启用 `debug=True`。在 `capture` 中可通过 `run.graph_report.debug_report_path` 读取该图的 `index.html` 路径，也可以在遍历 `reports` 时读取 `report.debug_report_path`。未开启调试模式时，该字段为 `None`。
 
 | 现象 | 核对位置与含义 |
 | --- | --- |
@@ -109,25 +111,25 @@ with torch.inference_mode():
 python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 ```
 
-先看终端的准确率、最大绝对误差和 1,024 条样本中与 Eager 预测一致的条数。再看内核启动次数和加速比，打开终端打印的 `index.html` [核对融合效果](#diagnostics)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
+先看终端的准确率、最大绝对误差和 1,024 条样本中与 Eager 预测一致的条数。再看内核启动次数和加速比，打开终端打印的 `index.html` [核对融合效果](#debug)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
 
 | 命令行参数 | 行为 |
 | --- | --- |
 | 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager，显示准确率。 |
 | `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。用相同权重和输入对照 Eager 校验输出。 |
-| `--debug` 或 `--debug=./reports` | 使用 TileLang 时启用性能对比、日志和报告。其他后端保留原执行方式并提示跳过诊断。 |
+| `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
 
 <a id="options"></a>
 
 ## 4. 按需设置后端选项
 
-`options` 对应 [GraphConfig](../src/torch_tilelang/config.py)。常规运行可以省略它。诊断模式会写文件，必要时还会补测耗时，补测结果不参与选优。
+`options` 对应 [GraphConfig](../src/torch_tilelang/config.py)。常规运行可以省略它。调试模式会写文件，必要时还会补测耗时，补测结果不参与选优。
 
 | 后端选项 | 默认值 | 何时设置 |
 | --- | --- | --- |
 | `target` | 读取 `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | 显式传 `"ascendc"` 或 `"pto"` 可覆盖环境设置。先检查[对应工具链](01_install.md#toolchain)。 |
-| `debug` | `False` | `True` 开启[整图性能对比与诊断报告](#diagnostics)，默认在 `./torch_tilelang_debug` 下为每次图编译创建单独目录。也可传入输出目录字符串。 |
+| `debug` | `False` | 传 `True` 开启调试模式，记录日志、生成[调试报告](#debug)，并在满足条件时进行整图性能对比。默认在 `./torch_tilelang_debug` 下为每次图编译创建单独目录。也可直接传入输出目录字符串。 |
 | `compare_native` | `False` | 传 `True` 让可安全重复执行的分区与原生 Torch 比较耗时。计时有效且 TileLang 收益不足时采用 Torch。[比较条件](03_compilation.md#native-comparison) |
 
 目标不可用、基线编译或校验失败、设备执行异常都会直接报错。可选的优化方案若构建失败、校验不符或收益不足，后端会保留已验证的方案。遇到 `No Ascend graph schedule applies` 时，用 `debug=True` 重新运行，在报告中找到「构建失败」的方案。如果有「失败方案 IR」链接，打开它可查看未能调度的函数。

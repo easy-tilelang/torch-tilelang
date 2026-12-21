@@ -64,7 +64,7 @@ border-top:1px solid #dee6ef;padding:8px}summary{cursor:pointer}small{color:#536
     for item in items:
         folder = quote(item["directory"])
         yield (f'<section data-key="{escape(graph_text(item))}"><b>{escape(item["model"])}　{escape(item["graph_hash"])}</b>　'
-               f'<a href="{folder}/index.html">编译报告</a>　<a href="{folder}/original.fx.py">原始 FX</a>　'
+               f'<a href="{folder}/index.html">调试报告</a>　<a href="{folder}/original.fx.py">原始 FX</a>　'
                f'<small>{escape(item["directory"])}</small>'
                f'<details><summary>最终调用 · {len(item["rows"])}</summary><table>'
                '<tr><th>Kernel / TIR</th><th>FX 节点 / 模块</th><th>分区版本与序号 / 策略</th></tr>')

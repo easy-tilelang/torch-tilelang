@@ -16,7 +16,7 @@ import tilelang
 import torch
 from tilelang import tvm
 
-from .diagnostics import record
+from .debug import record
 from .layout import compute_device
 from . import schedule_cache
 from .compat.profiler import measure_kernel_plans

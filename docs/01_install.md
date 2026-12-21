@@ -1,8 +1,8 @@
 # 安装与首次运行
 
-[← 项目概览](../README.md) · 第 1 / 4 篇 · [使用与诊断 →](02_usage.md)
+[← 项目概览](../README.md) · 第 1 / 4 篇 · [使用与调试 →](02_usage.md)
 
-本篇按当前的昇腾 NPU 调测环境安装后端，在第一张可见设备上跑通概览里的例子。生成的编译报告会用于下一篇的融合检查。
+本篇按当前的昇腾 NPU 调测环境安装后端，在第一张可见设备上跑通概览里的例子。生成的调试报告会用于下一篇的融合检查。
 
 ## 1. 安装后端
 
@@ -20,7 +20,7 @@ python -m pip install --no-deps -e .
 
 <a id="first-run"></a>
 
-## 2. 运行示例并生成报告
+## 2. 运行示例并生成调试报告
 
 在仓库根目录运行[首次编译示例](../examples/ascend/operators/quickstart.py)。所有示例都可以直接用 Python 运行，无需安装 pytest。
 
@@ -30,7 +30,7 @@ python examples/ascend/operators/quickstart.py
 
 示例中的 `compute` 函数计算 `torch.relu(x + bias) * bias`。输入有 7 行，共用一个长度为 65 的偏置向量。
 
-调用 `torch.compile` 时，`backend="tilelang"` 指定编译后端，`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状。启用 `debug=True` 后，后端会保存编译报告并在满足条件时[对比原生 PyTorch 与编译方案的耗时](02_usage.md#diagnostics)。
+调用 `torch.compile` 时，`backend="tilelang"` 指定编译后端，`fullgraph=True` 要求 PyTorch 完整捕获函数，`dynamic=False` 指定静态形状。启用 `debug=True` 后，后端会保存调试报告并在满足条件时[对比原生 PyTorch 与编译方案的耗时](02_usage.md#debug)。
 
 **看到「数值校验通过」和 `torch.Size([7, 65])` 后，打开终端打印的 `index.html`。** 保留这份报告，下一篇会用它检查融合。`graphs.html` 用于搜索多份报告。
 
@@ -157,4 +157,4 @@ python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_as
 
 ---
 
-**下一篇 · [使用与诊断 →](02_usage.md)**　沿用刚生成的报告，查看哪些算子得到融合，以及怎样判断融合是否有效。
+**下一篇 · [使用与调试 →](02_usage.md)**　沿用刚生成的报告，查看哪些算子得到融合，以及怎样判断融合是否有效。

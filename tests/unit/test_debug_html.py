@@ -1,6 +1,6 @@
-"""Offline reports keep measured launches separate from partition diagnostics."""
+"""Offline reports keep measured launches separate from partition details."""
 
-from torch_tilelang.diagnostic_html import render
+from torch_tilelang.debug.html import render
 
 
 def _report(*versions):
@@ -36,7 +36,8 @@ def test_fused_launch_links_timing_source_and_ir_without_splitting_time():
     })
     html = render(data)
     assert "通过 &lt;&amp;&gt;" in html
-    assert "FX 图诊断实测 · Eager 与 TileLang" in html and "2.000×" in html
+    assert "<h1>调试报告</h1>" in html
+    assert "FX 图实测 · Eager 与 TileLang" in html and "2.000×" in html
     assert "编译阶段设备计算耗时 · 分区基线与最终方案" in html and "1.50×" in html
     assert html.count("<td>same</td>") == 2
     assert 'href="#p-0-1">fused_01' in html and 'id="p-0-1"' in html

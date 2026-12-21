@@ -10,7 +10,7 @@ import logging
 from torch import fx
 from tvm import relax
 
-from .diagnostics import record
+from .debug import record
 from .layout import compute_device
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig, _ScheduleConfig

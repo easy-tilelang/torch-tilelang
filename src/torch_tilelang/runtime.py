@@ -16,7 +16,7 @@ import torch
 from tilelang import tvm
 from tvm import relax, tirx
 
-from .diagnostics import record
+from .debug import record
 from .config import GraphConfig, _DeviceConfig, device_vector_cores
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
 from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor

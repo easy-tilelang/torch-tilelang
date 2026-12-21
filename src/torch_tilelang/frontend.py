@@ -17,7 +17,7 @@ from .capabilities.concat import cat_args, concat_reason
 from .capabilities.elementwise import require_positional_operands
 from .capabilities.registry import MODULES, require_supported
 from .capabilities.views import supported_cast_args
-from .diagnostics import record
+from .debug import record
 from .config import _ScheduleConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs

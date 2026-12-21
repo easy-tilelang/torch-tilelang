@@ -2,7 +2,7 @@
 
 [项目概览](../README.md) · [输入范围](02_usage.md#scope) · [架构图解](architecture.html) · [参考资料](../README.md#references)
 
-本页列出 `torch.compile(backend="tilelang")` 和 `make_backend` 在当前昇腾 NPU 实现下的支持范围。查一个调用能否编译时，先看参数写法，再核对类型、形状和布局。实际分区以[编译报告](02_usage.md#diagnostics)为准。
+本页列出 `torch.compile(backend="tilelang")` 和 `make_backend` 在当前昇腾 NPU 实现下的支持范围。查一个调用能否编译时，先看参数写法，再核对类型、形状和布局。实际分区以[调试报告](02_usage.md#debug)为准。
 
 开发参考 · [框架能力与限制](#features) · [准入规则](#operator-registry) · [新增算子](#add-operator) · [验证方法](#verification)
 
@@ -137,7 +137,7 @@ def step(cache, overlapping):
 | 推理与执行 | 当前编译静态前向图。支持嵌套元组输出和跨调用保留结果。尚未生成反向图，也不支持动态 `relax.If`、`MatchCast` 绑定或直接传给内核的标量参数 | [执行器](../src/torch_tilelang/runtime.py) · [执行测试](../tests/unit/test_runtime.py) |
 | 校验与选优 | 先校验，再按设备实测选择融合与[调度方案](03_compilation.md#scheduling)。可选的[原生比较](03_compilation.md#native-comparison)仅适用于能安全重放的分区 | [选优规则](../src/torch_tilelang/fusion.py) · [融合测试](../tests/unit/test_fusion.py) · [原生比较测试](../tests/ascend/test_native_selection.py) |
 | 计划与内核缓存 | 分区可按不同静态规格复用多份[执行计划](03_compilation.md#partition-plans)。单个内核尚不支持任意动态形状 | [计划选择](../src/torch_tilelang/backend.py) · [PTO 缓存测试](../tests/ascend/test_pto_cache.py) |
-| 诊断 | 报告列出原始 FX、分区、内核和[设备计时](03_compilation.md#selection-timing) | [报告生成](../src/torch_tilelang/diagnostics.py) · [诊断测试](../tests/unit/test_diagnostics.py) |
+| 调试报告 | 列出原始 FX、分区、内核和[设备计时](03_compilation.md#selection-timing) | [调试会话](../src/torch_tilelang/debug/session.py) · [会话测试](../tests/unit/test_debug_session.py) · [报告渲染测试](../tests/unit/test_debug_html.py) |
 
 <a id="operator-registry"></a>
 
