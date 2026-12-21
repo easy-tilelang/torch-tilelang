@@ -4,7 +4,7 @@ Example:
     python scripts/verify_npu.py
 
 By default, select the first idle, healthy device in the inherited allocation
-and create a unique directory beside the checkout under torch-tilelang-artifacts.
+and save each run under torch_tilelang_debug/npu-* in the repository.
 Explicit options override these defaults. The script does not reserve/reset
 devices, change toolchains, or stop other processes. Run stages serially.
 """
@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_DIR = "torch_tilelang_debug"
 
 
 def now():
@@ -76,16 +77,14 @@ def select_device(requested, allocated):
 
 
 def prepare_output(requested):
+    debug_dir = ROOT / OUTPUT_DIR
+    output = (debug_dir if requested is None else requested).resolve()
+    if output.is_relative_to(ROOT) and not output.is_relative_to(debug_dir):
+        raise ValueError(f"output must be under {OUTPUT_DIR}/ or outside the repository")
+    output.mkdir(parents=True, exist_ok=True)
     if requested is None:
-        parent = ROOT.parent / f"{ROOT.name}-artifacts"
-        parent.mkdir(parents=True, exist_ok=True)
         prefix = datetime.now(timezone.utc).strftime("npu-%Y%m%d-%H%M%S-")
-        output = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
-    else:
-        output = requested.resolve()
-        if output.is_relative_to(ROOT):
-            raise ValueError("output must be outside the source checkout")
-        output.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix=prefix, dir=output))
     if not os.environ.get("TMPDIR"):
         temporary = output / "tmp"
         temporary.mkdir(exist_ok=True)
@@ -425,7 +424,7 @@ def backend_report(output, records, scope):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--physical-device", type=int, help="Physical card; default: first idle, healthy visible card")
-    parser.add_argument("--output", type=Path, help="Artifact directory; default: unique directory beside the checkout")
+    parser.add_argument("--output", type=Path, help=f"Output directory under {OUTPUT_DIR}/ or outside the repository")
     parser.add_argument("--stage", choices=("all", "environment", "regression", "examples", "soak", "benchmarks", "pto",
                                           "pto-soak", "pto-benchmarks"), default="all")
     parser.add_argument("--include-pto", action="store_true", help="Add the complete, independent PTO workflow")

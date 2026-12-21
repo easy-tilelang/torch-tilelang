@@ -143,13 +143,21 @@ def test_explicit_device_preserves_override_and_allocation(monkeypatch):
         verify_npu.select_device(0, "5,6,7")
 
 
-def test_default_output_is_unique_and_outside_checkout(tmp_path, monkeypatch):
+def test_default_output_is_unique_under_debug_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(verify_npu, "ROOT", tmp_path / "torch-tilelang")
     monkeypatch.delenv("TMPDIR", raising=False)
     first, second = verify_npu.prepare_output(None), verify_npu.prepare_output(None)
     assert first != second
-    assert first.parent == second.parent == tmp_path / "torch-tilelang-artifacts"
+    assert first.parent == second.parent == verify_npu.ROOT / "torch_tilelang_debug"
+    assert first.name.startswith("npu-")
     assert (first / "tmp").is_dir()
+
+
+def test_output_cannot_escape_debug_directory_into_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify_npu, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match="under torch_tilelang_debug/"):
+        verify_npu.prepare_output(tmp_path / "torch_tilelang_debug" / ".." / "src")
+    assert not (tmp_path / "src").exists()
 
 
 @pytest.fixture
@@ -162,7 +170,7 @@ def example(tmp_path, monkeypatch):
     return script
 
 
-def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, example):
+def test_examples_run_standalone_and_propagate_failures(monkeypatch, example):
     example.write_text("raise SystemExit(3)\n")
     example.with_name("_helper.py").write_text("raise AssertionError\n")
     end_to_end = example.parents[1] / "end_to_end"
@@ -172,7 +180,7 @@ def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, e
     recommendation = end_to_end / "recommendation_dlrm.py"
     classifier.touch()
     recommendation.touch()
-    output = tmp_path / "reports"
+    output = verify_npu.ROOT / "torch_tilelang_debug" / "reports"
     monkeypatch.setattr(verify_npu, "environment", lambda *args: None)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(sys, "argv", ["verify_npu.py", "--stage", "examples", "--physical-device", "0", "--output", str(output)])
@@ -189,7 +197,7 @@ def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, e
     assert all(r["cwd"] == str(output / "ascendc") for r in report["commands"])
 
 
-def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch, example):
+def test_no_arguments_runs_complete_default_workflow(monkeypatch, example):
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "6")
     monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(sys, "argv", ["verify_npu.py"])
@@ -216,7 +224,7 @@ def test_no_arguments_runs_complete_default_workflow(tmp_path, monkeypatch, exam
     soak = phases[3][1]
     assert float(soak[soak.index("--seconds") + 1]) == 1800
     assert int(soak[soak.index("--min-calls") + 1]) == 10000
-    output = next((tmp_path / "torch-tilelang-artifacts").iterdir())
+    output, = (verify_npu.ROOT / "torch_tilelang_debug").glob("npu-*")
     assert len(json.loads((output / "all-commands.json").read_text())) == 9
 
 

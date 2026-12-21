@@ -150,7 +150,9 @@ python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_as
 
 `python scripts/verify_npu.py --stage regression` 运行 AscendC 回归。改为 `--stage all` 会一并运行示例、[长时间稳定性测试](../scripts/npu_soak.py)和[分块与融合基准](benchmarks.md#schedules)。只跑基准可选 `--stage benchmarks` 或 `--stage pto-benchmarks`，需要 `npu-smi` 确认设备状态。PTO 独立验收使用 `--stage pto`，因为 `--stage all --include-pto` 的总退出码只反映 AscendC 结果。请在普通 Python 模式下运行，避免 `-O` 移除断言。
 
-[验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。自定义报告目录 `--output` 应在源码目录外。
+[验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。
+
+从仓库根目录运行时，调试报告和验收结果都保存在 Git 忽略的 `torch_tilelang_debug/` 下。单图调试报告放在 `graph-*` 目录，每次验收默认新建一个 `npu-*` 目录。终端会打印验收目录的完整路径，可在其中查看汇总报告 `report.json`、环境信息 `environment.json` 和运行日志。需要指定验收目录时，可用 `--output torch_tilelang_debug/my-run`，也可以指定仓库外的目录。
 
 </details>
 
