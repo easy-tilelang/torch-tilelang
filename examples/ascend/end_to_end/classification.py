@@ -4,10 +4,13 @@
     python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 """
 
-import argparse
-
 import torch
 from torch import nn
+
+if __package__:
+    from . import _common
+else:
+    import _common
 
 
 BATCH_SIZE = 256
@@ -51,12 +54,7 @@ def evaluate(logits, labels, reference):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="在昇腾上运行推理并检查编译效果")
-    parser.add_argument("--device", default="npu:0", help="可见的逻辑设备，默认 npu:0")
-    parser.add_argument("--backend", nargs="?", const="", default="", type=str.strip, metavar="NAME",
-                        help="torch.compile 后端，如 tilelang、npugraph_ex，省略或留空时使用 Eager")
-    parser.add_argument("--debug", nargs="?", const=True, default=False, metavar="DIR",
-                        help="启用 TileLang 性能对比和调试报告，默认目录为 torch_tilelang_debug")
+    parser = _common.inference_parser("在昇腾上运行分类推理并检查编译效果")
     return parser.parse_args(argv)
 
 
@@ -65,43 +63,24 @@ def infer(model, batches, labels, args):
     def predict(runner):
         return torch.cat([runner(x).cpu() for x in batches])
 
-    backend = args.backend or "eager"
-    options = None
-    if args.debug:
-        if backend in ("tilelang", "torch_tilelang_ascend"):
-            options = {"debug": args.debug}
-        else:
-            print(f"--debug 仅适用于 TileLang，继续使用 {backend}，跳过调试报告。")
-
     expected = predict(model)
-    if backend == "eager":
+    compiled = _common.compile_model(model, args)
+    if compiled is None:
         metrics = evaluate(expected, labels, None)
         print(f"Eager  |  准确率 {metrics['准确率']}")
         return
 
-    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False, options=options)
     actual = predict(compiled)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
     metrics = evaluate(actual, labels, expected)
     metrics["最大绝对误差"] = f"{(actual - expected).abs().max():.2e}"
     metrics["数值校验"] = "通过"
-    print(f"{backend}  |  " + "  |  ".join(f"{k} {v}" for k, v in metrics.items()))
+    print(f"{args.backend}  |  " + "  |  ".join(f"{k} {v}" for k, v in metrics.items()))
 
 
 if __name__ == "__main__":
     args = parse_args()
-    import torch_npu  # noqa: F401 - 注册 NPU 设备
-
-    if not torch.npu.is_available():
-        raise SystemExit("未检测到可用的昇腾 NPU，请检查 torch_npu 和设备可见性。")
-    device = torch.device(args.device)
-    if device.type != "npu":
-        raise SystemExit("--device 需要指定 NPU，例如 npu:0")
-    torch.npu.set_device(device)
-    torch.npu.matmul.allow_hf32 = False  # 使用 FP32 精度对照推理结果
-    torch.set_num_threads(2)
-
-    print(f"{torch.npu.get_device_name(device)} ({device})  |  batch={BATCH_SIZE}  |  正在准备推理数据和权重…", flush=True)
+    device = _common.setup_device(args.device, BATCH_SIZE)
     model, inputs, labels = train_classifier()
     batches = [x.to(device) for x in inputs.split(BATCH_SIZE)]
     infer(model.to(device), batches, labels, args)

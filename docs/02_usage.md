@@ -103,22 +103,43 @@ with torch.inference_mode():
 
 <a id="end-to-end"></a>
 
-### 运行整网分类示例
+### 运行整网推理示例
 
-在仓库根目录运行[分类脚本](../examples/ascend/end_to_end/classification.py)。脚本用固定随机种子生成数据，在 CPU 上训练三层全连接网络，再在 NPU 上做 FP32 推理。无需下载数据。
+以下命令从仓库根目录运行。两个示例都用固定随机种子生成合成数据，在 NPU 上做 FP32 推理，无需下载数据或权重。
+
+#### 分类
+
+[分类脚本](../examples/ascend/end_to_end/classification.py)先在 CPU 上训练三层全连接网络，再用 1,024 条测试样本评估分类准确率。
 
 ```bash
 python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 ```
 
-先看终端的准确率、最大绝对误差和 1,024 条样本中与 Eager 预测一致的条数。再看内核启动次数和加速比，打开终端打印的 `index.html` [核对融合效果](#debug)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
+先看终端的准确率、最大绝对误差和与 Eager 预测一致的条数。再打开终端打印的 `index.html` [核对融合效果](#debug)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
+
+#### 推荐
+
+[推荐脚本](../examples/ascend/end_to_end/recommendation_dlrm.py)把 13 个稠密特征映射成一个 16 维向量。每条样本还从 4 张嵌入表中各查 5 个 ID，用 `EmbeddingBag` 分别求和，得到另外 4 个 16 维向量。脚本取 5 个向量两两之间的 10 个点积，与稠密分支的 16 维输出拼接，再通过全连接层和 Sigmoid 生成一个分数。
+
+```bash
+python examples/ascend/end_to_end/recommendation_dlrm.py
+python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --debug
+python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --batch-size=4
+```
+
+脚本连续运行两批形状相同、内容不同的输入，每批输出形状为 `[batch_size, 1]`。权重随机初始化，分数仅用于验证推理。启用编译后，逐批对照 Eager，检查最大绝对误差和数值校验结果。
+
+在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。由于每次调用都要检查索引和偏移量，报告会跳过[整图性能对比](#debug)，仍可查看分区和内核启动记录。
+
+#### 命令行参数
 
 | 命令行参数 | 行为 |
 | --- | --- |
-| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager，显示准确率。 |
+| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager，显示分类准确率或推荐分数范围。 |
 | `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。用相同权重和输入对照 Eager 校验输出。 |
 | `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
+| `--batch-size=4` | 仅推荐示例支持，指定每批样本数，须为正整数，默认 256。 |
 
 <a id="options"></a>
 
