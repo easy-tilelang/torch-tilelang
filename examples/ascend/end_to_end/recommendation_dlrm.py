@@ -1,4 +1,4 @@
-"""在昇腾上用两批合成数据验证多表查找和点积交互的整网推理。
+"""在昇腾上用合成数据验证多表查找和点积交互的整网推理。
 
     python examples/ascend/end_to_end/recommendation_dlrm.py
     python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --debug
@@ -58,36 +58,17 @@ def make_batch(batch_size, device):
     return dense, indices, offsets
 
 
-def parse_args(argv=None):
-    parser = _common.inference_parser("在昇腾上运行推荐推理并检查编译效果")
-    parser.add_argument("--batch-size", type=int, default=256, help="每批样本数，默认 256")
-    args = parser.parse_args(argv)
-    if args.batch_size < 1:
-        parser.error("--batch-size 需要是正整数")
-    return args
-
-
-@torch.inference_mode()
-def infer(model, device, args):
-    compiled = _common.compile_model(model, args)
-    for batch in range(1, 3):
-        inputs = make_batch(args.batch_size, device)
-        expected = model(*inputs).cpu()
-        scores = expected
-        check = ""
-        if compiled is not None:
-            scores = compiled(*inputs).cpu()
-            torch.testing.assert_close(scores, expected, rtol=1e-4, atol=1e-5)
-            check = f"  |  最大绝对误差 {(scores - expected).abs().max().item():.2e}  |  数值校验通过"
-        print(
-            f"{args.backend if compiled is not None else 'Eager'}  |  第 {batch} 批  |  输出形状 {tuple(scores.shape)}"
-            f"  |  分数范围 [{scores.min().item():.4f}, {scores.max().item():.4f}]{check}"
-        )
+def evaluate(scores, _reference):
+    return {
+        "输出形状": tuple(scores.shape),
+        "分数范围": f"[{scores.min().item():.4f}, {scores.max().item():.4f}]",
+    }
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    device = _common.setup_device(args.device, args.batch_size)
+    args = _common.parse_args("在昇腾上运行推荐推理并检查编译效果")
+    device = _common.setup_device(args)
     torch.manual_seed(0)
     model = RecommendationModel().to(device).eval()
-    infer(model, device, args)
+    batches = (make_batch(args.batch_size, device) for _ in range(args.num_batches))
+    _common.run_inference(model, batches, args, evaluate, atol=1e-5)

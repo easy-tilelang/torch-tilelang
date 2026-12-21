@@ -4,6 +4,8 @@
     python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 """
 
+from functools import partial
+
 import torch
 from torch import nn
 
@@ -13,10 +15,10 @@ else:
     import _common
 
 
-BATCH_SIZE = 256
+TRAIN_BATCH_SIZE = 256
 
 
-def train_classifier():
+def train_classifier(num_samples):
     """从同一组类别中心分别采样训练集和测试集。"""
     torch.manual_seed(42)
     centers = torch.randn(16, 64)
@@ -26,6 +28,7 @@ def train_classifier():
         return centers[labels] + 1.6 * torch.randn(size, 64), labels
 
     train_x, train_y = sample(4096)
+    # 固定初始化模型前的采样量，避免推理批次改变初始权重。
     test_x, test_y = sample(1024)
     model = nn.Sequential(
         nn.Linear(64, 128),
@@ -36,14 +39,18 @@ def train_classifier():
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=0.004)
     for _ in range(3):
-        for x, y in zip(train_x.split(BATCH_SIZE), train_y.split(BATCH_SIZE)):
+        for x, y in zip(train_x.split(TRAIN_BATCH_SIZE), train_y.split(TRAIN_BATCH_SIZE)):
             optimizer.zero_grad()
             nn.functional.cross_entropy(model(x), y).backward()
             optimizer.step()
-    return model.eval(), test_x, test_y
+    if num_samples > len(test_y):
+        extra_x, extra_y = sample(num_samples - len(test_y))
+        test_x = torch.cat((test_x, extra_x))
+        test_y = torch.cat((test_y, extra_y))
+    return model.eval(), test_x[:num_samples], test_y[:num_samples]
 
 
-def evaluate(logits, labels, reference):
+def evaluate(logits, reference, *, labels):
     predictions = logits.argmax(dim=1)
     accuracy = (predictions == labels).float().mean().item()
     metrics = {"准确率": f"{accuracy:.2%}"}
@@ -53,34 +60,9 @@ def evaluate(logits, labels, reference):
     return metrics
 
 
-def parse_args(argv=None):
-    parser = _common.inference_parser("在昇腾上运行分类推理并检查编译效果")
-    return parser.parse_args(argv)
-
-
-@torch.inference_mode()
-def infer(model, batches, labels, args):
-    def predict(runner):
-        return torch.cat([runner(x).cpu() for x in batches])
-
-    expected = predict(model)
-    compiled = _common.compile_model(model, args)
-    if compiled is None:
-        metrics = evaluate(expected, labels, None)
-        print(f"Eager  |  准确率 {metrics['准确率']}")
-        return
-
-    actual = predict(compiled)
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-    metrics = evaluate(actual, labels, expected)
-    metrics["最大绝对误差"] = f"{(actual - expected).abs().max():.2e}"
-    metrics["数值校验"] = "通过"
-    print(f"{args.backend}  |  " + "  |  ".join(f"{k} {v}" for k, v in metrics.items()))
-
-
 if __name__ == "__main__":
-    args = parse_args()
-    device = _common.setup_device(args.device, BATCH_SIZE)
-    model, inputs, labels = train_classifier()
-    batches = [x.to(device) for x in inputs.split(BATCH_SIZE)]
-    infer(model.to(device), batches, labels, args)
+    args = _common.parse_args("在昇腾上运行分类推理并检查编译效果")
+    device = _common.setup_device(args)
+    model, inputs, labels = train_classifier(args.batch_size * args.num_batches)
+    batches = ((x.to(device),) for x in inputs.split(args.batch_size))
+    _common.run_inference(model.to(device), batches, args, partial(evaluate, labels=labels), atol=1e-4)

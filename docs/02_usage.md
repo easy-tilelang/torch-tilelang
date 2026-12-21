@@ -107,17 +107,22 @@ with torch.inference_mode():
 
 ### 运行整网推理示例
 
-以下命令从仓库根目录运行。两个示例都用固定随机种子生成合成数据，在 NPU 上做 FP32 推理，无需下载数据或权重。
+在仓库根目录运行以下命令。两个示例都用固定随机种子生成合成数据，在 NPU 上做 FP32 推理，无需下载数据或权重。默认运行 **4 批，每批 256 条，共 1,024 条样本**。
+
+脚本最后用一行汇总所有批次的结果。Eager 只显示任务指标。启用编译后，脚本用相同权重和输入逐批对照 Eager。校验通过时，汇总行还会显示全部样本的最大绝对误差。若误差超出容差，报错会指出失败的批次。
+
+使用 TileLang 时，首批输入触发编译，后续批次用同规格的新数据复用执行计划。加上 `--debug` 后，打开终端打印的 `index.html` 查看首批输入的[整图性能对比](#debug)。`--num-batches` 控制推理批数，调试器的预热次数和采样轮数保持不变。
 
 #### 分类
 
-[分类脚本](../examples/ascend/end_to_end/classification.py)先在 CPU 上训练三层全连接网络，再用 1,024 条测试样本评估分类准确率。
+[分类脚本](../examples/ascend/end_to_end/classification.py)在 CPU 上训练三层全连接网络。调整每批样本数和推理批数不会改变训练后的权重。默认使用 1,024 条测试样本。若只需 256 条，脚本会取前 256 条。超过 1,024 条时，脚本按原分布补足样本。
 
 ```bash
 python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
+python examples/ascend/end_to_end/classification.py --backend=tilelang --batch-size=128 --num-batches=2
 ```
 
-先看终端的准确率、最大绝对误差和与 Eager 预测一致的条数。再打开终端打印的 `index.html` [核对融合效果](#debug)。计时使用首批 256 条输入，后续同规格批次复用执行计划。
+汇总行显示分类准确率。启用编译后，「预测一致」显示与 Eager 预测类别相同的样本数 / 总样本数。
 
 #### 推荐
 
@@ -129,7 +134,7 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --de
 python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --batch-size=4
 ```
 
-脚本连续运行两批形状相同、内容不同的输入，每批输出形状为 `[batch_size, 1]`。权重随机初始化，分数仅用于验证推理。启用编译后，逐批对照 Eager，检查最大绝对误差和数值校验结果。
+汇总行显示所有批次合计的输出形状 `(总样本数, 1)` 和分数的全局最小值、最大值。权重随机初始化，分数仅用于验证推理。
 
 在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。后续批次用新的查表索引验证输出。
 
@@ -137,11 +142,12 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 
 | 命令行参数 | 行为 |
 | --- | --- |
-| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager，显示分类准确率或推荐分数范围。 |
-| `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。用相同权重和输入对照 Eager 校验输出。 |
+| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager。 |
+| `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。 |
 | `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
-| `--batch-size=4` | 仅推荐示例支持，指定每批样本数，须为正整数，默认 256。 |
+| `--batch-size=4` | 每批推理的样本数，须为正整数，默认 256。 |
+| `--num-batches=2` | 推理批数，须为正整数，默认 4。 |
 
 <a id="options"></a>
 
