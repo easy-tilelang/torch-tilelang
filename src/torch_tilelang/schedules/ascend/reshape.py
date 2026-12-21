@@ -12,19 +12,8 @@ import math
 
 from tvm import tirx, topi
 
-from ...config import schedule_limits
 from ...ops.matching import matches_te
-from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
-
-
-def _decode(linear, shape):
-    coords = []
-    remaining = linear
-    for extent in reversed(shape):
-        coords.append(remaining % extent)
-        remaining = remaining // extent
-    coords.reverse()
-    return coords
+from .elementwise import ElementwiseScheduleError, decode_index, make_tiled_simt_kernel, static_shape
 
 
 def try_schedule_reshape(func: tirx.PrimFunc, config=None):
@@ -40,30 +29,11 @@ def try_schedule_reshape(func: tirx.PrimFunc, config=None):
     if not matches_te(func, lambda x: topi.reshape(x, output.shape)):
         return None
 
-    tile_size, threads, num_cores = schedule_limits(config)
+    def emit(linear):
+        value = tirx.BufferLoad(source, decode_index(linear, in_shape))
+        return tirx.BufferStore(output, value, decode_index(linear, out_shape)), ()
 
-    size = math.prod(out_shape)
-    num_tiles = (size + tile_size - 1) // tile_size
-    grid = min(num_cores, num_tiles)
-    tiles_per_core = (num_tiles + grid - 1) // grid
-    lane_steps = (tile_size + threads - 1) // threads
-
-    core = tirx.Var("rs_core", "int32")
-    thread = tirx.Var("rs_thread", "int32")
-    tile_loop = tirx.Var("rs_tile", "int32")
-    lane_loop = tirx.Var("rs_lane", "int32")
-
-    tile = tile_loop * grid + core
-    lane = lane_loop * threads + thread
-    linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
-    out_index = _decode(linear, out_shape)
-    in_index = _decode(linear, in_shape)
-    value = tirx.BufferLoad(source, in_index)
-    store = tirx.BufferStore(output, value, out_index)
-    guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
-    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads)
+    scheduled = make_tiled_simt_kernel(func, config, math.prod(out_shape), emit, prefix="rs")
 
     from .operators import _finish
 

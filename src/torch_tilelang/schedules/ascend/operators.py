@@ -282,12 +282,12 @@ def try_schedule_reduction(func, config=None):
     NaNs and all-negative-infinity rows explicitly instead of relying on
     target-specific physical identities and NaN handling.
     """
+    if len(func.params) != 2:
+        return None
     prepared = _prepare(func)
     if prepared is None:
         return None
     normalized, blocks, block = prepared
-    if len(normalized.params) != 2:
-        return None
     source, output = (normalized.buffer_map[param] for param in normalized.params)
     source_shape, output_shape = _shape(source), _shape(output)
     if not source_shape or output_shape is None:
@@ -545,12 +545,12 @@ def try_schedule_gemm(func, config=None):
     Cube tiles stay aligned. Ascend's bounded DMA copies clip GM accesses
     and zero-pad partial GM-to-L1 loads, including transposed loads.
     """
+    if len(func.params) < 3:
+        return None
     prepared = _prepare(func)
     if prepared is None:
         return None
     normalized, blocks, block = prepared
-    if len(normalized.params) < 3:
-        return None
     buffers = [normalized.buffer_map[param] for param in normalized.params]
     a, b, output = buffers[0], buffers[1], buffers[-1]
     a_shape, b_shape, out_shape = _shape(a), _shape(b), _shape(output)

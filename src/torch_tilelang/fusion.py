@@ -95,7 +95,7 @@ def kernel_count(mod: tvm.IRModule) -> int:
     return count
 
 
-def has_reduction(mod: tvm.IRModule) -> bool:
+def _has_reduction(func: tirx.PrimFunc) -> bool:
     found = False
 
     def visit(node):
@@ -103,19 +103,21 @@ def has_reduction(mod: tvm.IRModule) -> bool:
         if isinstance(node, tirx.SBlock) and any(iv.iter_type == tirx.IterVar.CommReduce for iv in node.iter_vars):
             found = True
 
-    for func in mod.functions.values():
-        if isinstance(func, tirx.PrimFunc):
-            tirx.stmt_functor.post_order_visit(func.body, visit)
+    tirx.stmt_functor.post_order_visit(func.body, visit)
     return found
 
 
-def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
-    """Track reduction dependence per output, not per graph.
+def has_reduction(mod: tvm.IRModule) -> bool:
+    return any(_has_reduction(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
+
+
+def reduction_flags(mod: tvm.IRModule) -> tuple[bool, tuple[bool, ...]]:
+    """Scan each PrimFunc once for the module and per-output reduction flags.
 
     An unrelated injective output must not inherit a reduction's looser
     tolerance merely because both appear in the same graph result tuple.
     """
-    reductions = {gv: has_reduction(tvm.IRModule({gv: func})) for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc)}
+    reductions = {gv: _has_reduction(func) for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc)}
     env = {param: False for param in mod["main"].params}
 
     def evaluate(expr):
@@ -133,14 +135,17 @@ def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
         if storage_op(expr) is not None:
             return evaluate(expr.args[1])
         if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op) and expr.op.name == "relax.call_tir":
-            dependencies, _ = _pytree.tree_flatten(evaluate(expr.args[1]))
+            dependencies = _pytree.tree_leaves(evaluate(expr.args[1]))
             reduced = reductions.get(expr.args[0], False) or any(dependencies)
             info = expr.struct_info
             return tuple(reduced for _ in info.fields) if isinstance(info, relax.TupleStructInfo) else reduced
         return False
 
-    flags, _ = _pytree.tree_flatten(evaluate(mod["main"].body))
-    return tuple(flags)
+    return any(reductions.values()), tuple(_pytree.tree_leaves(evaluate(mod["main"].body)))
+
+
+def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
+    return reduction_flags(mod)[1]
 
 
 def _snapshot(value):

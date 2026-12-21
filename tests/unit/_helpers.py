@@ -5,7 +5,8 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests._ir import nodes
-from torch_tilelang import backend, build_runner, make_backend
+from torch_tilelang import GraphConfig, backend, build_runner, frontend, make_backend
+from torch_tilelang.compat.tilelang import resolve_graph_context
 from torch_tilelang.frontend import UnsupportedGraphError, validate_inputs
 from tvm import tirx
 
@@ -58,14 +59,20 @@ def _cpu_kernel_compiler(func, _config):
 
 def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
     _require_native_ascend(config)
-    monkeypatch.setattr(backend, "validate_inputs", lambda inputs, **options: validate_inputs(inputs, require_npu=False, **options))
+
+    def validate_cpu(inputs, **options):
+        options["require_npu"] = False
+        return validate_inputs(inputs, **options)
+
+    monkeypatch.setattr(backend, "validate_inputs", validate_cpu)
+    monkeypatch.setattr(frontend, "validate_inputs", validate_cpu)
     monkeypatch.setattr(backend, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
     return make_backend(config)
 
 
 def _require_native_ascend(config=None):
     try:
-        backend._require_ascend_backend(config)
+        resolve_graph_context(config or GraphConfig())
     except UnsupportedGraphError:
         pytest.skip("This backend test needs an Ascend-enabled TileLang build, but does not need an NPU")
 
