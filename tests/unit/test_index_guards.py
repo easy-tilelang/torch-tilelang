@@ -9,6 +9,7 @@ from tests.unit._helpers import _cpu_kernel_compiler
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 from torch_tilelang.fusion import make_fusion_candidate, validate_runner
 from torch_tilelang.fx_ops import bmm_nt, reshape_contiguous
+from torch_tilelang.guards import snapshot_replay_inputs
 
 
 def _runner(gm, args, *, indexed_dot=False):
@@ -90,6 +91,26 @@ def test_shared_index_must_fit_both_axes():
     with pytest.raises(IndexError):
         runner(x, i)
     assert not launches
+
+
+@pytest.mark.parametrize("eliminated", [False, True])
+def test_replay_snapshots_reshaped_indices_and_keeps_all_bounds(eliminated):
+    def model(x, indices):
+        i = indices.reshape(-1)
+        gathered = x[:, i, i]
+        return x.relu().type_as(gathered) if eliminated else gathered
+
+    gm = torch.fx.symbolic_trace(model)
+    x = torch.arange(30.).reshape(2, 3, 5)
+    indices = torch.tensor([[-3, 0, 2]], dtype=torch.int32)
+    mod = fx_to_relax(gm, (x, indices))
+    replay = snapshot_replay_inputs(mod, (x, indices))
+    assert replay[0] is x
+    torch.testing.assert_close(replay[1], indices)
+    indices[0, 1] = 3  # Valid for columns only, including when the gather was eliminated.
+    assert replay[1][0, 1].item() == 0
+    with pytest.raises(IndexError, match="dimension 1"):
+        snapshot_replay_inputs(mod, (x, indices))
 
 
 def test_host_views_and_kernel_operands_use_distinct_slots():
