@@ -1,0 +1,141 @@
+"""独立测量三层 DSpark 草稿网络，主模型仅用于准备输入。
+
+    python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+    python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
+"""
+
+from statistics import median
+
+import torch
+
+if __package__:
+    from . import _common, deepseek_v41_flash as flash
+else:
+    import _common
+    import deepseek_v41_flash as flash
+
+
+WARMUP = 3
+ROUNDS = 9
+
+
+def make_request(device):
+    """保留草稿网络和主模型实际产生的三个输入，释放视觉编码器和主干。"""
+    model = flash.make_model(device)
+    prompt = flash.make_prompt(device)
+    length = prompt["input_ids"].size(1)
+    token, _, hidden = model(**prompt)
+    steps = [(token, hidden, 0)]
+    for pos in (length, length + 1):
+        token, _, hidden = model(token[:, None], pos)
+        steps.append((token, hidden, pos))
+    return model.mtp, steps
+
+
+def measure_step(run, inputs):
+    """只重放一次有状态的前向，单独采集这个位置的全部计算内核。"""
+    from mspti import KernelMonitor, MsptiResult
+
+    torch.npu.synchronize()
+    monitor = KernelMonitor()
+    records = []
+    status = monitor.start(records.append)
+    if status != MsptiResult.MSPTI_SUCCESS:
+        raise RuntimeError(f"无法启动 MSPTI，状态码 {status}")
+    try:
+        output = run(*inputs)
+        torch.npu.synchronize()
+    finally:
+        status = monitor.stop()
+    if status != MsptiResult.MSPTI_SUCCESS:
+        raise RuntimeError(f"无法停止 MSPTI，状态码 {status}")
+
+    kernels = sorted((r for r in records if r.type.startswith("KERNEL")), key=lambda r: r.start)
+    if len({(r.device_id, r.stream_id) for r in kernels}) != 1 or any(not r.name or r.end <= r.start for r in kernels):
+        raise RuntimeError("未采集到有效的单流 NPU 计算内核序列")
+    return output, tuple(r.name for r in kernels), sum(r.end - r.start for r in kernels) / 1e6
+
+
+def replay(draft, steps, run, *, sequences=None, reports=None):
+    """每次从空缓存开始。快照、清零和校验都在采集区间外。"""
+    windows = [layer.attn.window_kv_cache for layer in draft]
+    for window in windows:
+        window.zero_()
+    results, times = [], []
+    calls = flash.kernel_calls(reports) if reports is not None else 0
+    for inputs in steps:
+        if sequences is None:
+            output = run(*inputs)
+        else:
+            output, names, ms = measure_step(run, inputs)
+            pos = inputs[-1]
+            if sequences.setdefault(pos, names) != names:
+                raise RuntimeError(f"位置 {pos} 的内核启动序列发生变化，无法比较耗时")
+            times.append(ms)
+        if reports is not None:
+            calls = flash.check_execution(reports, calls, inputs[-1], "草稿模型")
+        results.append((output, tuple(window.clone() for window in windows)))
+    return results, times
+
+
+def print_timings(backend, samples, sequences):
+    print(f"Draft 整网 Device  |  各预热 {WARMUP} 次，交替采集 {ROUNDS} 轮，取计算内核累计耗时中位数")
+    for label, stages in [("预填充", slice(1)), ("两步解码", slice(1, None)), ("整网合计", slice(None))]:
+        times = [median(sum(row[stages]) for row in rows) for rows in samples]
+        counts = [sum(len(names) for names in list(seq.values())[stages]) for seq in sequences]
+        print(
+            f"{label}  |  Eager {times[0]:.3f} ms ({counts[0]} 次启动)"
+            f"  |  {backend} {times[1]:.3f} ms ({counts[1]} 次启动)  |  加速比 {times[0] / times[1]:.3f}×"
+        )
+
+
+@torch.inference_mode()
+def run(device, args):
+    torch.manual_seed(41)
+    draft, steps = make_request(device)
+    expected, _ = replay(draft, steps, draft)
+    for (_, _, pos), (output, _) in zip(steps, expected):
+        if pos:
+            ids, logits, confidence = output
+            if not (torch.isfinite(logits).all() and torch.isfinite(confidence).all()):
+                raise AssertionError(f"位置 {pos} 的草稿输出含非有限值")
+            print(f"位置 {pos}  |  草稿 {ids[0, 1:].tolist()}  |  logits {tuple(logits.shape)}", flush=True)
+
+    options = _common.compile_options(args)
+    if not options:
+        return
+    from torch_tilelang.compat.profiler import profiling_active
+
+    if profiling_active():
+        raise RuntimeError("已有性能采集器正在运行，请关闭后再测量 Draft 整网")
+    options, reports = flash.capture_reports(options)
+    # 专家路由依赖运行时的 token，允许 Dynamo 分图。整个草稿前向都在计时范围内。
+    compiled = torch.compile(draft, **dict(options, fullgraph=False))
+    runners = (draft, compiled)
+    for i in range(WARMUP):
+        if i:
+            replay(draft, steps, draft)
+        actual, _ = replay(draft, steps, compiled, reports=reports)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    print(f"{args.backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
+
+    samples = ([], [])
+    sequences = ({}, {})
+    graphs = len(reports) if reports is not None else 0
+    for i in range(ROUNDS):
+        for index in (i % 2, 1 - i % 2):
+            actual, times = replay(draft, steps, runners[index], sequences=sequences[index], reports=reports if index else None)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+            samples[index].append(times)
+    if reports is not None:
+        flash.report_coverage(reports)
+        if len(reports) != graphs:
+            raise RuntimeError("测量期间发生了新的图编译，无法比较耗时")
+    print_timings(args.backend, samples, sequences)
+
+
+if __name__ == "__main__":
+    args = _common.inference_parser("独立测量草稿模型相对 Eager 的整网 Device 加速比").parse_args()
+    device = _common.init_device(args.device)
+    print(f"{torch.npu.get_device_name(device)} ({device})  |  batch_size=1  |  {args.backend or 'Eager'}", flush=True)
+    run(device, args)

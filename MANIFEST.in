@@ -1,6 +1,6 @@
 include LICENSE README.md
 recursive-include docs *.md *.html
 recursive-include constraints *.md *.txt
-recursive-include examples *.py
+recursive-include examples *.py LICENSE-*
 recursive-include tests *.py
 recursive-include scripts *.py

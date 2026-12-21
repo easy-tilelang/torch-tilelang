@@ -35,7 +35,7 @@
 | 想了解什么 | 从这里查 |
 | --- | --- |
 | 如何配置环境和编译目标 | [工具链检查](docs/01_install.md#toolchain) · [后端选项](docs/02_usage.md#options) |
-| 有哪些可直接运行的示例 | [首次编译](examples/ascend/operators/quickstart.py) · [混合分区](examples/ascend/operators/partition.py) · [整网分类](examples/ascend/end_to_end/classification.py) · [推荐推理](examples/ascend/end_to_end/recommendation_dlrm.py) |
+| 有哪些可直接运行的示例 | [首次编译](examples/ascend/operators/quickstart.py) · [混合分区](examples/ascend/operators/partition.py) · [整网分类](examples/ascend/end_to_end/classification.py) · [推荐推理](examples/ascend/end_to_end/recommendation_dlrm.py) · [DeepSeek-V4.1-Flash 微缩图文生成](docs/02_usage.md#multimodal) · [Draft 整网测速](docs/02_usage.md#draft) |
 | 哪些输入和算子可以编译 | [输入范围](docs/02_usage.md#scope) · [算子支持表](docs/operators.md#operators) |
 | 如何从内核追到 PyTorch 代码 | [读调试报告](docs/02_usage.md#debug) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
 | 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [历史实验结论](docs/benchmarks.md#findings) |

@@ -107,9 +107,9 @@ with torch.inference_mode():
 
 ### 运行整网推理示例
 
-在仓库根目录运行以下命令。两个示例都用固定随机种子生成合成数据，在 NPU 上做 FP32 推理，无需下载数据或权重。默认运行 **4 批，每批 256 条，共 1,024 条样本**。
+在仓库根目录运行以下命令。示例都用固定随机种子生成合成数据，无需下载数据或权重。[图文生成](#multimodal)运行一条有状态的请求，[Draft 整网测速](#draft)单独比较草稿网络和 Eager 的设备耗时。分类和推荐在 NPU 上做 FP32 推理，默认运行 **4 批，每批 256 条，共 1,024 条样本**。
 
-脚本最后用一行汇总所有批次的结果。Eager 只显示任务指标。启用编译后，脚本用相同权重和输入逐批对照 Eager。校验通过时，汇总行还会显示全部样本的最大绝对误差。若误差超出容差，报错会指出失败的批次。
+分类和推荐脚本最后用一行汇总所有批次的结果。Eager 只显示任务指标。启用编译后，脚本用相同权重和输入逐批对照 Eager。校验通过时，汇总行还会显示全部样本的最大绝对误差。若误差超出容差，报错会指出失败的批次。
 
 使用 TileLang 时，首批输入触发编译，后续批次用同规格的新数据复用执行计划。加上 `--debug` 后，打开终端打印的 `index.html` 查看首批输入的[整图性能对比](#debug)。`--num-batches` 控制推理批数，调试器的预热次数和采样轮数保持不变。
 
@@ -138,6 +138,43 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 
 在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。后续批次用新的查表索引验证输出。
 
+<a id="multimodal"></a>
+
+#### DeepSeek-V4.1-Flash 微缩图文生成
+
+[生成脚本](../examples/ascend/end_to_end/deepseek_v41_flash.py)在单张 NPU 上运行 1 层视觉编码器、6 层文本主干和 3 层 DSpark 草稿模型。输入为 13 个图文 token，预填充生成第一个 token，随后用主模型自己的输出连续解码两步。每步还会生成 3 个草稿 token，供检查草稿前向。示例不执行推测解码的接受或拒绝流程，合成权重仅用于验证计算。
+
+示例自带[模型和参考算子](../examples/ascend/end_to_end/_deepseek_v41_flash/)，使用 NumPy、SymPy 以及支持 FP4、FP8 和 E8M0 存储类型的 PyTorch。可用 PyTorch 2.12.0 和 `torch_npu` 2.12.0.post2 运行。使用 PTO 前请先[检查工具链](01_install.md#toolchain)。
+
+```bash
+python examples/ascend/end_to_end/deepseek_v41_flash.py
+python examples/ascend/end_to_end/deepseek_v41_flash.py --backend=tilelang --debug
+TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash.py --backend=tilelang
+```
+
+**编译范围。** 视觉编码和预填充走 Eager。解码时，在主模型和草稿模型的每层注意力与前馈网络之前，编译 [`SublayerInput`](../examples/ascend/end_to_end/_deepseek_v41_flash/model.py) 的静态计算，涵盖混合系数投影、Sinkhorn 交替归一化、加权求和与 RMSNorm。量化、稀疏注意力、专家路由和 KV 更新仍由 PyTorch 执行。
+
+**如何验收。** 位置 0、13、14 的主模型 logits 形状均为 `(1, 128)`。启用编译后，两个模型实例从同一组权重和输入出发，各自更新缓存。脚本逐步核对主模型和草稿的 token、logits、草稿置信度，以及滑窗、压缩、索引和 Engram 的有效缓存。超出容差会报告出错的位置与字段。
+
+用 TileLang 时，两步解码中的主模型和草稿模型都必须实际执行 TileLang 内核。汇总行中的分区外节点只统计捕获的子图，计划内核数也只描述各分区当前的执行计划。用 `--debug` 查看各张图的融合和原生调用。含原生调用的图会跳过[整图性能对比](#debug)。
+
+<a id="draft"></a>
+
+#### 单独测量 Draft 整网加速比
+
+[草稿网络脚本](../examples/ascend/end_to_end/deepseek_v41_draft.py)使用上面的微缩配置。主模型只运行一次图文请求，提前准备位置 0、13、14 的 token 和隐藏状态。随后脚本保留独立的三层 `Draft` 模块，释放主干和视觉编码器。每轮从空的滑窗 KV 缓存开始，预填充写入 13 个位置，再连续解码两步，每步预测 3 个候选 token。
+
+```bash
+python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+```
+
+脚本将整个草稿模块传给 `torch.compile`。MoE 根据输入动态选择专家，因此允许 Dynamo 分图。Eager 与编译版本使用相同的权重和输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
+
+**在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。「两步解码」只统计位置 13、14，「整网合计」还包括草稿预填充。
+
+省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 可额外查看每张 FX 图的编译报告。终端的整网计时独立于这些报告。
+
 #### 命令行参数
 
 | 命令行参数 | 行为 |
@@ -146,8 +183,8 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 | `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。 |
 | `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
-| `--batch-size=4` | 每批推理的样本数，须为正整数，默认 256。 |
-| `--num-batches=2` | 推理批数，须为正整数，默认 4。 |
+| `--batch-size=4` | 仅分类和推荐。每批推理的样本数，须为正整数，默认 256。 |
+| `--num-batches=2` | 仅分类和推荐。推理批数，须为正整数，默认 4。 |
 
 <a id="options"></a>
 
