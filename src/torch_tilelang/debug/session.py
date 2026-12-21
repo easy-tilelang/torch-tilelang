@@ -19,8 +19,9 @@ from tvm import relax
 
 from ..compat.profiler import CALLS_PER_ROUND, WARMUP_CALLS, capture_kernel_plans
 from ..compat.tilelang import describe_kernel
-from ..errors import MeasurementUnavailableError
+from ..errors import MeasurementUnavailableError, UnsupportedGraphError
 from ..fx_reference import can_profile_reference
+from ..guards import snapshot_replay_inputs
 from ..layout import compute_device
 from ..provenance import launch_sources
 
@@ -382,9 +383,15 @@ class DebugSession:
         if not launches:
             trace.data["timing_error"] = "没有可测量的内核启动"
             return
-        if runner.has_runtime_guards or not can_profile_reference(args):
-            trace.data["timing_error"] = "存在运行时检查或自定义张量行为，跳过原生分区重放"
+        if not can_profile_reference(args):
+            trace.data["timing_error"] = "存在自定义张量行为，跳过原生分区重放"
             return
+        if runner.has_runtime_guards:
+            try:
+                args = snapshot_replay_inputs(runner.mod, args)
+            except UnsupportedGraphError:
+                trace.data["timing_error"] = "索引无法追溯到分区输入，跳过原生分区重放"
+                return
         device = compute_device(args)
         eager = NativeRunner(reference, runner.reshape_inputs, device)
         try:

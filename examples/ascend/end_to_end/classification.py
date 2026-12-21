@@ -4,16 +4,21 @@
     python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
 """
 
-import argparse
+from functools import partial
 
 import torch
 from torch import nn
 
+if __package__:
+    from . import _common
+else:
+    import _common
 
-BATCH_SIZE = 256
+
+TRAIN_BATCH_SIZE = 256
 
 
-def train_classifier():
+def train_classifier(num_samples):
     """从同一组类别中心分别采样训练集和测试集。"""
     torch.manual_seed(42)
     centers = torch.randn(16, 64)
@@ -23,6 +28,7 @@ def train_classifier():
         return centers[labels] + 1.6 * torch.randn(size, 64), labels
 
     train_x, train_y = sample(4096)
+    # 固定初始化模型前的采样量，避免推理批次改变初始权重。
     test_x, test_y = sample(1024)
     model = nn.Sequential(
         nn.Linear(64, 128),
@@ -33,14 +39,18 @@ def train_classifier():
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=0.004)
     for _ in range(3):
-        for x, y in zip(train_x.split(BATCH_SIZE), train_y.split(BATCH_SIZE)):
+        for x, y in zip(train_x.split(TRAIN_BATCH_SIZE), train_y.split(TRAIN_BATCH_SIZE)):
             optimizer.zero_grad()
             nn.functional.cross_entropy(model(x), y).backward()
             optimizer.step()
-    return model.eval(), test_x, test_y
+    if num_samples > len(test_y):
+        extra_x, extra_y = sample(num_samples - len(test_y))
+        test_x = torch.cat((test_x, extra_x))
+        test_y = torch.cat((test_y, extra_y))
+    return model.eval(), test_x[:num_samples], test_y[:num_samples]
 
 
-def evaluate(logits, labels, reference):
+def evaluate(logits, reference, *, labels):
     predictions = logits.argmax(dim=1)
     accuracy = (predictions == labels).float().mean().item()
     metrics = {"准确率": f"{accuracy:.2%}"}
@@ -50,58 +60,9 @@ def evaluate(logits, labels, reference):
     return metrics
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="在昇腾上运行推理并检查编译效果")
-    parser.add_argument("--device", default="npu:0", help="可见的逻辑设备，默认 npu:0")
-    parser.add_argument("--backend", nargs="?", const="", default="", type=str.strip, metavar="NAME",
-                        help="torch.compile 后端，如 tilelang、npugraph_ex，省略或留空时使用 Eager")
-    parser.add_argument("--debug", nargs="?", const=True, default=False, metavar="DIR",
-                        help="启用 TileLang 性能对比和调试报告，默认目录为 torch_tilelang_debug")
-    return parser.parse_args(argv)
-
-
-@torch.inference_mode()
-def infer(model, batches, labels, args):
-    def predict(runner):
-        return torch.cat([runner(x).cpu() for x in batches])
-
-    backend = args.backend or "eager"
-    options = None
-    if args.debug:
-        if backend in ("tilelang", "torch_tilelang_ascend"):
-            options = {"debug": args.debug}
-        else:
-            print(f"--debug 仅适用于 TileLang，继续使用 {backend}，跳过调试报告。")
-
-    expected = predict(model)
-    if backend == "eager":
-        metrics = evaluate(expected, labels, None)
-        print(f"Eager  |  准确率 {metrics['准确率']}")
-        return
-
-    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False, options=options)
-    actual = predict(compiled)
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-    metrics = evaluate(actual, labels, expected)
-    metrics["最大绝对误差"] = f"{(actual - expected).abs().max():.2e}"
-    metrics["数值校验"] = "通过"
-    print(f"{backend}  |  " + "  |  ".join(f"{k} {v}" for k, v in metrics.items()))
-
-
 if __name__ == "__main__":
-    args = parse_args()
-    import torch_npu  # noqa: F401 - 注册 NPU 设备
-
-    if not torch.npu.is_available():
-        raise SystemExit("未检测到可用的昇腾 NPU，请检查 torch_npu 和设备可见性。")
-    device = torch.device(args.device)
-    if device.type != "npu":
-        raise SystemExit("--device 需要指定 NPU，例如 npu:0")
-    torch.npu.set_device(device)
-    torch.npu.matmul.allow_hf32 = False  # 使用 FP32 精度对照推理结果
-    torch.set_num_threads(2)
-
-    print(f"{torch.npu.get_device_name(device)} ({device})  |  batch={BATCH_SIZE}  |  正在准备推理数据和权重…", flush=True)
-    model, inputs, labels = train_classifier()
-    batches = [x.to(device) for x in inputs.split(BATCH_SIZE)]
-    infer(model.to(device), batches, labels, args)
+    args = _common.parse_args("在昇腾上运行分类推理并检查编译效果")
+    device = _common.setup_device(args)
+    model, inputs, labels = train_classifier(args.batch_size * args.num_batches)
+    batches = ((x.to(device),) for x in inputs.split(args.batch_size))
+    _common.run_inference(model.to(device), batches, args, partial(evaluate, labels=labels), atol=1e-4)

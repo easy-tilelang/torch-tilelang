@@ -222,6 +222,8 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 **原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划、包含动态索引检查的计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
 
+[`debug` 的整图性能对比](02_usage.md#debug)在选优结束后执行。它可以使用已校验的索引副本重复测量，结果只写入调试报告，不改变后续批次的执行方案。
+
 <details>
 <summary>采样次数、并发和重试</summary>
 

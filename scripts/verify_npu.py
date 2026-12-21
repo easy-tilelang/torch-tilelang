@@ -357,8 +357,8 @@ def example_commands():
         path = script.relative_to(root)
         if not script.is_file() or any(part.startswith((".", "_")) for part in path.parts):
             continue
-        # The classification CLI defaults to eager inference.
-        options = ["--backend=tilelang"] if path == Path("end_to_end/classification.py") else []
+        # End-to-end examples default to eager inference.
+        options = ["--backend=tilelang"] if path.parts[0] == "end_to_end" else []
         name = "example-" + "-".join(path.with_suffix("").parts)
         commands.append((name, [sys.executable, str(script), *options]))
     if not commands:

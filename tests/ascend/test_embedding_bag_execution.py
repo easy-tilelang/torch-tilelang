@@ -134,12 +134,20 @@ def test_debug_report_tracks_grouped_launch(tmp_path):
     compiled = torch.compile(model, backend="tilelang", fullgraph=True, dynamic=False, options={
         "debug": str(tmp_path),
     })
-    args = (torch.arange(1280, device="npu"), torch.arange(256, device="npu") * 5,
-            torch.randn(1300, 16, device="npu"), torch.randn(1400, 16, device="npu"))
+    ids = torch.arange(1280, device="npu")
+    smaller = torch.randn(1300, 16, device="npu")
+    args = (ids, torch.arange(256, device="npu") * 5, smaller, torch.randn(1400, 16, device="npu"))
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
+        # This row is valid only for the larger table. Recheck it after profiling.
+        ids[0] = smaller.size(0)
+        with pytest.raises(RuntimeError, match="embedding_bag index"):
+            compiled(*args)
+        ids[0] = smaller.size(0) - 1
+        torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
     path, = tmp_path.glob("graph-*/report.json")
-    part, = json.loads(path.read_text())["partitions"].values()
+    report = json.loads(path.read_text())
+    part, = report["partitions"].values()
     version, = part["versions"]
     assert not version["warnings"] and not version["unmapped"]
     # Selection depends on load. Check the grouped candidate even if the baseline wins.
@@ -147,3 +155,11 @@ def test_debug_report_tracks_grouped_launch(tmp_path):
                for plan in version["plans"] for op in plan["operations"])
     for launch in version["launches"]:
         assert launch["kernel"]["kernel_id"] in (path.parent / launch["tir"]).read_text()
+    run = report["run"]
+    assert "timing_error" not in run, run.get("timing_error")
+    for backend in ("Eager", "TileLang"):
+        timing = run["timings"][backend]
+        assert timing["kernels"] and timing["median_us"] > 0
+    assert [k["name"] for k in run["timings"]["TileLang"]["kernels"]] == [
+        launch["kernel"]["name"] for launch in version["launches"]
+    ]

@@ -97,15 +97,32 @@ def _retained_guards(main):
             yield guard
 
 
-def check_native_guards(mod, args):
-    """Check an imported FX partition without compiling or launching its kernels."""
+def _native_input_guards(mod):
+    """Resolve every access, including eliminated ones, before running native Torch."""
     checks = list(_retained_guards(mod["main"]))
     for _, guard in _input_accesses(mod):
         if guard is None:
             # Integer arithmetic stays in Torch before the partition boundary.
             raise UnsupportedGraphError("Native dispatch requires input-backed indices")
         checks.append(guard)
-    check_guards(checks, args)
+    return checks
+
+
+def check_native_guards(mod, args):
+    """Check an imported FX partition without compiling or launching its kernels."""
+    check_guards(_native_input_guards(mod), args)
+
+
+def snapshot_replay_inputs(mod, args):
+    """Keep checked indices private to both runners for the duration of profiling."""
+    checks = _native_input_guards(mod)
+    inputs = list(args)
+    for slot in {guard.slot for guard in checks}:
+        inputs[slot] = args[slot].clone()
+    # Check each copy against every use. A shared index may have different
+    # bounds at each use, even through a reshape.
+    check_guards(checks, inputs)
+    return tuple(inputs)
 
 
 class _NativeAccessChecks(TorchDispatchMode):

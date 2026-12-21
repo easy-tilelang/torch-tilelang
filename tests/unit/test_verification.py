@@ -165,9 +165,13 @@ def example(tmp_path, monkeypatch):
 def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, example):
     example.write_text("raise SystemExit(3)\n")
     example.with_name("_helper.py").write_text("raise AssertionError\n")
-    classifier = example.parents[1] / "end_to_end/classification.py"
-    classifier.parent.mkdir()
-    classifier.write_text("import sys\nassert sys.argv[1:] == ['--backend=tilelang']\n")
+    end_to_end = example.parents[1] / "end_to_end"
+    end_to_end.mkdir()
+    (end_to_end / "_common.py").write_text("raise AssertionError\n")
+    classifier = end_to_end / "classification.py"
+    recommendation = end_to_end / "recommendation_dlrm.py"
+    classifier.touch()
+    recommendation.touch()
     output = tmp_path / "reports"
     monkeypatch.setattr(verify_npu, "environment", lambda *args: None)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
@@ -177,7 +181,11 @@ def test_examples_run_standalone_and_propagate_failures(tmp_path, monkeypatch, e
     assert result.value.code == 1
     report = json.loads((output / "report.json").read_text())["backends"]["ascendc"]
     assert report["correctness"] == "failed"
-    assert {r["command"][1]: r["exit_code"] for r in report["commands"]} == {str(classifier): 0, str(example): 3}
+    assert {tuple(r["command"][1:]): r["exit_code"] for r in report["commands"]} == {
+        (str(classifier), "--backend=tilelang"): 0,
+        (str(recommendation), "--backend=tilelang"): 0,
+        (str(example),): 3,
+    }
     assert all(r["cwd"] == str(output / "ascendc") for r in report["commands"])
 
 
