@@ -727,13 +727,8 @@ def native_function_reason(node: torch.fx.Node, placeholders=None) -> str | None
         return addmm_partition_reason(node, placeholders)
     if name == "rms_norm":
         try:
-            arg, shape, _, eps = rms_norm_args(node)
+            _, shape, _, eps = rms_norm_args(node)
         except TypeError as error:
             return f"invalid RMSNorm arguments: {error}"
-        input_shape = None
-        if placeholders is not None and isinstance(arg, torch.fx.Node):
-            value = example_value(arg, placeholders)
-            if isinstance(value, torch.Tensor) and all(type(dim) is int for dim in value.shape):
-                input_shape = value.shape
-        return rms_norm_argument_reason(shape, eps, input_shape)
+        return rms_norm_argument_reason(shape, eps)
     return None

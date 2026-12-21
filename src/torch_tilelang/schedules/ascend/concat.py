@@ -7,7 +7,7 @@ elementwise validator cannot bound-prove), so it needs its own family.
 
 We rebuild an equivalent scalar expression with *clamped* input reads so every
 load stays inside its buffer regardless of which branch is taken, then reuse the
-same flattened SIMT launch template as the elementwise family.
+shared scalar SIMT launch template.
 """
 
 from __future__ import annotations
@@ -16,49 +16,29 @@ import math
 
 from tvm import tirx, topi
 
-from ...config import schedule_limits
 from ...ops.matching import matches_te
-from .elementwise import ElementwiseScheduleError, make_simt_kernel, static_shape
+from .elementwise import ElementwiseScheduleError, decode_index, make_tiled_simt_kernel, static_shape
 
 
-class ConcatScheduleError(ValueError):
-    """The function is not a supported single-axis concatenation."""
-
-
-def _concat_plan(inputs, output):
-    """Return (axis, [(buffer, offset, length), ...]) for a single-axis concat."""
-    out_shape = static_shape(output)
+def _concat_plan(inputs, out_shape):
+    """Find the concatenation axis and each input's offset and length."""
     in_shapes = [static_shape(buffer) for buffer in inputs]
-    if not in_shapes:
-        raise ConcatScheduleError("Concat requires at least one input")
     rank = len(out_shape)
     if any(len(shape) != rank for shape in in_shapes):
-        raise ConcatScheduleError("Concat inputs must match the output rank")
+        return None
     for axis in range(rank):
         if sum(shape[axis] for shape in in_shapes) != out_shape[axis]:
             continue
-        others_ok = True
-        for shape in in_shapes:
-            for dim in range(rank):
-                if dim != axis and shape[dim] != out_shape[dim]:
-                    others_ok = False
-                    break
-            if not others_ok:
-                break
-        if not others_ok:
+        if any(shape[d] != out_shape[d] for shape in in_shapes for d in range(rank) if d != axis):
             continue
         offset = 0
         parts = []
         for buffer, shape in zip(inputs, in_shapes):
             length = shape[axis]
-            if length <= 0:
-                raise ConcatScheduleError("Concat inputs need positive axis extent")
             parts.append((buffer, offset, length))
             offset += length
-        if offset != out_shape[axis]:
-            continue
         return axis, parts
-    raise ConcatScheduleError("Not a single-axis concatenation of the output")
+    return None
 
 
 def _clamp(value, low, high):
@@ -71,13 +51,15 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     """Schedule a canonical cat, optionally followed by widening to float32."""
     if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         return None
+    *inputs, output = (func.buffer_map[param] for param in func.params)
     try:
-        buffers = [func.buffer_map[param] for param in func.params]
-        output = buffers[-1]
-        inputs = buffers[:-1]
-        axis, parts = _concat_plan(inputs, output)
-    except (ElementwiseScheduleError, ConcatScheduleError):
+        out_shape = static_shape(output)
+        plan = _concat_plan(inputs, out_shape)
+    except ElementwiseScheduleError:
         return None
+    if plan is None:
+        return None
+    axis, parts = plan
 
     source_dtype = inputs[0].dtype
     if any(b.dtype != source_dtype for b in inputs):
@@ -93,56 +75,25 @@ def try_schedule_concat(func: tirx.PrimFunc, config=None):
     if not matches_te(func, reference):
         return None
 
-    out_shape = static_shape(output)
-    rank = len(out_shape)
+    def emit(linear):
+        coords = decode_index(linear, out_shape)
+        index = coords[axis]
+        expression = None
+        for buffer, offset, length in reversed(parts):
+            # Clamp even unselected loads so every read stays in bounds.
+            src = list(coords)
+            src[axis] = _clamp(index - tirx.IntImm("int64", offset), 0, length - 1)
+            value = tirx.BufferLoad(buffer, src)
+            if expression is None:
+                expression = value
+            else:
+                in_range = tirx.And(index >= tirx.IntImm("int64", offset), index < tirx.IntImm("int64", offset + length))
+                expression = tirx.Select(in_range, value, expression)
+        if widen:
+            expression = tirx.Cast(output.dtype, expression)
+        return tirx.BufferStore(output, expression, coords), ()
 
-    coords = [tirx.Var("concat_c%d" % i, "int64") for i in range(rank)]
-
-    # Build the piecewise value with clamped (always in-bounds) source reads.
-    def value_of(buffer, offset, length):
-        index = coords[axis] - tirx.IntImm("int64", offset)
-        clamped = _clamp(index, 0, length - 1)
-        src = [clamped if dim == axis else coords[dim] for dim in range(rank)]
-        in_range = tirx.And(coords[axis] >= tirx.IntImm("int64", offset),
-                            coords[axis] < tirx.IntImm("int64", offset + length))
-        return tirx.BufferLoad(buffer, src), in_range
-
-    last_buffer, last_offset, last_length = parts[-1]
-    expression, _ = value_of(last_buffer, last_offset, last_length)
-    for buffer, offset, length in reversed(parts[:-1]):
-        load, in_range = value_of(buffer, offset, length)
-        expression = tirx.Select(in_range, load, expression)
-    if widen:
-        expression = tirx.Cast(output.dtype, expression)
-
-    tile_size, threads, num_cores = schedule_limits(config)
-
-    size = math.prod(out_shape)
-    num_tiles = (size + tile_size - 1) // tile_size
-    grid = min(num_cores, num_tiles)
-    tiles_per_core = (num_tiles + grid - 1) // grid
-    lane_steps = (tile_size + threads - 1) // threads
-
-    core = tirx.Var("concat_core", "int32")
-    thread = tirx.Var("concat_thread", "int32")
-    tile_loop = tirx.Var("concat_tile", "int32")
-    lane_loop = tirx.Var("concat_lane", "int32")
-
-    tile = tile_loop * grid + core
-    linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane_loop * threads + thread)
-    remaining = linear
-    decoded = []
-    for extent in reversed(out_shape):
-        decoded.append(remaining % extent)
-        remaining = remaining // extent
-    decoded.reverse()
-
-    value = tirx.stmt_functor.substitute(expression, dict(zip(coords, decoded)))
-    store = tirx.BufferStore(output, value, decoded)
-    guarded = tirx.IfThenElse(tirx.And((lane_loop * threads + thread) < tile_size, linear < size), store, None)
-    body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
-    body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
-    scheduled = make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads)
+    scheduled = make_tiled_simt_kernel(func, config, math.prod(out_shape), emit, prefix="concat")
     if widen:
         scheduled = scheduled.with_attr("tl.graph_schedule", "fused_concat_cast")
     return scheduled.with_attr("tl.graph_vector_width", 1)

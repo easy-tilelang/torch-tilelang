@@ -41,6 +41,7 @@ from .layout import (
 from .ops import normalization
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
+from .ops.matching import FLOAT_DTYPES as FLOAT_DTYPE_NAMES
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -55,44 +56,30 @@ def _has_forward_hooks(gm: torch.fx.GraphModule) -> bool:
     return has_global_forward_hooks() or any(module._forward_hooks or module._forward_pre_hooks for module in gm.modules())
 
 
-def _legalize_relu(bb, call):
-    def relu(x):
+def _legalize_unary(bb, call, name, op):
+    def unary(x):
         def compute(*indices):
-            # Ascend ReLU maps both signs of zero to +0. The ordered
-            # comparison leaves a NaN in the value branch.
-            value = x[indices].astype("float32")
-            return tirx.Select(value <= 0, tirx.const(0, "float32"), value).astype(x.dtype)
+            return op(x[indices].astype("float32")).astype(x.dtype)
 
-        return te.compute(x.shape, compute, name="relu")
+        return te.compute(x.shape, compute, name=name)
 
-    return bb.call_te(relu, call.args[0], primfunc_name_hint="relu")
+    return bb.call_te(unary, call.args[0], primfunc_name_hint=name)
+
+
+def _legalize_relu(bb, call):
+    # The ordered comparison maps both signs of zero to +0 and preserves NaN.
+    return _legalize_unary(bb, call, "relu", lambda x: tirx.Select(x <= 0, tirx.const(0, "float32"), x))
 
 
 def _legalize_silu(bb, call):
-    def silu(x):
-        def compute(*indices):
-            # Taking the reciprocal first can flush sigmoid(-88) to zero on
-            # Ascend even though the SiLU result is a normal FP32 number.
-            value = x[indices].astype("float32")
-            return (value / (1.0 + tirx.exp(-value))).astype(x.dtype)
-
-        return te.compute(x.shape, compute, name="silu")
-
-    return bb.call_te(silu, call.args[0], primfunc_name_hint="silu")
+    # Taking the reciprocal first can flush sigmoid(-88) to zero on Ascend
+    # even though the SiLU result is a normal FP32 number.
+    return _legalize_unary(bb, call, "silu", lambda x: x / (1.0 + tirx.exp(-x)))
 
 
 def _legalize_sigmoid(bb, call):
-    def sigmoid(x):
-        def compute(*indices):
-            # Express sigmoid via exp so the elementwise schedule's supported
-            # intrinsic whitelist (exp/sqrt/rsqrt/fabs) covers it, instead of
-            # emitting a tir.sigmoid intrinsic the Ascend codegen may not lower.
-            value = x[indices].astype("float32")
-            return (1.0 / (1.0 + tirx.exp(-value))).astype(x.dtype)
-
-        return te.compute(x.shape, compute, name="sigmoid")
-
-    return bb.call_te(sigmoid, call.args[0], primfunc_name_hint="sigmoid")
+    # Express sigmoid via exp, an intrinsic supported by the elementwise schedule.
+    return _legalize_unary(bb, call, "sigmoid", lambda x: 1.0 / (1.0 + tirx.exp(-x)))
 
 
 def _legalize_binary(bb, call):
@@ -356,7 +343,7 @@ class _AscendFXImporter(TorchFXImporter):
     def _bmm_nt(self, node):
         lhs, rhs = (self.env[arg] for arg in node.args)
         a, b = lhs.struct_info, rhs.struct_info
-        if a.ndim != 3 or b.ndim != 3 or a.dtype != b.dtype or a.dtype not in ("float16", "bfloat16", "float32"):
+        if a.ndim != 3 or b.ndim != 3 or a.dtype != b.dtype or a.dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("bmm_nt requires matching rank-3 floating point inputs")
         batch, m, k = map(int, a.shape.values)
         batch_b, n, k_b = map(int, b.shape.values)
@@ -420,7 +407,7 @@ class _AscendFXImporter(TorchFXImporter):
             w = self.env[weight]
             if tuple(int(dim) for dim in w.struct_info.shape.values) != tuple(shape):
                 raise UnsupportedGraphError("RMSNorm weight shape must match normalized_shape")
-            if w.struct_info.dtype not in ("float16", "bfloat16", "float32"):
+            if w.struct_info.dtype not in FLOAT_DTYPE_NAMES:
                 raise UnsupportedGraphError("RMSNorm weight must have a supported floating point dtype")
             normalized = emit(relax.op.multiply(normalized, self._cast_value(w, "float32")))
         return self._cast_value(normalized, output_dtype)
@@ -514,16 +501,14 @@ class _AscendFXImporter(TorchFXImporter):
             reason = gemm_shape_reason(lhs_shape, rhs_shape, batched=batched)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
-        if batched and output_dtype not in ("float16", "bfloat16", "float32"):
+        if batched and output_dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("bmm requires matching fp16/bf16/fp32 matrices")
         if matmul_uses_multiply(name, lhs_shape, rhs_shape, output_dtype):
             # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
             # product. Initializing a Cube accumulator to zero can lose -0.
             return self.block_builder.emit(relax.op.multiply(lhs, rhs))
         value = self.block_builder.emit(relax.op.matmul(lhs, rhs, out_dtype="float32"))
-        if output_dtype != "float32":
-            value = self.block_builder.emit(relax.op.astype(value, output_dtype))
-        return value
+        return self._cast_value(value, output_dtype)
 
     def _tensor_input(self, node):
         arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
@@ -533,16 +518,13 @@ class _AscendFXImporter(TorchFXImporter):
         args = reduction_args(node)
         value = self.env[args.input]
         output_dtype = self._convert_data_type(args.dtype or value.struct_info.dtype)
-        if output_dtype not in ("float16", "bfloat16", "float32"):
+        if output_dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("Ascend graph reductions support floating point dtypes only")
         if cast_input:
             value = self._cast_value(value, output_dtype)
-        if value.struct_info.dtype != "float32":
-            value = self.block_builder.emit(relax.op.astype(value, "float32"))
+        value = self._cast_value(value, "float32")
         value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
-        if output_dtype != "float32":
-            value = self.block_builder.emit(relax.op.astype(value, output_dtype))
-        return value
+        return self._cast_value(value, output_dtype)
 
     def _sum(self, node):
         return self._reduction(node, relax.op.sum, cast_input=True)
@@ -564,7 +546,7 @@ class _AscendFXImporter(TorchFXImporter):
         return self._softmax_value(value, dim, self._convert_data_type(dtype or value.struct_info.dtype))
 
     def _softmax_value(self, value, dim, output_dtype):
-        if output_dtype not in ("float16", "bfloat16", "float32"):
+        if output_dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("Ascend graph softmax supports floating point dtypes only")
         info = value.struct_info
         if isinstance(info.shape, relax.ShapeExpr) and all(isinstance(n, tirx.IntImm) for n in info.shape.values):
@@ -575,16 +557,13 @@ class _AscendFXImporter(TorchFXImporter):
                 )
         # Keep an executable decomposed path for the other supported shapes and dtypes.
         value = self._cast_value(value, output_dtype)
-        if value.struct_info.dtype != "float32":
-            value = self.block_builder.emit(relax.op.astype(value, "float32"))
+        value = self._cast_value(value, "float32")
         maximum = self.block_builder.emit(relax.op.max(value, axis=dim, keepdims=True))
         shifted = self.block_builder.emit(relax.op.subtract(value, maximum))
         exponentials = self.block_builder.emit(relax.op.exp(shifted))
         total = self.block_builder.emit(relax.op.sum(exponentials, axis=dim, keepdims=True))
         value = self.block_builder.emit(relax.op.divide(exponentials, total))
-        if output_dtype != "float32":
-            value = self.block_builder.emit(relax.op.astype(value, output_dtype))
-        return value
+        return self._cast_value(value, output_dtype)
 
     def _cast_value(self, value, dtype):
         # Torch returns the original tensor when its dtype already matches.
@@ -599,7 +578,7 @@ class _AscendFXImporter(TorchFXImporter):
         if target is None:
             return value
         dtype = target.struct_info.dtype if isinstance(target, relax.Expr) else self._convert_data_type(target)
-        if dtype not in ("float16", "bfloat16", "float32"):
+        if dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("Graph casts support float16, bfloat16, and float32")
         return self._cast_value(value, dtype)
 
@@ -789,11 +768,13 @@ def import_partition(gm, example_inputs, **options):
 
 
 def _import_fx(
-    gm, example_inputs, *, matrix_matmul_only, for_partition, fuse_bags=False, fuse_gather=False, fuse_normalization=False,
+    gm, example_inputs, *, matrix_matmul_only, for_partition, require_npu=False, fuse_bags=False, fuse_gather=False, fuse_normalization=False,
     horizontal_capacity=_ScheduleConfig.num_cores,
 ):
     transpose_views = any(transpose_view_input(node) is not None for node in gm.graph.nodes)
-    device = validate_inputs(example_inputs, require_npu=False, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views)
+    device = validate_inputs(
+        example_inputs, require_npu=require_npu, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views
+    )
     amp_dtype = autocast_dtype(device)
     alignments = tuple(input_offset_alignment(value) for value in example_inputs)
     transposes = tuple(i for i, value in enumerate(example_inputs) if is_dense_transpose(value))

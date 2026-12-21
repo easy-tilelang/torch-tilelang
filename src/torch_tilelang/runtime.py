@@ -268,11 +268,9 @@ class TorchGraphRunner:
         self.kernels = {}
         self.output_specs = {}
         self.constants = {}
-        from .fusion import has_reduction, kernel_count, output_reduction_flags
+        from .fusion import reduction_flags
 
-        self.has_reduction = has_reduction(mod)
-        self.kernel_count = kernel_count(mod)
-        self.output_reductions = output_reduction_flags(mod)
+        self.has_reduction, self.output_reductions = reduction_flags(mod)
         compiler = kernel_compiler
         if compiler is None:
             compiler = native_compiler if native_compiler is not None else _compile_kernel
@@ -337,6 +335,7 @@ class TorchGraphRunner:
         guards = GuardPlan(pending_kernels, self.main)
         transposed_returns = _transposed_return_buffers(self.main, native=self._requires_npu)
         variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns, guards)
+        self.kernel_count = len(launches)
         self._input_guards = guards.input_guards
         self.has_runtime_guards = guards.has_guards
         # Compile outside the FFI visitor callback: this preserves the Python
