@@ -13,7 +13,6 @@ def main():
     assert "torch_tilelang" not in sys.modules
     backend = lookup_backend("tilelang")
     assert backend.__module__ == "torch_tilelang.backend"
-    assert lookup_backend("torch_tilelang_ascend").__module__ == "torch_tilelang.backend"
 
     import tilelang
     import torch_tilelang

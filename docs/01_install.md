@@ -43,7 +43,7 @@ python examples/ascend/operators/quickstart.py
 <details>
 <summary>安装失败或遇到 InvalidBackend</summary>
 
-PyTorch 的图捕获组件 Dynamo 会缓存后端列表。用安装时的解释器新开 Python 进程，检查[两个注册名](../pyproject.toml)。
+PyTorch 的图捕获组件 Dynamo 会缓存后端列表。用安装时的解释器新开 Python 进程，检查[注册的后端名](../pyproject.toml)。
 
 ```bash
 python - <<'PY'
@@ -51,17 +51,16 @@ import sys
 from torch._dynamo.backends.registry import lookup_backend
 
 print(sys.executable)
-for name in ("tilelang", "torch_tilelang_ascend"):
-    backend = lookup_backend(name)
-    print(name, backend.__module__)
-    assert backend.__module__ == "torch_tilelang.backend"
+backend = lookup_backend("tilelang")
+print("tilelang", backend.__module__)
+assert backend.__module__ == "torch_tilelang.backend"
 
 import torch_tilelang
 print(torch_tilelang.__file__)
 PY
 ```
 
-两个名称都应输出 `torch_tilelang.backend`。按第 1 步安装后，最后一行应指向本仓库的 `src/torch_tilelang/__init__.py`。
+应输出 `tilelang torch_tilelang.backend`。按第 1 步安装后，最后一行应指向本仓库的 `src/torch_tilelang/__init__.py`。
 
 - **找不到后端**。用 `python -m pip show torch-tilelang` 检查安装位置。Dynamo 读取安装时生成的入口元数据，仅切换到源码目录无法注册后端。修改入口、切换工作树或更换解释器后，重新安装并再次检查。
 - **离线构建失败**。如果当前环境已安装 `setuptools>=77`，可在安装命令后追加 `--no-build-isolation`。

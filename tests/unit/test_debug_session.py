@@ -66,8 +66,8 @@ def test_failed_profiling_preserves_ir_without_guessing_timings(monkeypatch, tmp
 
 @pytest.mark.parametrize("backend, time_ms, ratio, change", [
     ("tilelang", 0.005, "2.000×", "-50.00%"),
-    ("torch_tilelang_ascend", 0.015, "0.667×", "+50.00%"),
-])
+    ("tilelang", 0.015, "0.667×", "+50.00%"),
+], ids=["faster", "slower"])
 def test_debug_report_matches_terminal_and_preserves_duplicate_launches(
     backend, time_ms, ratio, change, tmp_path, monkeypatch, capsys,
 ):

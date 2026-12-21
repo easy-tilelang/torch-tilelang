@@ -51,7 +51,7 @@ def compile_model(model, args):
     backend = args.backend or "eager"
     options = None
     if args.debug:
-        if backend in ("tilelang", "torch_tilelang_ascend"):
+        if backend == "tilelang":
             options = {"debug": args.debug}
         else:
             print(f"--debug 仅适用于 TileLang，继续使用 {backend}，跳过调试报告。")
