@@ -10,7 +10,7 @@
 
 - Python 3.10 或更高版本，以及相互匹配的 PyTorch 和 `torch_npu`。
 - 可用的昇腾 NPU 和配套 CANN 工具链。默认的 AscendC 目标需要 `bisheng`。
-- 启用 `USE_ASCEND=ON` 构建的 TileLang 及其配套的 TVM。已有安装可按[工具链检查](#toolchain)确认。
+- 启用 `USE_ASCEND=ON` 构建的 TileLang 及其配套的 TVM。使用 PTO 或运行全量测试前，请先按[工具链检查](#toolchain)确认 TileLang 包含所需的 PTO 修复。
 
 在包含 `pyproject.toml` 的仓库根目录执行安装命令。`--no-deps` 可避免 pip 替换已配置好的 PyTorch 和 TileLang，`-e` 让源码修改直接生效。
 
@@ -94,7 +94,16 @@ PY
 
 `NPU`、`Ascend target`、`tl.TargetIsAscend` 和[所选目标需要的代码生成函数](03_compilation.md#compile-targets)应为 `True`。若设备不可见，请检查 `ASCEND_RT_VISIBLE_DEVICES` 和 CANN 环境。若目标或函数缺失，请核对 TileLang 的加载路径及构建选项。
 
-切换到 [PTO 目标](02_usage.md#options)前，另需确认 `ptoas` 可用，且 TileLang 能加载配套的 PTODSL 模块。
+要通过 [PTO 目标](02_usage.md#options)的完整验收，**TileLang 需要包含 [PR #4408](https://github.com/tile-ai/tilelang/pull/4408) 中的两项修复或等效实现**。默认 AscendC 目标不受这两个问题影响。
+
+| 上游问题 | 受影响的计算 | 缺少修复时的表现 |
+| --- | --- | --- |
+| [#4013](https://github.com/tile-ai/tilelang/issues/4013) | GEMM 将列数大于行数的分块从 L0C 搬到 UB，例如 32 行、64 列 | 生成 PTO 源码时按列数检查源步长，误报 `source stride must be at least n_size` |
+| [#4014](https://github.com/tile-ai/tilelang/issues/4014) | 嵌套 `Select` 的条件可在编译期求值，例如部分 FP16、BF16 计算中的 `isnan(0.0)` | PTODSL 编译时，`pto.select` 收到 Python 布尔值，无法作为 IR 的 `i1` 条件使用 |
+
+若当前 TileLang 源码缺少这些修复，请先合入该 PR，再以 `USE_ASCEND=ON` 重新构建 TileLang。修复同时涉及 C++ 代码生成器和 Python 模块，请确认两者来自同一份源码，并用[开发验证命令](#verification)检查修复是否生效。
+
+另需确认 `ptoas` 可用，且 TileLang 能加载配套的 PTODSL 模块。
 
 ```bash
 command -v ptoas
@@ -148,7 +157,19 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/operators/quickstart.py
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
 ```
 
-`python scripts/verify_npu.py --stage regression` 运行 AscendC 回归。改为 `--stage all` 会一并运行示例、[长时间稳定性测试](../scripts/npu_soak.py)和[分块与融合基准](benchmarks.md#schedules)。只跑基准可选 `--stage benchmarks` 或 `--stage pto-benchmarks`，需要 `npu-smi` 确认设备状态。PTO 独立验收使用 `--stage pto`，因为 `--stage all --include-pto` 的总退出码只反映 AscendC 结果。请在普通 Python 模式下运行，避免 `-O` 移除断言。
+直接运行 `python -m pytest tests` 会包含 PTO 用例。可先用以下命令分别验证[工具链检查](#toolchain)中列出的两项修复。第二条命令禁用 TileLang 编译缓存，确保重新编译内核。若真机用例被跳过，仍需在可用的 NPU 上验证第二项修复。
+
+```bash
+# 检查矩形 GEMM 源码生成，无需执行 NPU 内核
+python -m pytest -q \
+  tests/ascend/test_operators.py::test_pto_rectangular_gemm_epilogue_uses_nz_source_stride
+
+# 检查 PTO 条件表达式编译和数值正确性，需要 NPU
+TILELANG_DISABLE_CACHE=1 python -m pytest -q -m pto \
+  tests/ascend/test_schedule.py::test_injective_schedule_runtime_nan_and_infinity
+```
+
+`python scripts/verify_npu.py --stage regression` 运行 AscendC 回归。改为 `--stage all` 会一并运行示例、[长时间稳定性测试](../scripts/npu_soak.py)和[分块与融合基准](benchmarks.md#schedules)。只跑基准可选 `--stage benchmarks` 或 `--stage pto-benchmarks`，需要 `npu-smi` 确认设备状态。完整的 PTO 独立验收使用 `python scripts/verify_npu.py --stage pto`，因为 `--stage all --include-pto` 的总退出码只反映 AscendC 结果。请在普通 Python 模式下运行，避免 `-O` 移除断言。
 
 [验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。
 
