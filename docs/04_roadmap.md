@@ -6,20 +6,20 @@
 
 从开篇的三个算子到更长的计算图，后端已经能[按执行顺序划分编译区域](03_compilation.md#partitioning)，在分区内[实测并选择融合方案](03_compilation.md#selection-timing)。具体算子、参数写法和布局要求见[算子支持表](operators.md#operators)。
 
-上篇介绍了[静态计划复用](03_compilation.md#partition-plans)。如果只换输入数值，首次校验可能漏掉下面的两类特殊值。如果改变批量大小，当前仍需按形状分别准备计划。让同一个内核适应多种批量大小是后续目标。
+[静态计划](03_compilation.md#partition-plans)可以在输入规格不变时复用。改变批量大小仍需分别准备计划。让同一内核适应多种批量大小是后续目标。
 
 <a id="known-limits"></a>
 
 ## 已知限制与复验方法
 
-以下两类差异在 AscendC 和 PTO 上均已复现。复验环境为 [`b6f5030`](https://github.com/easy-tilelang/torch-tilelang/commit/b6f503091de89f4027e418512447c800a585d1c4)、Ascend950DT_9574、CANN 9.3.0、PyTorch 2.12.0+cpu、`torch_npu` 2.12.0.post2、TileLang 0.1.16+gitc61f2b13。
+首次校验只能检查当时的输入。建议先用全 1 输入预热，再用相同形状和类型的边界值调用同一个编译函数，在同一设备上对照 PyTorch，并确认[分区执行次数与回退情况](02_usage.md#partition-report)。
 
-按[首次运行示例](01_install.md#first-run)使用 FP32、静态形状和推理模式。每个函数先用全 1 输入运行并对照同卡 PyTorch eager，再把下表中的测试数据从 CPU 复制到 NPU，调用同一个编译函数。两次调用都执行了编译计划，未发生回退。
-
-| 计算与第二次输入 | 观察结果与检查方法 |
+| 边界 | 复验方法 |
 | --- | --- |
-| `y / torch.sqrt(x)`。两个独立的 `[7, 65]` 张量，`x` 全为次正规数 `1e-40`，`y` 全为 1。 | 编译结果全部为正无穷，eager 约为 `1e20`。用 `torch.isfinite` 检查有限性，再对照数值。 |
-| 同一函数返回 `x.sum(1)`、`x.mean(1)` 及两者的 `keepdim=True` 结果。`x` 形状为 `[2, 9, 3]`，全为 `-0.0`。 | 四个输出均为正零，eager 均为负零。普通数值比较无法区分正负零，需对照 `signbit()`。[现有归约测试](../tests/ascend/test_backend.py)对部分全负零列跳过了符号检查。 |
+| FP32 正次正规数 | 先确认[工具链支持](01_install.md#toolchain)。在 CPU 上构造全为 `1e-40` 的 `[7, 65]` 张量并复制到 NPU。检查 `sqrt(x)` 与 `y / sqrt(x)`，其中 `y` 全为 1。要求结果为有限正数，比较时设 `atol=0`、`rtol=1e-6`。 |
+| [单轴求和、均值](operators.md#operators)的零符号 | 用 `[2, 9, 3]` 的中间轴和不同宽度的末轴，分别覆盖全负零、混合正负零和非零数相消。用 `signbit()` 对照零的符号，再检查 `1 / x.sum(dim)` 的无穷符号。不能假设全负零输入的归约结果总为负零。 |
+
+[运行数值回归](01_install.md#verification) · [预热后换值用例](../tests/ascend/test_numeric_semantics.py) · [低精度和跨块归约](../tests/ascend/test_backend.py)
 
 <a id="fusion-proposals"></a>
 

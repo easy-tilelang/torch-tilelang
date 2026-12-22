@@ -125,7 +125,7 @@ with torch.inference_mode():
     torch.testing.assert_close(actual, expected)
 ```
 
-再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请额外检查[两类已知数值差异](04_roadmap.md#known-limits)。
+再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请按[数值边界复验方法](04_roadmap.md#known-limits)检查预热后的结果。
 
 <a id="end-to-end"></a>
 

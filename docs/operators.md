@@ -26,7 +26,7 @@
 | `F.silu(x)`、`aten.silu.default` | 非原位调用，内核用 FP32 计算并转回输入类型 | `F.silu(x, inplace=True)`、`aten.silu.out` |
 | `F.gelu(x)`、`nn.GELU()`、`aten.gelu.default` | `approximate="none"`。分区时能确认输入为 BF16，至少一维且最多 2³¹−1 个元素。用 FP32 计算后写回 BF16 | FP16、FP32、`approximate="tanh"` 或无法确认输入规格 |
 
-四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 遇到极小正数时，请核对[次正规数的结果差异](04_roadmap.md#known-limits)。
+四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 遇到极小正数时，请核对[次正规数所需的工具链修复](01_install.md#toolchain)。
 
 [参数约束](../src/torch_tilelang/capabilities/elementwise.py) · [逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) · [调度测试](../tests/ascend/test_schedule.py) · [GELU 测试](../tests/ascend/test_gelu_backend.py)
 

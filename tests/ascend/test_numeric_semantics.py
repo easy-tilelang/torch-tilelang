@@ -50,6 +50,24 @@ def test_fused_fp32_product_rounds_before_addition(fn, offset, target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
+@pytest.mark.parametrize("fused", [False, True], ids=["sqrt", "divide-by-sqrt"])
+def test_fp32_sqrt_subnormal_after_warmup(target, fused):
+    # Construct the subnormal on CPU so device-side initialization cannot flush it.
+    x = torch.full((7, 65), 1e-40, dtype=torch.float32).npu()
+    inputs = (x, torch.ones_like(x)) if fused else (x,)
+    gm = torch.fx.symbolic_trace((lambda x, y: y / torch.sqrt(x)) if fused else (lambda x: torch.sqrt(x)))
+    warm = tuple(torch.ones_like(value) for value in inputs)
+    mod = fx_to_relax(gm, warm)
+    runner = build_runner(make_fusion_candidate(mod) if fused else mod, GraphConfig(target=target))
+    assert runner.kernel_count == 1
+    validate_runner(runner, gm, warm)
+    expected, actual = gm(*inputs).cpu(), runner(*inputs).cpu()
+    assert torch.isfinite(expected).all() and (expected > 0).all()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=1e-6)
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_zero_dimensional_tensor_keeps_eager_rounding(target, dtype):
     def model(x, scale):
