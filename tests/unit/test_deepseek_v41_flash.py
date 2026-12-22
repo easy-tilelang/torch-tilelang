@@ -7,6 +7,7 @@ import torch
 
 from examples.ascend.end_to_end import deepseek_v41_draft as draft_example
 from examples.ascend.end_to_end import deepseek_v41_flash as example
+from examples.ascend.end_to_end._deepseek_v41_flash.model import Indexer
 from scripts.verify_npu import example_commands
 
 
@@ -26,6 +27,35 @@ def test_only_entry_points_run_in_example_verification():
     assert scripts[Path(example.__file__)] == ["--backend=tilelang"]
     assert scripts[Path(draft_example.__file__)] == ["--backend=tilelang"]
     assert not any(path.is_relative_to(root / "_deepseek_v41_flash") for path in scripts)
+
+
+@torch.inference_mode()
+def test_compressed_attention_only_reads_visible_candidates(single_thread):
+    covered = set()
+
+    def check_indices(indexer, inputs, indices):
+        _, _, _, start_pos, offset, _, shared = inputs
+        stage = "decode" if start_pos else "prefill"
+        for step, (masks, rows) in enumerate(zip(shared.candidates.unbind(1), indices.unbind(1), strict=True)):
+            visible = (start_pos + step + 1) // indexer.compress_ratio
+            covered.add((stage, "partial" if visible % indexer.candidate_block_size else "full"))
+            for mask, row in zip(masks, rows, strict=True):
+                allowed = set(torch.where(mask[:visible])[0].tolist())
+                selected = [i - offset for i in row.tolist() if i != -1]
+                assert set(selected) <= allowed
+                assert selected == sorted(set(selected))
+                assert len(selected) == min(len(allowed), indexer.index_topk)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(41)
+        model = example.make_model("cpu")
+        prompt = example.make_prompt("cpu")
+    for module in model.modules():
+        if isinstance(module, Indexer) and module.uses_candidates:
+            module.register_forward_hook(check_indices)
+    for _ in example.generate(model, prompt):
+        pass
+    assert covered == {(stage, block) for stage in ("prefill", "decode") for block in ("partial", "full")}
 
 
 @torch.inference_mode()

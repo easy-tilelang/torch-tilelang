@@ -174,6 +174,8 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 
 **编译范围。** 视觉编码和预填充走 Eager。解码时，在主模型和草稿模型的每层注意力与前馈网络之前，编译 [`SublayerInput`](../examples/ascend/end_to_end/_deepseek_v41_flash/model.py) 的静态计算，涵盖混合系数投影、Sinkhorn 交替归一化、加权求和与 RMSNorm。量化、稀疏注意力、专家路由和 KV 更新仍由 PyTorch 执行。
 
+主模型的两级稀疏注意力先选候选块，再从块内选取当前可见的压缩位置。末块尚未填满时，可选位置可能少于请求的数量。空位用 `-1` 标记，不参与注意力计算。
+
 **如何验收。** 位置 0、13、14 的主模型 logits 形状均为 `(1, 128)`。启用编译后，两个模型实例从同一组权重和输入出发，各自更新缓存。脚本逐步核对主模型和草稿的 token、logits、草稿置信度，以及滑窗、压缩、索引和 Engram 的有效缓存。超出容差会报告出错的位置与字段。
 
 用 TileLang 时，两步解码中的主模型和草稿模型都必须实际执行 TileLang 内核。汇总行中的分区外节点只统计捕获的子图，计划内核数也只描述各分区当前的执行计划。`--debug` 生成一份[整网报告](#model-report)，可查看数值校验结果、各张图的融合和原生调用。
