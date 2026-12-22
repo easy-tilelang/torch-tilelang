@@ -173,7 +173,7 @@ TILELANG_DISABLE_CACHE=1 python -m pytest -q -m pto \
 
 [验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。
 
-从仓库根目录运行时，调试报告和验收结果都保存在 Git 忽略的 `torch_tilelang_debug/` 下。单图调试报告放在 `graph-*` 目录，每次验收默认新建一个 `npu-*` 目录。终端会打印验收目录的完整路径，可在其中查看汇总报告 `report.json`、环境信息 `environment.json` 和运行日志。需要指定验收目录时，可用 `--output torch_tilelang_debug/my-run`，也可以指定仓库外的目录。
+从仓库根目录运行时，调试报告和验收结果都保存在 Git 忽略的 `torch_tilelang_debug/` 下。单图调试报告放在 `graph-*` 目录，[整网报告](02_usage.md#model-report)放在 `run-*` 目录，每次验收默认新建一个 `npu-*` 目录。终端会打印验收目录的完整路径，可在其中查看汇总报告 `report.json`、环境信息 `environment.json` 和运行日志。需要指定验收目录时，可用 `--output torch_tilelang_debug/my-run`，也可以指定仓库外的目录。
 
 </details>
 

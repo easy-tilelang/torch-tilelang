@@ -115,6 +115,12 @@ def generate(model, prompt, options=None):
 
 @torch.inference_mode()
 def run(device, args):
+    with _common.model_report(args, "图文生成") as metrics:
+        metrics["设备"] = f"{torch.npu.get_device_name(device)} ({device})"
+        run_generation(device, args, metrics)
+
+
+def run_generation(device, args, metrics):
     options = _common.compile_options(args)
     # 两个实例从同一 CPU 随机序列初始化，各自拥有独立的 KV 和 Engram 状态。
     torch.manual_seed(41)
@@ -142,7 +148,8 @@ def run(device, args):
         print(f"位置 {pos}  |  logits {tuple(logits.shape)}  |  生成 token {result['token'].item()}{draft}", flush=True)
 
     if options:
-        print(f"{args.backend}  |  主模型 logits 最大绝对误差 {max_error:.2e}  |  数值校验通过")
+        metrics["数值校验"] = f"主模型 logits 最大绝对误差 {max_error:.2e}  |  数值校验通过"
+        print(f"{args.backend}  |  {metrics['数值校验']}")
 
 
 if __name__ == "__main__":

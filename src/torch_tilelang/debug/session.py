@@ -24,6 +24,7 @@ from ..fx_reference import can_profile_reference
 from ..guards import snapshot_replay_inputs
 from ..layout import compute_device
 from ..provenance import launch_sources
+from .run import report_directory
 
 DEFAULT_DEBUG_DIR = "torch_tilelang_debug"
 
@@ -52,6 +53,9 @@ def report_timing(baseline, selected, args):
     samples = trace.timings
     counts = dict(baseline_kernels=baseline.kernel_count, selected_kernels=selected.kernel_count)
     if baseline not in samples or selected not in samples:
+        if trace.selection_only:
+            trace.data["device"] = dict(counts, reason="选优未采集完整样本，整网调试跳过补测")
+            return
         # A partition with no viable candidate normally needs no timing.
         runners = (baseline,) if baseline is selected else (baseline, selected)
         try:
@@ -117,8 +121,9 @@ def _nodes(gm, inputs):
 
 
 class _Trace:
-    def __init__(self, path, names, inputs):
+    def __init__(self, path, names, inputs, *, selection_only):
         self.path = path
+        self.selection_only = selection_only
         self.names = names
         self.lineage = {}
         self.calls = WeakKeyDictionary()
@@ -306,6 +311,7 @@ class DebugSession:
     def __init__(self, root, gm, inputs, config):
         root = Path(DEFAULT_DEBUG_DIR if root is True else root).expanduser().absolute()
         root.mkdir(parents=True, exist_ok=True)
+        root, sessions = report_directory(root)
         from .identity import graph_digest, model_label
 
         digest = graph_digest(gm, inputs)
@@ -333,6 +339,11 @@ class DebugSession:
         (self.root / "original.fx.py").write_text(gm.code, encoding="utf-8")
         self.names = {}
         self.full_graph = False
+        self._dirty = False
+        self.closed = False
+        self.grouped = sessions is not None
+        if self.grouped:
+            sessions.append(self)
 
     def plan(self, report, graph, sources):
         report.debug_report_path = str(self.root / "index.html")
@@ -359,6 +370,9 @@ class DebugSession:
                 if n["op"].startswith("call_") and n["name"] not in owned and n["name"] not in native:
                     self.data["native_nodes"].append(dict(name=n["name"], target=n["target"],
                         reason="Outside planned partitions (partitioner supplied no detailed reason)"))
+        if self.grouped:
+            self.data["run"] = dict(metrics={"计时方式": "整网调试复用选优样本，跳过单图重放和分区补测"})
+            return
         self.full_graph = len(self.data["partitions"]) == 1 and not self.data["native_nodes"] and not report.fallback_reason
         if not self.full_graph:
             native = self.data["native_nodes"]
@@ -446,11 +460,36 @@ class DebugSession:
             tmp.write_text(content, encoding="utf-8")
             tmp.replace(self.root / name)
 
+        if self.grouped:
+            from .index import write_summary
+
+            write_summary(self.root, self.data)
+            return
         try:
             from .index import refresh
             refresh(self.root, self.data)
         except Exception:
             _log.warning("Could not update debug report index", exc_info=True)
+
+    def compilation_failed(self, error):
+        self.data["error"] = f"{type(error).__name__}: {error}"
+        self._dirty = True
+        self.flush()
+        _log.warning("Compilation failed. Debug directory: %s", self.root)
+
+    def flush(self, *, final=False):
+        """Save changed plans together. Grouped sessions publish only at the end of the run."""
+        if self.grouped and not final:
+            return
+        with self.lock:
+            if not self._dirty and not final:
+                return
+            self.closed = final
+            try:
+                self.save()
+                self._dirty = False
+            except Exception:
+                _log.warning("Could not write debug report in %s", self.root, exc_info=True)
 
     @contextmanager
     def capture(self, name, inputs):
@@ -459,7 +498,7 @@ class DebugSession:
                 versions = self.data["partitions"][name]["versions"]
                 path = self.root / f"{name}-{len(versions)}"
                 path.mkdir()
-                trace = _Trace(path, self.names[name], inputs)
+                trace = _Trace(path, self.names[name], inputs, selection_only=self.grouped)
                 trace.data["fx"] = [n for names in self.names[name].values() for n in names]
         except Exception:
             _log.warning("Could not initialize partition debug capture", exc_info=True)
@@ -478,6 +517,6 @@ class DebugSession:
                 try:
                     if self.full_graph:
                         self._publish_comparison(trace, inputs)
-                    self.save()
                 except Exception:
-                    _log.warning("Could not write partition debug report", exc_info=True)
+                    _log.warning("Could not publish graph timing", exc_info=True)
+                self._dirty = True

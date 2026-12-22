@@ -242,7 +242,7 @@ class _CompiledPartition(torch.nn.Module):
         runner = self._optimize(mod, baseline, args, pool, joint)
         if native and not runner.has_runtime_guards:
             compare_native(runner, self.reference, args, device, pool=pool if joint and runner.runner is baseline else None)
-        if self.debug_session is not None:
+        if self.debug_session is not None and not self.debug_session.closed:
             report_timing(baseline, getattr(runner, "runner", runner), args)
         return runner, None, mode
 
@@ -284,7 +284,7 @@ class _CompiledPartition(torch.nn.Module):
 
     def _new_plan(self, signature, args):
         prepare = self._prepare_dispatch if signature is None else self._prepare
-        if self.debug_session is None:
+        if self.debug_session is None or self.debug_session.closed:
             runner, reason, mode = prepare(args)
         else:
             with self.debug_session.capture(self.report.name, args):
@@ -456,12 +456,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         try:
             return compile_graph(gm, example_inputs, local_config, context, debug_session)
         except Exception as error:
-            debug_session.data["error"] = f"{type(error).__name__}: {error}"
-            try:
-                debug_session.save()
-                logger.warning("Compilation failed. Debug report in %s", debug_session.root)
-            except Exception:
-                logger.warning("Cannot write debug report", exc_info=True)
+            debug_session.compilation_failed(error)
             raise
 
     def compile_graph(gm, example_inputs, local_config, context, debug_session=None):
@@ -514,7 +509,11 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 report.fallback_reason = reason
                 return original(*args)
             report.fallback_reason = None
-            return partitioned(*args)
+            try:
+                return partitioned(*args)
+            finally:
+                if debug_session is not None:
+                    debug_session.flush()
 
         run.graph_report = report
         return publish(run, partitioned, sources)

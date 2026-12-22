@@ -25,6 +25,26 @@
 
 点击「运行日志」可搜索编译事件、选优原因和计时摘要，文本保存在同目录的 `run.log`。`report.json` 的 `run.timings` 保存整图及逐次启动的样本，`device_summary` 汇总分区耗时，各分区的原始样本保存在 `versions[].device` 中。
 
+<a id="model-report"></a>
+
+### 一次推理产生多张 FX 图时，如何查看整网报告
+
+用 `model_report` 包住编译和实际推理。仍需通过 `debug` 开启图调试。每个调试根目录会为这次运行生成一份汇总，退出作用域时终端打印 `run-*/graphs.html` 的路径。
+
+```python
+from torch_tilelang.debug import model_report
+
+with model_report("推理") as metrics:
+    compiled = torch.compile(model, backend="tilelang", options={"debug": True})
+    with torch.inference_mode():
+        output = compiled(*inputs)
+    metrics["设备"] = str(inputs[0].device)
+```
+
+汇总页和同目录的 `run.json` 包含本次编译的图、分区数和应用写入 `metrics` 的信息。点击各图链接可查看分区、TIR 和设备源码。相同哈希的多次编译保留各自的详情。已缓存的图不会再次编译，作用域内没有新图时不生成新报告。运行中途抛出异常时，已捕获的图和异常信息仍会保存。
+
+整网调试复用分区选优样本，跳过单图重放和分区补测。缺少样本的分区标为「未测量」，该图不计算分区耗时合计。整网计时需要覆盖整次推理中的实际调用次数和原生算子，可参考 [Draft 整网测速](#draft)。单独使用 `debug=True` 时，仍会按上面的规则补测分区并对比可安全重放的整张 FX 图。
+
 <details>
 <summary>从性能分析工具里的内核名反查 FX 节点和代码</summary>
 
@@ -156,7 +176,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 
 **如何验收。** 位置 0、13、14 的主模型 logits 形状均为 `(1, 128)`。启用编译后，两个模型实例从同一组权重和输入出发，各自更新缓存。脚本逐步核对主模型和草稿的 token、logits、草稿置信度，以及滑窗、压缩、索引和 Engram 的有效缓存。超出容差会报告出错的位置与字段。
 
-用 TileLang 时，两步解码中的主模型和草稿模型都必须实际执行 TileLang 内核。汇总行中的分区外节点只统计捕获的子图，计划内核数也只描述各分区当前的执行计划。用 `--debug` 查看各张图的融合和原生调用。含原生调用的图会跳过[整图性能对比](#debug)。
+用 TileLang 时，两步解码中的主模型和草稿模型都必须实际执行 TileLang 内核。汇总行中的分区外节点只统计捕获的子图，计划内核数也只描述各分区当前的执行计划。`--debug` 生成一份[整网报告](#model-report)，可查看数值校验结果、各张图的融合和原生调用。
 
 <a id="draft"></a>
 
@@ -166,6 +186,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 
 ```bash
 python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
 TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
 ```
 
@@ -173,7 +194,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft
 
 **在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。「两步解码」只统计位置 13、14，「整网合计」还包括草稿预填充。
 
-省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 可额外查看每张 FX 图的编译报告。终端的整网计时独立于这些报告。
+省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 时，终端和[整网报告](#model-report)显示相同的三组耗时、启动次数和加速比。预填充、解码位置和专家收到的 token 数变化都可能触发新图编译，可以在同一份报告中展开查看。
 
 #### 命令行参数
 
@@ -190,7 +211,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft
 
 ## 4. 按需设置后端选项
 
-`options` 对应 [GraphConfig](../src/torch_tilelang/config.py)。常规运行可以省略它。调试模式会写文件，必要时还会补测耗时，补测结果不参与选优。
+`options` 对应 [GraphConfig](../src/torch_tilelang/config.py)。常规运行可以省略它。单图调试按需补测耗时，补测结果不参与选优。[整网调试](#model-report)仅复用选优数据。
 
 | 后端选项 | 默认值 | 何时设置 |
 | --- | --- | --- |

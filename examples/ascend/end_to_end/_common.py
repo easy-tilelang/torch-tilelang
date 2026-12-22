@@ -1,6 +1,7 @@
 """昇腾整网示例共用的推理、逐批校验和结果汇总。"""
 
 import argparse
+from contextlib import nullcontext
 
 import torch
 
@@ -68,6 +69,15 @@ def compile_options(args):
     if backend == "eager":
         return None
     return dict(backend=backend, fullgraph=True, dynamic=False, options=options)
+
+
+def model_report(args, title):
+    """多图推理只生成一个整网入口，其他运行方式无需加载编译后端。"""
+    if args.backend == "tilelang" and args.debug:
+        from torch_tilelang.debug import model_report
+
+        return model_report(title)
+    return nullcontext({})
 
 
 @torch.inference_mode()

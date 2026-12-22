@@ -79,14 +79,18 @@ def replay(draft, steps, run, *, sequences=None, reports=None):
 
 
 def print_timings(backend, samples, sequences):
-    print(f"Draft 整网 Device  |  各预热 {WARMUP} 次，交替采集 {ROUNDS} 轮，取计算内核累计耗时中位数")
+    method = f"各预热 {WARMUP} 次，交替采集 {ROUNDS} 轮，取计算内核累计耗时中位数"
+    print(f"Draft 整网 Device  |  {method}")
+    metrics = {"设备计时": method}
     for label, stages in [("预填充", slice(1)), ("两步解码", slice(1, None)), ("整网合计", slice(None))]:
         times = [median(sum(row[stages]) for row in rows) for rows in samples]
         counts = [sum(len(names) for names in list(seq.values())[stages]) for seq in sequences]
-        print(
-            f"{label}  |  Eager {times[0]:.3f} ms ({counts[0]} 次启动)"
+        metrics[label] = (
+            f"Eager {times[0]:.3f} ms ({counts[0]} 次启动)"
             f"  |  {backend} {times[1]:.3f} ms ({counts[1]} 次启动)  |  加速比 {times[0] / times[1]:.3f}×"
         )
+        print(f"{label}  |  {metrics[label]}")
+    return metrics
 
 
 @torch.inference_mode()
@@ -108,6 +112,14 @@ def run(device, args):
 
     if profiling_active():
         raise RuntimeError("已有性能采集器正在运行，请关闭后再测量 Draft 整网")
+    with _common.model_report(args, "Draft 草稿网络") as metrics:
+        metrics["设备"] = f"{torch.npu.get_device_name(device)} ({device})"
+        metrics["输入"] = f"batch_size=1，预填充 {steps[0][1].size(1)} 个位置，连续解码 {len(steps) - 1} 步"
+        metrics.update(benchmark(draft, steps, expected, options, args.backend))
+        metrics["数值校验"] = "草稿 token、logits、置信度和逐层 KV 缓存校验通过"
+
+
+def benchmark(draft, steps, expected, options, backend):
     options, reports = flash.capture_reports(options)
     # 专家路由依赖运行时的 token，允许 Dynamo 分图。整个草稿前向都在计时范围内。
     compiled = torch.compile(draft, **dict(options, fullgraph=False))
@@ -117,7 +129,7 @@ def run(device, args):
             replay(draft, steps, draft)
         actual, _ = replay(draft, steps, compiled, reports=reports)
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
-    print(f"{args.backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
+    print(f"{backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
 
     samples = ([], [])
     sequences = ({}, {})
@@ -131,7 +143,7 @@ def run(device, args):
         flash.report_coverage(reports)
         if len(reports) != graphs:
             raise RuntimeError("测量期间发生了新的图编译，无法比较耗时")
-    print_timings(args.backend, samples, sequences)
+    return print_timings(backend, samples, sequences)
 
 
 if __name__ == "__main__":

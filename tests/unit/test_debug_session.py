@@ -599,3 +599,100 @@ def test_debug_preserves_original_baseline_across_rewrites(tmp_path, monkeypatch
     torch.testing.assert_close(run(*args), gm(*args))
     _, data = _load(run)
     assert data["device_summary"]["total"]["speedup"] == 2.5
+
+
+def test_model_report_groups_graphs_without_extra_replay(tmp_path, monkeypatch, capsys):
+    from torch_tilelang.debug import model_report
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected supplemental profiling")
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", unexpected)
+    monkeypatch.setattr(session, "capture_kernel_plans", unexpected)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=_compiler)
+    x = torch.randn(4)
+    single = _trace(lambda x: x.relu(), x)
+    mixed = _trace(lambda x: x.relu().sin().relu(), x)
+    with model_report("Inference") as metrics:
+        metrics["batch"] = "1"
+        run = backend(single, (x,))
+        other = backend(mixed, (x,))
+        for size in (4, 8, 4):
+            x = torch.randn(size)
+            torch.testing.assert_close(run(x), single(x))
+            torch.testing.assert_close(other(x), mixed(x))
+        assert not list(tmp_path.rglob("report.json"))
+    directory, = tmp_path.glob("run-*")
+    page = directory / "graphs.html"
+    assert page.is_file() and capsys.readouterr().out.strip().endswith(str(page))
+    summary = json.loads((directory / "run.json").read_text())
+    assert (summary["graph_count"], summary["partition_count"]) == (2, 3)
+    assert summary["metrics"] == {"batch": "1"}
+    for fn in (run, other):
+        path, data = _load(fn)
+        assert path.parent == directory
+        assert "timings" not in data["run"] and "timing_error" not in data["run"]
+        assert data["device_summary"]["total"] is None
+        assert all("跳过补测" in v["reason"] for v in data["device_summary"]["partitions"].values())
+        assert all(len(p["versions"]) == 2 for p in data["partitions"].values())
+
+    # Specializing a still-live callable must not mutate this completed run.
+    x = torch.randn(16)
+    torch.testing.assert_close(other(x), mixed(x))
+    assert _load(other)[1] == data
+    assert len(list(path.glob("tilelang_partition_*-*"))) == 4
+
+
+def test_model_report_keeps_selection_samples_without_partial_total(native_backend, monkeypatch):
+    from torch_tilelang.debug import model_report
+
+    monkeypatch.setattr(profiler, "measure_kernel_plans", lambda *a, **kw: pytest.fail("unnecessary replay"))
+    x = torch.randn(8)
+    gm = _trace(lambda x: x.relu().relu().sin().relu(), x)
+    with model_report("Selection"):
+        run = native_backend(gm, (x,))
+        torch.testing.assert_close(run(x), gm(x))
+    _, data = _load(run)
+    native, unmeasured = data["device_summary"]["partitions"].values()
+    assert native["selected_us"] == 2.0 and native["speedup"] == 2
+    assert "跳过补测" in unmeasured["reason"]
+    assert data["device_summary"]["total"] is None
+
+
+def test_model_report_flushes_on_failure_and_restores_ordinary_debug(tmp_path, monkeypatch):
+    from torch_tilelang.debug import model_report
+
+    def reject(func, cfg):
+        raise UnsupportedGraphError("schedule failed")
+
+    cfg = GraphConfig(debug=str(tmp_path))
+    backend = _cpu_backend(monkeypatch, config=cfg, compiler=reject)
+    x = torch.randn(4)
+    gm = _trace(lambda x: x.relu(), x)
+    with pytest.raises(UnsupportedGraphError, match="schedule failed"), model_report("Failed run"):
+        failed = backend(gm, (x,))
+        failed(x)
+    directory, report = _load(failed)
+    assert "schedule failed" in report["log"]
+    assert "schedule failed" in (directory.parent / "run.json").read_text()
+
+    native = backend(_trace(lambda x: torch.sin(x), x), (x,))
+    assert _load(native)[0].parent == tmp_path
+
+
+def test_ordinary_debug_publishes_all_new_partitions_in_one_save(tmp_path, monkeypatch):
+    x = torch.randn(8)
+    gm = _trace(lambda x: x.relu().sin().relu(), x)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=_compiler)(gm, (x,))
+    saved = []
+    original = session.DebugSession.save
+
+    def save(self):
+        saved.append([len(p["versions"]) for p in self.data["partitions"].values()])
+        original(self)
+
+    monkeypatch.setattr(session.DebugSession, "save", save)
+    for size in (8, 8, 4):
+        x = torch.randn(size)
+        torch.testing.assert_close(run(x), gm(x))
+    assert saved == [[1, 1], [2, 2]]
