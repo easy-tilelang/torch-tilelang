@@ -328,10 +328,11 @@ def _validated_schedule(pool, runner, reference, args, *choices):
 class KernelComparison:
     """Resolve a validated first-stage candidate on the same trace as later trials."""
 
-    def __init__(self, selected, candidate=None, retry_reason=None):
+    def __init__(self, selected, candidate=None, retry_reason=None, *, fusion_failed=False):
         self.selected = selected
         self.candidate = candidate
         self.retry_reason = retry_reason
+        self.fusion_failed = fusion_failed
         self.alternatives = []
 
     def add_schedules(self, pool, reference, args):

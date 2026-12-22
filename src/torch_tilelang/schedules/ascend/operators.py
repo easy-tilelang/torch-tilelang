@@ -685,7 +685,7 @@ def try_schedule_gemm(func, config=None):
     dtype, out_dtype = str(a.dtype), str(output.dtype)
     mixed = epilogue is not None or out_dtype != "float32"
     # PTO requires a scalar predicate for the ReLU epilogue's Select.
-    epilogue_width = 1 if epilogue is not None and _nodes(epilogue, tirx.Select) else None
+    epilogue_width = tirx.IntImm("int32", 1) if epilogue is not None and _nodes(epilogue, tirx.Select) else None
 
     def matrix_tile(buffer, batch, row, col, height, width):
         if batched:

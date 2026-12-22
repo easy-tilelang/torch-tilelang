@@ -1,13 +1,15 @@
 """Operator-independent grouping and measured rewrite selection."""
 
 from collections import OrderedDict
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
 from torch_tilelang.config import _ScheduleConfig
-from torch_tilelang import GraphConfig, autotune, candidates
+from torch_tilelang import GraphConfig, autotune, build_runner, candidates
 from torch_tilelang.fusion import FusionDecision, SelectedRunner
 from torch_tilelang.horizontal import HorizontalGroups, HorizontalRule, core_ranges, vector_core_budget
 
@@ -119,6 +121,64 @@ def test_equal_kernel_count_is_measured_and_device_errors_propagate(monkeypatch)
     monkeypatch.setattr(autotune, "measure_kernel_plans", select)
     with pytest.raises(RuntimeError, match="device fault"):
         candidates.profile_rewrites(gm, initial, args, GraphConfig())
+
+
+@pytest.mark.parametrize("case,expected", [("shared", 5), ("fanout", 3), ("distinct", 4)])
+def test_grouped_bags_do_not_require_a_schedulable_linear_epilogue(monkeypatch, case, expected):
+    from torch_tilelang.schedules.ascend import schedule_primfunc
+
+    def model(idx, off, a, b, c):
+        first, second, third = (torch.nn.functional.embedding_bag(idx, w, off, mode="sum") for w in (a, b, c))
+        if case == "fanout":
+            x = torch.nn.functional.linear(first, second)
+            return x, torch.relu(x), third
+        x = first + second + third
+        return torch.relu(torch.nn.functional.linear(x, x if case == "shared" else third))
+
+    widths = set()
+
+    def bags(*args):
+        width = len(args) // 4
+        widths.add(width)
+        for i, output in enumerate(args[-width:]):
+            idx, off, weight = args[3 * i:3 * i + 3]
+            output.copy_(torch.nn.functional.embedding_bag(idx, weight, off, mode="sum"))
+
+    pairs = []
+
+    def compile_cpu(func, config):
+        name = str(func.attrs["global_symbol"])
+        if name == "fused_linear_nt_relu":
+            pairs.append(len(func.params))
+        # FuseTIR deduplicates shared operands and retains live intermediates.
+        # Both changes violate the GEMM schedule's buffer contract.
+        schedule_primfunc(func, config)
+        if name in ("embedding_bag", "grouped_embedding_bag"):
+            return bags
+        if name == "linear_nt":
+            return lambda x, w, out: out.copy_(torch.nn.functional.linear(x, w))
+        if name == "fused_linear_nt_relu":
+            return lambda x, w, out: out.copy_(torch.nn.functional.linear(x, w).relu())
+        return _cpu_kernel_compiler(func, config)
+
+    def measure(runners, inputs, device, repeats):
+        return [(float(runner.kernel_count),) * repeats for runner in runners]
+
+    monkeypatch.setattr(candidates, "build_runner", partial(build_runner, kernel_compiler=compile_cpu))
+    monkeypatch.setattr(autotune, "measure_kernel_plans", measure)
+    monkeypatch.setattr(autotune, "_cache", OrderedDict())
+    monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", "")
+    args = (torch.arange(4), torch.arange(4), *(torch.randn(4, 4) for _ in range(3)))
+    run = _cpu_backend(monkeypatch, compiler=compile_cpu)(_trace(model, *args), args)
+    torch.testing.assert_close(run(*args), model(*args))
+    part, = run.graph_report.partitions
+    assert part.fusion_decision.accepted and "grouped_embedding_bag(3)" in part.fusion_decision.reason
+    assert {2, 3} <= widths  # A smaller group reimports the FX graph.
+    assert part.kernel_count == expected
+    if case == "shared":
+        assert pairs == [2]
+    if case == "fanout":
+        assert pairs == [4]
 
 
 @pytest.mark.parametrize("tiles,cores,widths", [

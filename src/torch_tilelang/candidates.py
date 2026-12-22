@@ -84,7 +84,7 @@ def _rewrite_graph(original):
     return fx.GraphModule(original, graph)
 
 
-def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
+def _compile_plan(original, args, config, plan, *, schedule=None, pool=None, compose=None):
     options = {rule.option: True for rule in plan}
     horizontal = _horizontal_rules(plan)
     if horizontal:
@@ -92,9 +92,8 @@ def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
         options["horizontal_capacity"] = schedule.width if schedule else cores
 
     mod = import_partition(_rewrite_graph(original), args, **options)
-    targeted = linear_relu_candidate(mod)
-    if targeted is not None:
-        mod = targeted
+    if compose is not None:
+        mod = compose(mod)
     labels = _applied(mod, plan)
     if not labels:
         return None, ()
@@ -122,10 +121,37 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         plans.extend((rule,) for rule in active)
     attempts = []
     pool = pool or KernelPool()
+    # FX rewrites and their horizontal schedules do not change the Linear
+    # epilogue. Keep it optional across every plan and width in this search.
+    fuse_pairs = comparison is None or not comparison.fusion_failed
+    probe = None if comparison and comparison.retry_reason is not None else selected.runner
+
+    def compose(mod):
+        nonlocal fuse_pairs, probe
+        if not fuse_pairs:
+            return mod
+        try:
+            targeted = linear_relu_candidate(mod)
+            if targeted is None:
+                return mod
+            if probe is not None:
+                # Full fusion may have skipped these pairs. Check them once on
+                # the baseline so resource limits in the rewrite stay tunable.
+                standalone = linear_relu_candidate(probe.mod)
+                if standalone is not None:
+                    build_runner(standalone, config, kernel_pool=pool)
+                probe = None
+            return targeted
+        except Exception as error:
+            record("event", "Linear + ReLU", error=str(error))
+            attempts.append(f"Linear + ReLU fusion failed: {error}")
+            fuse_pairs = False
+            return mod
+
     for plan in plans:
         horizontal = _horizontal_rules(plan)
         try:
-            candidate, labels = _compile_plan(original, args, config, plan, pool=pool)
+            candidate, labels = _compile_plan(original, args, config, plan, pool=pool, compose=compose)
             if candidate is None:
                 record("event", "rewrite", rules=[r.option for r in plan], result="no applicable lowering")
                 continue
@@ -140,7 +166,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         if isinstance(candidate, LoweredPlan):
             def compile_variant(schedule):
                 if schedule.width != candidate.default.width:
-                    return _compile_plan(original, args, config, plan, schedule=schedule, pool=pool)
+                    return _compile_plan(original, args, config, plan, schedule=schedule, pool=pool, compose=compose)
                 mod = candidate.mod
                 if schedule != candidate.default:
                     # Grid and thread changes leave the legalized graph intact.
