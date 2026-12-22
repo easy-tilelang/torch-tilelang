@@ -47,6 +47,26 @@ def test_cpu_fallback_never_reports_a_speedup(capsys, tmp_path):
     assert "speedup" not in data["run"]
 
 
+def test_model_report_publishes_tensor_metrics_as_text(tmp_path):
+    from torch_tilelang.debug import model_report
+
+    _require_native_ascend()
+    with model_report("CPU") as metrics:
+        compiled = torch.compile(lambda x: x.relu(), backend="tilelang", fullgraph=True, options={"debug": str(tmp_path)})
+        score = compiled(torch.tensor([-1.0, 2.0])).sum()
+        metrics["score <1>"] = score
+        metrics["label"] = "<b>A & B</b>"
+
+    directory, = tmp_path.glob("run-*")
+    summary = json.loads((directory / "run.json").read_text())
+    assert summary["graph_count"] == 1
+    assert summary["metrics"] == {"score <1>": str(score), "label": "<b>A & B</b>"}
+    page = (directory / "graphs.html").read_text()
+    assert "score &lt;1&gt;" in page and str(score) in page
+    assert "&lt;b&gt;A &amp; B&lt;/b&gt;" in page and "<b>A & B</b>" not in page
+    assert f'href="{directory.name}/graphs.html"' in (tmp_path / "graphs.html").read_text()
+
+
 @pytest.mark.parametrize("mismatch", [False, True], ids=["unavailable", "unmatched-launches"])
 def test_failed_profiling_preserves_ir_without_guessing_timings(monkeypatch, tmp_path, mismatch):
     _cpu_backend(monkeypatch, compiler=_compiler)
@@ -96,6 +116,9 @@ def test_debug_report_matches_terminal_and_preserves_duplicate_launches(
     assert ratio in html and change in html
     log = (root / "run.log").read_text()
     assert data["log"] == log and ratio in log
+    warning = summary["timing_warning"]
+    assert "Eager 10.000–90.000 µs" in warning
+    assert warning in output and warning in log and warning in html
     assert 'href="run.log"' in html and 'id="log"' in html
     part, = data["partitions"].values()
     version, = part["versions"]
@@ -143,6 +166,7 @@ def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monke
     assert run.graph_report.partitions[0].compiled_calls == 4
     root, data = _load(run)
     assert data["run"]["speedup"] == 2.0
+    assert "timing_warning" not in data["run"]
     assert data["log"] == (root / "run.log").read_text()
     versions = next(iter(data["partitions"].values()))["versions"]
     assert [v["launches"][0]["median_us"] for v in versions] == [2.0, 2.0]

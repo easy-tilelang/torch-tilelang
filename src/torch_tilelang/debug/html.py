@@ -37,6 +37,8 @@ def _timings(run):
     timings = run["timings"]
     comparison = " 与 ".join(_e(name) for name in timings)
     yield f'<h3 id="timings">FX 图实测 · {comparison}</h3>'
+    if warning := run.get("timing_warning"):
+        yield f'<p class="warn">{_e(warning)}</p>'
     if "speedup" in run:
         ratio = run["speedup"]
         yield (f'<p class="speedup">TileLang 相对 Eager 加速比　<b>{ratio:.3f}×</b>'

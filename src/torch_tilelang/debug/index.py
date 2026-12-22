@@ -87,7 +87,7 @@ border-top:1px solid #dee6ef;padding:8px}summary{cursor:pointer}small{color:#536
                f'<h1>{escape(run["title"])}</h1><b>{run["graph_count"]} 张 FX 图</b>　'
                f'{run["partition_count"]} 个分区　{run["native_graph_count"]} 张纯原生图<dl>')
         for key, value in run["metrics"].items():
-            yield f'<div><dt>{escape(key)}</dt><dd>{escape(str(value))}</dd></div>'
+            yield f'<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>'
         yield '</dl></article><h2>FX 图与 Kernel 索引</h2>'
     else:
         yield '<h1>FX 图与 Kernel 索引</h1>'
@@ -194,6 +194,8 @@ def refresh(directory, data):
 
 def publish_run(directory, title, metrics):
     """Publish one searchable run and update the cross-run index once."""
+    # Both the page and the manifest use the same textual snapshot.
+    metrics = {str(key): str(value) for key, value in metrics.items()}
     items = reports(directory)
     graphs = []
     for item in items:
