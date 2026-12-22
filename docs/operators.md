@@ -155,7 +155,9 @@ def step(cache, overlapping):
 
 缺少中间规格时，后端可在图副本上[推导类型、形状和布局](../src/torch_tilelang/capabilities/inference.py)，保留调用方的 FX 元数据。例如 `t[:, i.to(torch.int64) + 1, j]` 中，整数转换和加法由 PyTorch 执行，后面的成对索引仍可编译。[推导范围与限制](03_compilation.md#planning-facts)
 
-独立调用 `fx_to_relax` 能生成的离线中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
+独立调用 `fx_to_relax` 只使用明确登记的转换。未支持的调用（如 `torch.rsub` 和 `torch.baddbmm`）会抛出 `UnsupportedGraphError`，不会隐式交给同名的 TVM 转换器。冻结的 `nn.Linear` 子模块与函数式 `linear` 共用转换逻辑，FP16 输入先用 FP32 累加并加偏置，再转回 FP16。冻结参数仅接受 FP16 和 FP32，其他支持的类型请作为图输入传入。
+
+离线中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
 
 <a id="add-operator"></a>
 

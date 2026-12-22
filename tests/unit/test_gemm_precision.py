@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tilelang import tvm
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit._helpers import _cpu_backend, _trace
@@ -13,6 +14,24 @@ from torch_tilelang.frontend import FP32_MATMUL_ATTR
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
 from torch_tilelang.fx_ops import npu_matmul_mode
 from torch_tilelang.fx_views import rewrite_bmm_transposes
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_offline_linear_module_matches_functional_without_metadata(dtype, bias):
+    layer = torch.nn.Linear(4, 5, bias=bias, dtype=dtype).eval()
+    x = torch.ones(2, 4, dtype=dtype)
+    # FX preserves a child as call_module and traces a root Linear as a function.
+    module = fx_to_relax(torch.fx.symbolic_trace(torch.nn.Sequential(layer)), (x,))
+    functional = fx_to_relax(torch.fx.symbolic_trace(layer), (x,))
+    assert module["main"].ret_struct_info.dtype == str(layer(x).dtype).removeprefix("torch.")
+    assert tvm.ir.structural_equal(module, functional)
+
+
+def test_offline_linear_rejects_unsupported_frozen_dtype():
+    layer = torch.nn.Sequential(torch.nn.Linear(4, 5, dtype=torch.bfloat16))
+    with pytest.raises(UnsupportedGraphError, match="Frozen parameters"):
+        fx_to_relax(torch.fx.symbolic_trace(layer), (torch.ones(2, 4, dtype=torch.bfloat16),))
 
 
 @pytest.mark.parametrize("op,shape", [

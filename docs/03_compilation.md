@@ -90,7 +90,7 @@ y = R.call_tir(multiply, (b, bias))
 <details>
 <summary>没有 NPU 时，如何查看这一层？</summary>
 
-在已安装本包及兼容 TileLang 的环境里，`fx_to_relax` 可用 CPU 样例离线生成中间表示。下面的代码会打印包含三次 `R.call_tir` 的主函数。离线导入还接受带批次广播的矩阵乘等计算，能生成中间表示并不保证存在对应的设备调度。
+在已安装本包及兼容 TileLang 的环境里，`fx_to_relax` 可用 CPU 样例离线生成中间表示。下面的代码会打印包含三次 `R.call_tir` 的主函数。离线导入还接受带批次广播的浮点矩阵乘等计算，能生成中间表示并不保证存在对应的设备调度。[独立导入的准入和报错规则](operators.md#operator-registry)
 
 ```python
 import torch
