@@ -209,6 +209,11 @@ def test_fused_reduction_executes_on_ascend(model, spec, rule, target):
         torch.testing.assert_close(actual, expected, rtol=rtol, atol=1e-5, equal_nan=True)
 
     compare()
+    if model in (product_sum, weighted_sum):
+        for x in inputs:
+            x.fill_(1.0)
+        inputs[-1].fill_(-0.0)
+        assert torch.equal(runner(*inputs).cpu().signbit(), model(*inputs).cpu().signbit())
     if model is normalize:
         # The warmed executable must read the current affine weights each call.
         inputs[2].neg_().add_(0.5)

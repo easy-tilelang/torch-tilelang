@@ -16,6 +16,7 @@ from ...config import schedule_limits
 from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
 from .elementwise import has_predicated_access
 from .schedule import UnsupportedScheduleError
+from .sum_zero import differs_from_negative_zero, preserve_negative_zero, restore_sum
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 
@@ -247,7 +248,7 @@ def _short_axis_sum(terms, stride):
     return _short_axis_sum(terms[::2], stride) + _short_axis_sum(terms[1::2], stride)
 
 
-def _column_sum(func, config, shape, term, apply_post):
+def _column_sum(func, config, shape, term, apply_post, *, block, device, mean=False):
     """Each lane accumulates one column, with adjacent lanes reading adjacent values."""
     from .elementwise import make_simt_kernel
 
@@ -269,13 +270,18 @@ def _column_sum(func, config, shape, term, apply_post):
     prefix = (batch, *reversed(coords))
     total = _short_axis_sum([term(*prefix, k, col) for k in range(extent)], stride=columns)
     output = func.buffer_map[func.params[-1]]
-    indices = [*prefix, col] if len(output.shape) == len(shape) - 1 else [*prefix, 0, col]
+    keepdim = len(output.shape) == len(shape)
+    if not preserve_negative_zero(block, device, shape, len(shape) - 2, keepdim, mean, default=True):
+        # Unrolled addition has no +0 seed. Normalize the sum before any
+        # scaling or narrowing that could introduce a genuine negative zero.
+        total = tirx.if_then_else(total == 0, tirx.const(0, "float32"), total)
+    indices = [*prefix, 0, col] if keepdim else [*prefix, col]
     store = tirx.BufferStore(output, apply_post(total), indices)
     loop = tirx.For(step, 0, steps, tirx.ForKind.SERIAL, tirx.IfThenElse(row < rows, store, None))
     return make_simt_kernel(func, loop, core_var=core, thread_var=lane, grid=cores, threads=threads)
 
 
-def try_schedule_reduction(func, config=None):
+def try_schedule_reduction(func, config=None, *, device=None):
     """Schedule last-axis and rank-three middle reductions, plus higher-rank penultimate sums.
 
     Float16 and bfloat16 inputs are accumulated in float32. Max also tracks
@@ -384,20 +390,29 @@ def try_schedule_reduction(func, config=None):
     def apply_post(value):
         return tirx.stmt_functor.substitute(post_template, {scalar: tirx.Cast(scalar.dtype, value)})
 
-    if axis != len(source_shape) - 1 and extent == 1 and op == "sum":
-        # A singleton middle sum/mean preserves -0 and subnormal values.
+    rule = "last_axis_" if axis == len(source_shape) - 1 else "middle_axis_"
+    keepdim = len(source_shape) == len(output_shape)
+    if extent == 1 and op == "sum":
+        # A singleton sum/mean preserves -0 and subnormal values.
         # Copy to the result buffer without adding the reduction's +0 seed.
         x = te.placeholder(source_shape, dtype=str(source.dtype), name="input")
-        y = te.compute(output_shape, lambda *indices: apply_post(x[(*indices[:axis], 0, indices[-1])]), name="singleton_sum")
-        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, "middle_axis_sum")
+
+        def singleton(*indices):
+            return apply_post(x[(*indices[:axis], 0, *indices[axis + int(keepdim):])])
+
+        y = te.compute(output_shape, singleton, name="singleton_sum")
+        return _finish(schedule_elementwise(te.create_prim_func([x, y]), config), func, rule + "sum")
 
     if (axis == 1 and op == "sum" and _short_middle_axis(source_shape)) or (sum_only and 2 <= extent <= 8):
         def term(*indices):
             return tirx.Cast("float32", source[indices])
 
-        kernel = _column_sum(normalized, config, source_shape, term, apply_post)
+        kernel = _column_sum(normalized, config, source_shape, term, apply_post, block=block, device=device, mean=scale != 1)
         return _finish(kernel, func, "middle_axis_mean" if scale != 1 else "middle_axis_sum")
 
+    signed_sum = op == "sum" and preserve_negative_zero(
+        block, device, source_shape, axis, keepdim, mean=scale != 1,
+    )
     outer = math.prod(source_shape[:axis])
     inner = math.prod(source_shape[axis + 1:])
     rows = outer * inner
@@ -444,7 +459,7 @@ def try_schedule_reduction(func, config=None):
                         if num_chunks > 1:
                             for i in T.Parallel(1):
                                 result[i] = T.float32(0) if op == "sum" else T.float32(-math.inf)
-                        if op == "max":
+                        if op == "max" or signed_sum:
                             classes = T.alloc_reducer((1,), "float32", op="max")
                             max_kind = T.alloc_fragment((1,), "float32")
                             T.reducer_init(classes)
@@ -462,16 +477,19 @@ def try_schedule_reduction(func, config=None):
                                     T.reducer_update(partial[0], value)
                                     if op == "max":
                                         T.reducer_update(classes[0], max_class(value))
+                                    elif signed_sum:
+                                        T.reducer_update(classes[0], differs_from_negative_zero(value))
                             T.finalize_reducer(partial, result)
-                        if op == "max":
+                        if op == "max" or signed_sum:
                             T.finalize_reducer(classes, max_kind)
                         for i in T.Parallel(1):
                             if op == "max":
                                 y[row] = apply_post(restore_max(result[i], max_kind[i]))
+                            elif signed_sum:
+                                y[row] = apply_post(restore_sum(result[i], max_kind[i]))
                             else:
                                 y[row] = apply_post(result[i])
 
-    rule = "last_axis_" if axis == len(source_shape) - 1 else "middle_axis_"
     return _finish(graph_reduce, func, rule + ("mean" if scale != 1 else op))
 
 

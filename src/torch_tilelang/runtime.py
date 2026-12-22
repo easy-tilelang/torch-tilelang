@@ -131,10 +131,10 @@ def _transposed_return_buffers(main, *, native):
     return {key for key, transposed in layouts.items() if transposed}
 
 
-def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig, *, alternatives=None) -> Callable:
+def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig, *, alternatives=None, device="npu") -> Callable:
     from .schedules.ascend.schedule import schedule_primfunc
 
-    scheduled = schedule_primfunc(func, config, alternatives=alternatives)
+    scheduled = schedule_primfunc(func, config, alternatives=alternatives, device=device)
     return compile_scheduled_kernel(scheduled, config)
 
 
@@ -142,6 +142,7 @@ class KernelPool:
     """Reuse native kernels for one partition search, after layout specialization."""
 
     def __init__(self, device=None):
+        self._device = device
         self._vector_cores = device_vector_cores(device)
         self._entries = {}
         self._alternatives = {}
@@ -160,9 +161,11 @@ class KernelPool:
         self.misses += 1
         if isinstance(config, _DeviceConfig):
             alternatives = []
-            kernel = _compile_kernel(func, config, alternatives=alternatives)
+            kernel = _compile_kernel(func, config, alternatives=alternatives, device=self._device)
             if alternatives:
                 self._alternatives[id(kernel)], = alternatives
+        elif self._device is not None and self._device.type == "npu":
+            kernel = _compile_kernel(func, config, device=self._device)
         else:
             kernel = _compile_kernel(func, config)
         bucket.append((func, kernel))

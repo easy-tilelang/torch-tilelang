@@ -42,6 +42,7 @@ from .ops import normalization
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
 from .ops.matching import FLOAT_DTYPES as FLOAT_DTYPE_NAMES
+from .ops.reduction import emit_sum
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -540,10 +541,21 @@ class _AscendFXImporter(TorchFXImporter):
         output_dtype = self._convert_data_type(args.dtype or value.struct_info.dtype)
         if output_dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("Ascend graph reductions support floating point dtypes only")
+        input_dtype = value.struct_info.dtype
         if cast_input:
             value = self._cast_value(value, output_dtype)
         value = self._cast_value(value, "float32")
-        value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
+        rank = value.struct_info.ndim
+        axis = args.dim
+        if axis is None and rank == 1:
+            axis = 0
+        if cast_input and isinstance(axis, int) and -rank <= axis < rank:
+            value = emit_sum(
+                self.block_builder, value, axis % rank, args.keepdim, mean=op is relax.op.mean,
+                input_dtype=input_dtype, output_dtype=output_dtype,
+            )
+        else:
+            value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
         return self._cast_value(value, output_dtype)
 
     def _sum(self, node):

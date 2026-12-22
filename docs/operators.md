@@ -81,7 +81,9 @@ def step(cache, overlapping):
 | 三维 `[B,M,N]` | 上述四种运算还支持中间轴 `1` 或 `-2` | 带索引输出的 `x.max(dim=1)` |
 | 四维及以上 | 还支持倒数第二轴的浮点求和 | `x.mean(-2)`、`x.sum(-1, dtype=torch.int32)` |
 
-**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。M 为 1 时，`sum` 和 `mean` 会写入独立输出并保留负零。M 大于 1 时请复验[全负零列的符号](04_roadmap.md#known-limits)。
+**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。
+
+**零的符号**　末轴和中间轴的单元素 `sum`、`mean` 直接写入独立输出，保留负零。多元素归约中，原生实现是否引入正零与完整形状和类型有关。构建设备内核时，[归约调度](../src/torch_tilelang/schedules/ascend/sum_zero.py)用同规格的全负零张量检查 PyTorch 的行为，缓存设备、形状、轴、保留维度选项、运算和类型对应的结果。首次检查需要临时设备内存和一次主机同步。需要保留符号时，并行归约在同一个内核内识别全负零的行或列。混合正负零和非零数相消仍按原来的顺序累加。[复验方法](04_roadmap.md#known-limits)
 
 **单内核 Softmax**　对三维输入沿末轴计算且输入输出类型相同时，以下末轴长度可使用[专用调度](../src/torch_tilelang/schedules/ascend/softmax.py)。BF16 支持 128，FP32 支持 128、256、512 和 1024。最大值、指数、总和及归一化均用 FP32 计算。其他受支持的形状或类型走分解计算。
 
@@ -168,7 +170,7 @@ def step(cache, overlapping):
 3. **检查调度是否适用。** 新逐元素指令先核对 [`_SCALAR_INTRINSICS` 和 `_validate_scalar`](../src/torch_tilelang/schedules/ascend/elementwise.py)，归约与矩阵乘后处理看 [`try_schedule_reduction` 和 `try_schedule_gemm`](../src/torch_tilelang/schedules/ascend/operators.py)。引入新调度族时再到 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py) 登记。沿用 `call_tir` 张量接口可复用执行器。
 4. **验证支持边界并更新[算子支持表](#operators)。** 对新算子分别验证允许编译的调用、保留给 PyTorch 的调用和导入时才触发的回退。
 
-以三维中间轴归约为例，前端把 `dim` 传给 Relax，准入规则按输入秩检查轴，调度器从 `x[b,m,n]` 的下标识别归约变量。即使 M 和 N 相等，也要用不对称数据验证沿 M 和沿 N 的结果。
+以三维中间轴归约为例，准入规则按输入秩检查轴，前端将单轴求和、均值的原始类型保留在归约块上，调度器从 `x[b,m,n]` 的下标识别归约变量。即使 M 和 N 相等，也要用不对称数据验证沿 M 和沿 N 的结果。
 
 <a id="verification"></a>
 

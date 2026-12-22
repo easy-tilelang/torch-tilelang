@@ -63,8 +63,6 @@ def _step(node):
     except UnsupportedGraphError:
         return None
     dim = args.dim
-    if isinstance(dim, tuple) and len(dim) == 1:
-        dim = dim[0]
     if args.input is not source or not args.keepdim or args.dtype is not None or type(dim) is not int:
         return None
     return Step(source, total, offset, node, dim, float(epsilon))

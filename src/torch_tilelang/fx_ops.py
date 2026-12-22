@@ -262,6 +262,8 @@ def reduction_args(node: torch.fx.Node) -> ReductionArgs:
         raise UnsupportedGraphError(f"{name} requires static integer dimensions")
     if type(keepdim) is not bool or (dtype is not None and not isinstance(dtype, torch.dtype)):
         raise UnsupportedGraphError(f"{name} requires static keepdim and dtype")
+    if isinstance(dim, tuple) and len(dim) == 1:
+        dim, = dim
     return ReductionArgs(args[operand], dim, keepdim, dtype)
 
 
