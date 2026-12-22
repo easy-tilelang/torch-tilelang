@@ -562,7 +562,7 @@ class TorchGraphRunner:
         if self._uses_cpu_output_layout and device.type == "npu":
             raise UnsupportedGraphError("This injected runner uses CPU-specific output layouts")
         if self._requires_ascend_scalar_rounding and device.type != "npu":
-            raise UnsupportedGraphError("Mixed-dtype arithmetic with a zero-dimensional tensor uses Ascend-specific rounding")
+            raise UnsupportedGraphError("This scalar arithmetic uses Ascend-specific rounding")
         if self.requires_fp32_matmul:
             check_fp32_matmul(device)
         if self._npu_autocast is not None and device.type == "npu":
@@ -630,7 +630,7 @@ def build_runner(
     For graphs imported from CPU examples, the native compiler selects Ascend
     output layouts. An injected compiler selects the CPU reference layouts and
     can execute on NPU when the layout contracts agree. Graphs with
-    Ascend-specific mixed scalar rounding require NPU inputs at execution.
+    Ascend-specific scalar rounding require NPU inputs at execution.
     """
     native_compiler = kernel_pool.compile if kernel_pool is not None else None
     return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, native_compiler=native_compiler)

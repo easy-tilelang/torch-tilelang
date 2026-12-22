@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 
 import math
+import operator
 
 import torch
 
@@ -514,6 +515,12 @@ class _AscendFXImporter(TorchFXImporter):
         arg = node.args[0] if node.args else node.kwargs.get("input", node.kwargs.get("self"))
         return self.env[arg]
 
+    def _reciprocal_value(self, value):
+        # Use FP32 opmath and round the result before any consumer. This
+        # also avoids constructing a BF16 constant through NumPy.
+        reciprocal = self.block_builder.emit(relax.op.divide(relax.const(1.0, "float32"), self._cast_value(value, "float32")))
+        return self._cast_value(reciprocal, value.struct_info.dtype)
+
     def _reduction(self, node, op, *, cast_input=False):
         args = reduction_args(node)
         value = self.env[args.input]
@@ -636,6 +643,21 @@ class _AscendFXImporter(TorchFXImporter):
         # Narrowing the scalar first can change later results even when the
         # first correctness sample happens to agree (for example zero inputs).
         compute_dtype = "float32" if dtype in ("float16", "bfloat16") else dtype
+        if op is relax.op.divide and dtype in FLOAT_DTYPE_NAMES:
+            if node.target is operator.truediv and isinstance(rhs, relax.Expr):
+                # Tensor.__rtruediv__ is reciprocal() * scalar. The reciprocal
+                # rounds (and can overflow) before multiplication. torch.div
+                # with a scalar numerator instead performs one division.
+                rhs = self._reciprocal_value(rhs)
+                if scalar == 1:
+                    return rhs
+                op = relax.op.multiply
+            elif type(rhs) is float:
+                # Ascend Torch takes the reciprocal of a Python float before
+                # conversion to opmath precision. Integer divisors use division.
+                rhs = 1.0 / rhs if rhs else math.copysign(math.inf, rhs)
+                op = relax.op.multiply
+                self.requires_ascend_scalar_rounding = True
         lhs = self._cast_value(lhs, compute_dtype) if isinstance(lhs, relax.Expr) else relax.const(lhs, compute_dtype)
         rhs = self._cast_value(rhs, compute_dtype) if isinstance(rhs, relax.Expr) else relax.const(rhs, compute_dtype)
         return self._cast_value(self.block_builder.emit(op(lhs, rhs)), dtype)
