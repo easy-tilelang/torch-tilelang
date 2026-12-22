@@ -407,10 +407,12 @@ class Indexer(nn.Module):
             # level two: score with our own weights, but only inside the source's candidate blocks
             index_score = index_score.masked_fill(~shared_attn.candidates, -torch.inf)
 
-        # top-k by score, re-sorted into position order; unreachable -> -1, rest shifted by offset
-        topk = min(self.index_topk, end_pos // ratio)
-        idxs = index_score.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
-        return torch.where(idxs < compress_lens, idxs + offset, -1).int()
+        # A partial block can leave fewer than k candidates. Move masked picks
+        # past the valid positions before sorting, then mark those slots unused.
+        width = index_score.size(-1)
+        top = index_score.topk(min(self.index_topk, width), dim=-1, sorted=False)
+        idxs = top.indices.masked_fill(top.values == -torch.inf, width).sort(dim=-1).values
+        return torch.where(idxs < width, idxs + offset, -1).int()
 
 
 def select_candidate_blocks(

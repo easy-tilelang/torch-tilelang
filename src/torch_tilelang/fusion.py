@@ -263,6 +263,11 @@ class SelectedRunner:
             raise
 
 
+def timing_is_unstable(samples):
+    """Use the same relative spread for pilot measurements and debug reports."""
+    return max(samples) - min(samples) > TIMING_TOLERANCE * statistics.median(samples)
+
+
 def _clear_win(samples, *, native=False):
     """End a pilot only if the same plan clearly beats every rival in every round."""
     if native:
@@ -271,7 +276,7 @@ def _clear_win(samples, *, native=False):
         winner = min(range(len(samples)), key=lambda i: samples[i][0])
     else:
         # Only a stable win by the cached schedule can bypass a fresh search.
-        if any(max(s) - min(s) > TIMING_TOLERANCE * statistics.median(s) for s in samples):
+        if any(timing_is_unstable(s) for s in samples):
             return False
         winner = len(samples) - 1
     return all(
@@ -328,10 +333,11 @@ def _validated_schedule(pool, runner, reference, args, *choices):
 class KernelComparison:
     """Resolve a validated first-stage candidate on the same trace as later trials."""
 
-    def __init__(self, selected, candidate=None, retry_reason=None):
+    def __init__(self, selected, candidate=None, retry_reason=None, *, fusion_failed=False):
         self.selected = selected
         self.candidate = candidate
         self.retry_reason = retry_reason
+        self.fusion_failed = fusion_failed
         self.alternatives = []
 
     def add_schedules(self, pool, reference, args):

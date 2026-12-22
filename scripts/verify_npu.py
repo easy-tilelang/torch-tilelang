@@ -94,8 +94,9 @@ def prepare_output(requested):
 
 def environment(output, physical_device):
     import torch
-    import torch_npu  # noqa: F401
+    import torch_npu
     import tilelang
+    import torch_tilelang
     from torch_tilelang import GraphConfig
     from torch_tilelang.compat.tilelang import resolve_graph_context
 
@@ -107,6 +108,8 @@ def environment(output, physical_device):
         "visible_devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
         "device_name": torch.npu.get_device_name(0), "device_properties": str(torch.npu.get_device_properties(0)),
         "versions": {}, "toolchain": {}, "native_libraries": {}, "backend_contexts": {},
+        "module_paths": {m.__name__: str(Path(m.__file__).resolve()) for m in (torch, torch_npu, tilelang, torch_tilelang)},
+        "uses_checkout": Path(torch_tilelang.__file__).resolve().parent == (ROOT / "src/torch_tilelang").resolve(),
         "environment": {key: os.environ.get(key) for key in (
             "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "TILELANG_DEFAULT_TARGET", "TILELANG_CACHE_DIR", "TILELANG_DISABLE_CACHE", "TMPDIR",
         )},

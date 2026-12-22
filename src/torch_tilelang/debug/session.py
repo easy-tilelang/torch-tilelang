@@ -270,6 +270,8 @@ def _performance_lines(run):
             us = row["median_us"]
             bar = "█" * round(32 * us / longest)
             yield f"  {name:<8}  {len(row['kernels']):2d} 次启动  {us:8.3f} µs  {bar}"
+        if warning := run.get("timing_warning"):
+            yield warning
         ratio = run["speedup"]
         yield f"相对 Eager 加速比 {ratio:.3f}×  |  内核耗时变化 {1 / ratio - 1:+.2%}"
 
@@ -385,6 +387,7 @@ class DebugSession:
 
     def benchmark(self, reference, runner, args):
         """Replay only the validated, pure partition when it covers the entire FX graph."""
+        from ..fusion import timing_is_unstable
         from ..runtime import NativeRunner
 
         trace = _current.get()
@@ -426,6 +429,12 @@ class DebugSession:
             timings=timings, warmup_calls=WARMUP_CALLS, calls_per_round=CALLS_PER_ROUND,
             speedup=timings["Eager"]["median_us"] / timings["TileLang"]["median_us"],
         )
+        varying = [
+            f"{backend} {min(samples) * 1000:.3f}–{max(samples) * 1000:.3f} µs"
+            for backend, row in timings.items() if timing_is_unstable(samples := row["samples_ms"])
+        ]
+        if varying:
+            trace.data["comparison"]["timing_warning"] = f"轮间耗时波动较大（{'，'.join(varying)}），建议在空闲设备上复测。"
 
     def _publish_comparison(self, trace, inputs):
         """Replace the graph summary on specialization, including failed or skipped plans."""

@@ -280,7 +280,9 @@ class _CompiledPartition(torch.nn.Module):
             else:
                 return KernelComparison(selected, candidate, full_failure)
         record("event", "initial fusion", runner=candidate, decision=selected.fusion_decision)
-        return KernelComparison(selected)
+        # A build failure here exhausted both full and targeted fusion.
+        # Validation can reject a broader group without ruling out its pairs.
+        return KernelComparison(selected, fusion_failed=candidate is None)
 
     def _new_plan(self, signature, args):
         prepare = self._prepare_dispatch if signature is None else self._prepare

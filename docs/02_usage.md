@@ -23,6 +23,8 @@
 
 索引必须能追溯到分区输入，允许经过保持元素顺序的形状变换。无法追溯时，或遇到分区外调用、多个分区、回退、选中原生 Torch、零内核计划或自定义分派时，报告会说明跳过原因。采集不可用或内核序列无法核对时，也会保留已生成的编译产物。
 
+整图实测时，若某个后端各轮平均耗时的最大值与最小值之差超过中位数的 2%，终端和报告会显示波动范围，建议在空闲设备上复测。提示保存在 `report.json` 的 `run.timing_warning`，不会删去样本或改变选优结果。
+
 点击「运行日志」可搜索编译事件、选优原因和计时摘要，文本保存在同目录的 `run.log`。`report.json` 的 `run.timings` 保存整图及逐次启动的样本，`device_summary` 汇总分区耗时，各分区的原始样本保存在 `versions[].device` 中。
 
 <a id="model-report"></a>
@@ -40,6 +42,8 @@ with model_report("推理") as metrics:
         output = compiled(*inputs)
     metrics["设备"] = str(inputs[0].device)
 ```
+
+写出报告时，`metrics` 的键和值统一转换为文本。建议只记录简短摘要。例如输出是单个浮点张量时，可在测速结束后记录 `metrics["最大值"] = str(output.max().item())`，避免把读取设备标量的同步开销算进推理时间。
 
 汇总页和同目录的 `run.json` 包含本次编译的图、分区数和应用写入 `metrics` 的信息。点击各图链接可查看分区、TIR 和设备源码。相同哈希的多次编译保留各自的详情。已缓存的图不会再次编译，作用域内没有新图时不生成新报告。运行中途抛出异常时，已捕获的图和异常信息仍会保存。
 
@@ -121,7 +125,7 @@ with torch.inference_mode():
     torch.testing.assert_close(actual, expected)
 ```
 
-再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请额外检查[两类已知数值差异](04_roadmap.md#known-limits)。
+再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请按[数值边界复验方法](04_roadmap.md#known-limits)检查预热后的结果。
 
 <a id="end-to-end"></a>
 
@@ -173,6 +177,8 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 ```
 
 **编译范围。** 视觉编码和预填充走 Eager。解码时，在主模型和草稿模型的每层注意力与前馈网络之前，编译 [`SublayerInput`](../examples/ascend/end_to_end/_deepseek_v41_flash/model.py) 的静态计算，涵盖混合系数投影、Sinkhorn 交替归一化、加权求和与 RMSNorm。量化、稀疏注意力、专家路由和 KV 更新仍由 PyTorch 执行。
+
+主模型的两级稀疏注意力先选候选块，再从块内选取当前可见的压缩位置。末块尚未填满时，可选位置可能少于请求的数量。空位用 `-1` 标记，不参与注意力计算。
 
 **如何验收。** 位置 0、13、14 的主模型 logits 形状均为 `(1, 128)`。启用编译后，两个模型实例从同一组权重和输入出发，各自更新缓存。脚本逐步核对主模型和草稿的 token、logits、草稿置信度，以及滑窗、压缩、索引和 Engram 的有效缓存。超出容差会报告出错的位置与字段。
 

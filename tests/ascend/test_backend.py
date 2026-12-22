@@ -472,15 +472,10 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, target, monke
     for values in (warmup, x):
         actual = compiled(values)
         expected = model(values)
-        for op, got, want in zip(("sum", "mean", "amax"), actual, expected, strict=True):
+        for got, want in zip(actual, expected, strict=True):
             got, want = got.cpu(), want.cpu()
             torch.testing.assert_close(got, want, equal_nan=True, atol=0, rtol=torch.finfo(dtype).eps * 2)
             zero = want == 0
-            if values is x and op != "amax":
-                # On an all-negative-zero row CANN may retain -0 for sum
-                # and mean; the existing FP32 accumulator starts at +0.
-                assert got[4].item() == 0
-                zero[4] = False
             assert torch.equal(got[zero].signbit(), want[zero].signbit())
 
     _assert_graph_kernels(reports, kernels, target, {"last_axis_sum", "last_axis_mean", "last_axis_max"})
@@ -537,7 +532,6 @@ def test_torch_compile_middle_axis_reductions(rows, columns, dim, keepdim, dtype
         boundary_bits = torch.tensor([1, -0x7FFFFFFF, 0x007FFFFF, 0x00800001], dtype=torch.int32)
         x[0, :, 3:7] = boundary_bits.view(torch.float32)
         x[1, :, 6], x[1, -1, 6] = 0, torch.finfo(dtype).tiny
-    all_negative_zero = ((x == 0) & x.signbit()).all(dim, keepdim=keepdim)
     x = x.to("npu")
     for op, actual, expected in zip(("sum", "mean", "amax"), compiled(x), model(x), strict=True):
         actual, expected = actual.cpu(), expected.cpu()
@@ -545,9 +539,6 @@ def test_torch_compile_middle_axis_reductions(rows, columns, dim, keepdim, dtype
         if dtype == torch.float32 and op == "mean":
             assert torch.equal(actual.reshape(2, columns)[0, 3:5].view(torch.int32), boundary_bits[:2])
         zeros = expected == 0
-        if op != "amax" and rows > 1:
-            # CANN's sum and mean may preserve -0 for an all-negative-zero column.
-            zeros &= ~(all_negative_zero & expected.signbit())
         assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit()), op
     if rows == 1:
         for result in first_outputs:

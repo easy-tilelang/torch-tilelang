@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from tvm import tirx
 
 from ...config import _ScheduleConfig
@@ -14,7 +16,7 @@ class UnsupportedScheduleError(ValueError):
     """The initial Ascend graph schedule families cannot lower this function."""
 
 
-def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:
+def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None, device=None) -> tirx.PrimFunc:
     """Try the next family only when a rule declines the input TIR.
 
     Injective matching raises ElementwiseScheduleError on a mismatch. The
@@ -68,10 +70,10 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None) ->
         try_schedule_getitem,
         try_schedule_reshape,
         try_schedule_softmax,
-        try_schedule_reduction,
+        partial(try_schedule_reduction, device=device),
         try_schedule_gemm,
         try_schedule_reduction_epilogue,
-        try_schedule_reduction_prologue,
+        partial(try_schedule_reduction_prologue, device=device),
     ):
         scheduled = schedule(func, config)
         if scheduled is not None:

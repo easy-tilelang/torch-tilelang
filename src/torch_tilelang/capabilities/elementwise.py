@@ -18,6 +18,8 @@ def require_positional_operands(node, name):
 def arithmetic(call: Call):
     node = call.node
     if call.name in ("add", "sub", "subtract"):
+        # A separate multiply can introduce rounding or overflow that Torch's
+        # scaled add/sub does not have.
         alpha = node.args[2] if len(node.args) > 2 else node.kwargs.get("alpha", 1)
         if type(alpha) not in (int, float) or alpha != 1:
             return "Graph add/sub currently requires alpha=1"

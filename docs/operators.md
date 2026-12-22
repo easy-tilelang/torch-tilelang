@@ -26,7 +26,7 @@
 | `F.silu(x)`、`aten.silu.default` | 非原位调用，内核用 FP32 计算并转回输入类型 | `F.silu(x, inplace=True)`、`aten.silu.out` |
 | `F.gelu(x)`、`nn.GELU()`、`aten.gelu.default` | `approximate="none"`。分区时能确认输入为 BF16，至少一维且最多 2³¹−1 个元素。用 FP32 计算后写回 BF16 | FP16、FP32、`approximate="tanh"` 或无法确认输入规格 |
 
-四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 遇到极小正数时，请核对[次正规数的结果差异](04_roadmap.md#known-limits)。
+四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 遇到极小正数时，请核对[次正规数所需的工具链修复](01_install.md#toolchain)。
 
 [参数约束](../src/torch_tilelang/capabilities/elementwise.py) · [逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) · [调度测试](../tests/ascend/test_schedule.py) · [GELU 测试](../tests/ascend/test_gelu_backend.py)
 
@@ -81,7 +81,9 @@ def step(cache, overlapping):
 | 三维 `[B,M,N]` | 上述四种运算还支持中间轴 `1` 或 `-2` | 带索引输出的 `x.max(dim=1)` |
 | 四维及以上 | 还支持倒数第二轴的浮点求和 | `x.mean(-2)`、`x.sum(-1, dtype=torch.int32)` |
 
-**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。M 为 1 时，`sum` 和 `mean` 会写入独立输出并保留负零。M 大于 1 时请复验[全负零列的符号](04_roadmap.md#known-limits)。
+**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。
+
+**零的符号**　末轴和中间轴的单元素 `sum`、`mean` 直接写入独立输出，保留负零。多元素归约中，原生实现是否引入正零与完整形状和类型有关。构建设备内核时，[归约调度](../src/torch_tilelang/schedules/ascend/sum_zero.py)用同规格的全负零张量检查 PyTorch 的行为，缓存设备、形状、轴、保留维度选项、运算和类型对应的结果。首次检查需要临时设备内存和一次主机同步。需要保留符号时，并行归约在同一个内核内识别全负零的行或列。混合正负零和非零数相消仍按原来的顺序累加。[复验方法](04_roadmap.md#known-limits)
 
 **单内核 Softmax**　对三维输入沿末轴计算且输入输出类型相同时，以下末轴长度可使用[专用调度](../src/torch_tilelang/schedules/ascend/softmax.py)。BF16 支持 128，FP32 支持 128、256、512 和 1024。最大值、指数、总和及归一化均用 FP32 计算。其他受支持的形状或类型走分解计算。
 
@@ -155,7 +157,9 @@ def step(cache, overlapping):
 
 缺少中间规格时，后端可在图副本上[推导类型、形状和布局](../src/torch_tilelang/capabilities/inference.py)，保留调用方的 FX 元数据。例如 `t[:, i.to(torch.int64) + 1, j]` 中，整数转换和加法由 PyTorch 执行，后面的成对索引仍可编译。[推导范围与限制](03_compilation.md#planning-facts)
 
-独立调用 `fx_to_relax` 能生成的离线中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
+独立调用 `fx_to_relax` 只使用明确登记的转换。未支持的调用（如 `torch.rsub` 和 `torch.baddbmm`）会抛出 `UnsupportedGraphError`，不会隐式交给同名的 TVM 转换器。冻结的 `nn.Linear` 子模块与函数式 `linear` 共用转换逻辑，FP16 输入先用 FP32 累加并加偏置，再转回 FP16。冻结参数仅接受 FP16 和 FP32，其他支持的类型请作为图输入传入。
+
+离线中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
 
 <a id="add-operator"></a>
 
@@ -166,7 +170,7 @@ def step(cache, overlapping):
 3. **检查调度是否适用。** 新逐元素指令先核对 [`_SCALAR_INTRINSICS` 和 `_validate_scalar`](../src/torch_tilelang/schedules/ascend/elementwise.py)，归约与矩阵乘后处理看 [`try_schedule_reduction` 和 `try_schedule_gemm`](../src/torch_tilelang/schedules/ascend/operators.py)。引入新调度族时再到 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py) 登记。沿用 `call_tir` 张量接口可复用执行器。
 4. **验证支持边界并更新[算子支持表](#operators)。** 对新算子分别验证允许编译的调用、保留给 PyTorch 的调用和导入时才触发的回退。
 
-以三维中间轴归约为例，前端把 `dim` 传给 Relax，准入规则按输入秩检查轴，调度器从 `x[b,m,n]` 的下标识别归约变量。即使 M 和 N 相等，也要用不对称数据验证沿 M 和沿 N 的结果。
+以三维中间轴归约为例，准入规则按输入秩检查轴，前端将单轴求和、均值的原始类型保留在归约块上，调度器从 `x[b,m,n]` 的下标识别归约变量。即使 M 和 N 相等，也要用不对称数据验证沿 M 和沿 N 的结果。
 
 <a id="verification"></a>
 

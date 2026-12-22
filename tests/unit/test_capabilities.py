@@ -39,6 +39,26 @@ def test_direct_import_rejects_mixed_concat_before_relax():
         fx_to_relax(gm, (torch.ones(2, 3), torch.ones(2, 4, dtype=torch.float16)))
 
 
+@pytest.mark.parametrize("fn,operator", [
+    (lambda x, y: torch.rsub(x, y, alpha=2), "rsub"),
+    (lambda x, y: torch.baddbmm(x, y, y, alpha=0), "baddbmm"),
+    (lambda x, y: x.baddbmm(y, y, alpha=0), "baddbmm"),
+    (lambda x, y: x.type(y.dtype), "type"),
+])
+def test_direct_import_declines_unverified_converters(fn, operator):
+    gm = torch.fx.symbolic_trace(fn)
+    # The generic lowerings lose alpha, skip broadcasting or copy a no-op cast.
+    with pytest.raises(UnsupportedGraphError, match=f"unsupported FX operator {operator}"):
+        fx_to_relax(gm, (torch.ones(3), torch.ones(2, 3, 3)))
+
+
+@pytest.mark.parametrize("fn", [lambda x: x / 2, lambda x: x * 0.5, lambda x: x @ x], ids=["div", "mul", "matmul"])
+def test_direct_import_rejects_integer_math_without_torch_precision(fn):
+    x = torch.tensor([[2**24 + 1, 1], [0, 1]])
+    with pytest.raises(UnsupportedGraphError, match="floating point"):
+        fx_to_relax(torch.fx.symbolic_trace(fn), (x,))
+
+
 def test_partition_import_rechecks_biased_projection_of_intermediate():
     gm = torch.fx.symbolic_trace(lambda x, w, b: torch.nn.functional.linear(x.relu(), w, b))
     with pytest.raises(UnsupportedGraphError, match="bias"):

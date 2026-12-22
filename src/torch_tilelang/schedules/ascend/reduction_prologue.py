@@ -7,6 +7,7 @@ from tilelang.ascend import language as T
 from tvm import tirx
 
 from .elementwise import preserve_product_rounding
+from .sum_zero import differs_from_negative_zero, preserve_negative_zero, restore_sum
 from .operators import _column_sum, _equal, _finish, _nodes, _prepare, _settings, _shape, _short_middle_axis
 
 
@@ -69,7 +70,7 @@ def _matches_sum(block, buffers, extent, make_term):
     )
 
 
-def _broadcast_weighted_sum(func, block, config):
+def _broadcast_weighted_sum(func, block, config, device):
     """Match a penultimate sum with one broadcast weight per input row."""
     first, second, output = [func.buffer_map[p] for p in func.params]
     values, weights = (second, first) if _shape(first)[-1:] == (1,) else (first, second)
@@ -93,12 +94,12 @@ def _broadcast_weighted_sum(func, block, config):
             return term(*indices[:len(batch)], indices[-1], indices[-2])
 
         if _matches_sum(block, [values, weights, output], extent, expression):
-            kernel = _column_sum(func, config, shape, term, lambda x: x)
+            kernel = _column_sum(func, config, shape, term, lambda x: x, block=block, device=device)
             return _finish(preserve_product_rounding(kernel, block.body.value), func, "fused_middle_axis_weighted_sum")
     return None
 
 
-def try_schedule_reduction_prologue(func, config=None):
+def try_schedule_reduction_prologue(func, config=None, *, device=None):
     """Recognize a single fully inlined, zero-initialized FP32 weighted sum."""
     if len(func.params) not in (3, 4, 5) or any(param not in func.buffer_map for param in func.params):
         return None
@@ -112,7 +113,7 @@ def try_schedule_reduction_prologue(func, config=None):
     if len(blocks) != 1:
         return None
     if len(func.params) == 3:
-        return _broadcast_weighted_sum(normalized, reduction, config)
+        return _broadcast_weighted_sum(normalized, reduction, config, device)
     if len(output.shape) != 3:
         return None
     buffers = _prologue_buffers(normalized, reduction)
@@ -130,7 +131,9 @@ def try_schedule_reduction_prologue(func, config=None):
     chunk_size = min(extent, 16384)
     chunks = (extent + chunk_size - 1) // chunk_size
     col_dtype = "uint32" if chunks * chunk_size >= 2**31 else "int32"
-    singleton_middle = rule == "fused_middle_axis_weighted_sum" and extent == 1
+    middle_axis = rule == "fused_middle_axis_weighted_sum"
+    source_shape = _shape(buffers[-2])
+    signed_sum = extent > 1 and preserve_negative_zero(reduction, device, source_shape, 1 if middle_axis else 3, middle_axis)
 
     def contribution(row, column):
         batch = row // (output_shape[1] * output_shape[2])
@@ -146,14 +149,17 @@ def try_schedule_reduction_prologue(func, config=None):
                 row = T.Cast(row_dtype, tile) * cores + bx
                 if row < rows:
                     with T.SimtVF(threads=threads):
-                        if singleton_middle:
-                            # Match the existing middle-axis singleton sum,
-                            # which copies the value including its sign of zero.
+                        if extent == 1:
+                            # A singleton copies the product including its sign of zero.
                             for i in T.Parallel(1):
                                 y[row] = contribution(row, i)
                         else:
                             partial = T.alloc_reducer((1,), "float32", op="sum")
                             result = T.alloc_fragment((1,), "float32")
+                            if signed_sum:
+                                classes = T.alloc_reducer((1,), "float32", op="max")
+                                other = T.alloc_fragment((1,), "float32")
+                                T.reducer_init(classes)
                             if chunks > 1:
                                 for i in T.Parallel(1):
                                     result[i] = T.float32(0)
@@ -165,10 +171,18 @@ def try_schedule_reduction_prologue(func, config=None):
                                 for lane in T.Parallel(chunk_size):
                                     col = T.Cast(col_dtype, chunk) * chunk_size + lane
                                     if col < extent:
-                                        T.reducer_update(partial[0], contribution(row, col))
+                                        value = contribution(row, col)
+                                        T.reducer_update(partial[0], value)
+                                        if signed_sum:
+                                            T.reducer_update(classes[0], differs_from_negative_zero(value))
                                 T.finalize_reducer(partial, result)
+                            if signed_sum:
+                                T.finalize_reducer(classes, other)
                             for i in T.Parallel(1):
-                                y[row] = result[i]
+                                if signed_sum:
+                                    y[row] = restore_sum(result[i], other[i])
+                                else:
+                                    y[row] = result[i]
 
     # Expressions generated by make_term read the original input buffers.
     # Keep those handles in their original call_tir positions.

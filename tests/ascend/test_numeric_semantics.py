@@ -50,6 +50,24 @@ def test_fused_fp32_product_rounds_before_addition(fn, offset, target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
+@pytest.mark.parametrize("fused", [False, True], ids=["sqrt", "divide-by-sqrt"])
+def test_fp32_sqrt_subnormal_after_warmup(target, fused):
+    # Construct the subnormal on CPU so device-side initialization cannot flush it.
+    x = torch.full((7, 65), 1e-40, dtype=torch.float32).npu()
+    inputs = (x, torch.ones_like(x)) if fused else (x,)
+    gm = torch.fx.symbolic_trace((lambda x, y: y / torch.sqrt(x)) if fused else (lambda x: torch.sqrt(x)))
+    warm = tuple(torch.ones_like(value) for value in inputs)
+    mod = fx_to_relax(gm, warm)
+    runner = build_runner(make_fusion_candidate(mod) if fused else mod, GraphConfig(target=target))
+    assert runner.kernel_count == 1
+    validate_runner(runner, gm, warm)
+    expected, actual = gm(*inputs).cpu(), runner(*inputs).cpu()
+    assert torch.isfinite(expected).all() and (expected > 0).all()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=1e-6)
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_zero_dimensional_tensor_keeps_eager_rounding(target, dtype):
     def model(x, scale):
@@ -120,3 +138,30 @@ def test_fused_gemm_relu_keeps_its_scalar_predicate(target):
     kernel, = runner.kernels.values()
     assert kernel.prim_func.attrs["tl.graph_schedule"] == "gemm_epilogue"
     _assert_exact_values(runner(*inputs), model(*inputs))
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("shape,axis", [((3, 1), -1), ((3, 128), -1), ((3, 16384), -1), ((2, 9, 3), 1)])
+def test_sum_zero_sign_after_warmup(target, shape, axis):
+    def model(x):
+        total = x.sum(axis)
+        return total, 1.0 / total, x.mean(axis, keepdim=True)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    x = torch.full(shape, -0.0, dtype=torch.float32)
+    # Leave one all-negative-zero slice, mix both zero signs in another,
+    # and distinguish cancellation from negative zero in the last slice.
+    first = x.select(axis, 0)
+    first[..., 0] = 0.0
+    if shape[axis] > 1:
+        first[..., 1], x.select(axis, -1)[..., 1] = 1.0, -1.0
+    x = x.npu()
+    for value in (torch.ones_like(x), x):
+        for actual, expected in zip(compiled(value), model(value), strict=True):
+            _assert_exact_values(actual.cpu(), expected.cpu())
+    report, = reports
+    assert not report.native_nodes and report.partitions
+    assert all(part.compiled_calls == 2 and not part.fallback_calls for part in report.partitions)

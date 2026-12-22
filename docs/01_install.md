@@ -10,7 +10,7 @@
 
 - Python 3.10 或更高版本，以及相互匹配的 PyTorch 和 `torch_npu`。
 - 可用的昇腾 NPU 和配套 CANN 工具链。默认的 AscendC 目标需要 `bisheng`。
-- 启用 `USE_ASCEND=ON` 构建的 TileLang 及其配套的 TVM。使用 PTO 或运行全量测试前，请先按[工具链检查](#toolchain)确认 TileLang 包含所需的 PTO 修复。
+- 启用 `USE_ASCEND=ON` 构建的 TileLang 及其配套的 TVM。涉及 FP32 平方根、使用 PTO 或运行全量测试前，请核对[工具链要求](#toolchain)。
 
 在包含 `pyproject.toml` 的仓库根目录执行安装命令。`--no-deps` 可避免 pip 替换已配置好的 PyTorch 和 TileLang，`-e` 让源码修改直接生效。
 
@@ -94,6 +94,10 @@ PY
 
 `NPU`、`Ascend target`、`tl.TargetIsAscend` 和[所选目标需要的代码生成函数](03_compilation.md#compile-targets)应为 `True`。若设备不可见，请检查 `ASCEND_RT_VISIBLE_DEVICES` 和 CANN 环境。若目标或函数缺失，请核对 TileLang 的加载路径及构建选项。
 
+**FP32 平方根**　 AscendC 和 PTO 的 SIMT 内核都需要 [TileLang #5379](https://github.com/tile-ai/tilelang/pull/5379) 或等效修复，且需要关闭 fast math，才能保留正次正规数。缺少修复时，预热后换用极小正数，`sqrt(x)` 可能返回零，`y / sqrt(x)` 可能变成无穷。后端不会根据依赖版本自动回退。这项修复的范围不包括 `rsqrt`。
+
+在 Ascend950DT_9574、CANN 9.3.0、Python 3.12.3、PyTorch 2.10.0+cpu、`torch_npu` 2.10.0 和 TileLang [`ca93283e`](https://github.com/tile-ai/tilelang/commit/ca93283eee1671c65cc47d081bf7720b540c36d0) 源码构建上，两种目标均通过了下方的[平方根与归约数值测试](#verification)。该提交单独使用时仍有下表的矩形 GEMM 问题。
+
 要通过 [PTO 目标](02_usage.md#options)的完整验收，**TileLang 需要包含 [PR #4408](https://github.com/tile-ai/tilelang/pull/4408) 中的两项修复或等效实现**。默认 AscendC 目标不受这两个问题影响。
 
 | 上游问题 | 受影响的计算 | 缺少修复时的表现 |
@@ -101,7 +105,7 @@ PY
 | [#4013](https://github.com/tile-ai/tilelang/issues/4013) | GEMM 将列数大于行数的分块从 L0C 搬到 UB，例如 32 行、64 列 | 生成 PTO 源码时按列数检查源步长，误报 `source stride must be at least n_size` |
 | [#4014](https://github.com/tile-ai/tilelang/issues/4014) | 嵌套 `Select` 的条件可在编译期求值，例如部分 FP16、BF16 计算中的 `isnan(0.0)` | PTODSL 编译时，`pto.select` 收到 Python 布尔值，无法作为 IR 的 `i1` 条件使用 |
 
-若当前 TileLang 源码缺少这些修复，请先合入该 PR，再以 `USE_ASCEND=ON` 重新构建 TileLang。修复同时涉及 C++ 代码生成器和 Python 模块，请确认两者来自同一份源码，并用[开发验证命令](#verification)检查修复是否生效。
+在上述环境中，将 [#4408 的实现改动](https://github.com/tile-ai/tilelang/compare/3f01780f093cc5f6691d106da287a0eeb8e51ad3...abaa21cb134c4587d50e15985dcdf5ce176902dd) 应用到 `ca93283e` 并重新构建后，矩形 GEMM 源码生成和 PTO 条件表达式真机测试均通过。修复同时涉及 C++ 代码生成器和 Python 模块。请用 `USE_ASCEND=ON` 构建，确认两者来自同一份源码，并按[开发验证命令](#verification)复验。
 
 另需确认 `ptoas` 可用，且 TileLang 能加载配套的 PTODSL 模块。
 
@@ -141,6 +145,8 @@ python -m pip install --no-deps "$wheel_dir"/torch_tilelang-*.whl
 
 从仓库根目录运行。测试依赖需单独安装。部分单元测试和源码生成测试需要启用 Ascend 的 TileLang。检查 pytest 的收集数、通过数和跳过原因。
 
+示例验收默认用 `npu-smi` 选择健康、空闲的卡。如果环境中没有该工具，且已分配物理卡，可用 `python scripts/verify_npu.py --stage examples --physical-device 0`，将 0 换成实际分配的物理卡号。若已设置 `ASCEND_RT_VISIBLE_DEVICES`，卡号须在其中。示例包含 [Draft 整网测速](02_usage.md#draft)，需要 MSPTI。
+
 ```bash
 python -m pip install 'pytest>=8' ruff
 
@@ -157,7 +163,13 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/operators/quickstart.py
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
 ```
 
-直接运行 `python -m pytest tests` 会包含 PTO 用例。可先用以下命令分别验证[工具链检查](#toolchain)中列出的两项修复。第二条命令禁用 TileLang 编译缓存，确保重新编译内核。若真机用例被跳过，仍需在可用的 NPU 上验证第二项修复。
+下列命令在两种目标上检查[数值边界](04_roadmap.md#known-limits)，需要可用的 NPU。
+
+```bash
+python -m pytest -q tests/ascend/test_numeric_semantics.py -k 'sqrt_subnormal or sum_zero_sign'
+```
+
+直接运行 `python -m pytest tests` 会包含 PTO 用例。可先用以下命令分别验证 [#4408 的两项修复](#toolchain)。第二条命令禁用 TileLang 编译缓存，确保重新编译内核。若真机用例被跳过，仍需在可用的 NPU 上验证第二项修复。
 
 ```bash
 # 检查矩形 GEMM 源码生成，无需执行 NPU 内核
@@ -172,6 +184,8 @@ TILELANG_DISABLE_CACHE=1 python -m pytest -q -m pto \
 `python scripts/verify_npu.py --stage regression` 运行 AscendC 回归。改为 `--stage all` 会一并运行示例、[长时间稳定性测试](../scripts/npu_soak.py)和[分块与融合基准](benchmarks.md#schedules)。只跑基准可选 `--stage benchmarks` 或 `--stage pto-benchmarks`，需要 `npu-smi` 确认设备状态。完整的 PTO 独立验收使用 `python scripts/verify_npu.py --stage pto`，因为 `--stage all --include-pto` 的总退出码只反映 AscendC 结果。请在普通 Python 模式下运行，避免 `-O` 移除断言。
 
 [验收脚本](../scripts/verify_npu.py)的 `--physical-device` 使用物理卡号。省略卡号时，脚本会在可见范围内选择健康的空闲卡。
+
+验收目录的 `environment.json` 里，`module_paths` 记录实际导入的 Python 模块路径，`uses_checkout` 表示 `torch_tilelang` 是否直接来自本仓的 `src`。验证安装包时请核对它指向预期环境的 `site-packages`。
 
 从仓库根目录运行时，调试报告和验收结果都保存在 Git 忽略的 `torch_tilelang_debug/` 下。单图调试报告放在 `graph-*` 目录，[整网报告](02_usage.md#model-report)放在 `run-*` 目录，每次验收默认新建一个 `npu-*` 目录。终端会打印验收目录的完整路径，可在其中查看汇总报告 `report.json`、环境信息 `environment.json` 和运行日志。需要指定验收目录时，可用 `--output torch_tilelang_debug/my-run`，也可以指定仓库外的目录。
 

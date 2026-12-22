@@ -14,7 +14,7 @@ from tvm import relax, te, tirx, topi
 from tvm.relax.frontend.torch.fx_translator import TorchFXImporter
 
 from .capabilities.concat import cat_args, concat_reason
-from .capabilities.elementwise import require_positional_operands
+from .capabilities.elementwise import BINARY, POSITIONAL_UNARY
 from .capabilities.registry import MODULES, require_supported
 from .capabilities.views import supported_cast_args
 from .debug import record
@@ -22,7 +22,7 @@ from .config import _ScheduleConfig
 from .errors import UnsupportedGraphError
 from .fx_embedding_bag import ATEN_BAGS, BAG_NAMES, BAG_SUM_TARGETS, EmbeddingBagSpec, materialize_embedding_bag_outputs
 from .fx_ops import (
-    CAST_METHODS, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
+    CAST_METHODS, FUNCTION_NAMES, AddmmSpec, accepts_offset_input, accepts_transpose_input, addmm_partition_reason, bmm_nt, bmm_read_operands,
     autocast_dtype, example_value, function_name, gelu_input, gelu_input_reason, gemm_precision_reason, gemm_shape_reason, paired_index_args,
     check_fp32_matmul, has_global_forward_hooks, has_known_dense_result, is_matrix_op,
     is_plain_module, is_plain_tensor, matmul_args,
@@ -42,6 +42,7 @@ from .ops import normalization
 from .ops.embedding_bag import embedding_bag, grouped_embedding_bag
 from .ops.indexing import gather, indexed_dot, validate_pair
 from .ops.matching import FLOAT_DTYPES as FLOAT_DTYPE_NAMES
+from .ops.reduction import emit_sum
 from .softmax import SOFTMAX_ATTR, softmax_last_axis, supports_softmax_last_axis
 
 
@@ -142,13 +143,17 @@ class _AscendFXImporter(TorchFXImporter):
         self.requires_fp32_matmul = False
 
     def check_calls(self, *, for_partition):
-        # Wrap inherited converters too. ATen aliases below reuse these entries.
+        # The positional elementwise rules also guard Torch promotions and
+        # scalar options offline. Other families have device-only restrictions
+        # such as the rank-two limit on matmul.
+        positional = BINARY | POSITIONAL_UNARY
+
         def checked(key, convert):
+            if not for_partition and MODULES.get(key, key) not in positional:
+                return convert
+
             def lower(node):
-                if for_partition:
-                    require_supported(node, self.named_modules, self.env)
-                else:
-                    require_positional_operands(node, MODULES.get(key, key))
+                require_supported(node, self.named_modules, self.env)
                 return convert(node)
             return lower
 
@@ -189,13 +194,20 @@ class _AscendFXImporter(TorchFXImporter):
         return constraint
 
     def create_convert_map(self):
-        mapping = super().create_convert_map()
+        # A matching TVM converter name does not guarantee Torch's argument,
+        # dtype or alias semantics. Only inherit known operators, even offline.
+        standalone = {"neg", "getattr", torch.nn.Identity, torch.nn.Sigmoid}
+        mapping = {
+            key: convert for key, convert in super().create_convert_map().items()
+            if key in FUNCTION_NAMES or key in MODULES or key in standalone
+        }
         mapping.update(
             {
                 "matmul": self._matmul,
                 "mm": self._matmul,
                 "bmm": self._matmul,
                 "bmm_nt": self._bmm_nt,
+                torch.nn.Linear: self._linear,
                 "paired_index": self._getitem,
                 "sum": self._sum,
                 "mean": self._mean,
@@ -441,7 +453,16 @@ class _AscendFXImporter(TorchFXImporter):
     def _linear(self, node):
         # Keep live weights in Torch's [N, K] layout. The Ascend GEMM schedule
         # recognizes W[j, k] and can add a row bias in the same kernel.
-        x, weight, bias = (self.env[arg] if arg is not None else None for arg in linear_args(node))
+        if node.op == "call_module":
+            module = self.named_modules[node.target]
+            x = self._tensor_input(node)
+            weight = self.params[module.weight]
+            bias = self.params[module.bias] if module.bias is not None else None
+        else:
+            x, weight, bias = (self.env[arg] if arg is not None else None for arg in linear_args(node))
+        dtype = x.struct_info.dtype
+        if dtype not in FLOAT_DTYPE_NAMES or any(v.struct_info.dtype != dtype for v in (weight, bias) if v is not None):
+            raise UnsupportedGraphError("linear requires matching floating point operand dtypes")
         leading = ()
         if x.struct_info.ndim >= 3 and bias is None:
             reason = batched_linear_reason(x.struct_info, weight.struct_info)
@@ -501,8 +522,8 @@ class _AscendFXImporter(TorchFXImporter):
             reason = gemm_shape_reason(lhs_shape, rhs_shape, batched=batched)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
-        if batched and output_dtype not in FLOAT_DTYPE_NAMES:
-            raise UnsupportedGraphError("bmm requires matching fp16/bf16/fp32 matrices")
+        if output_dtype not in FLOAT_DTYPE_NAMES:
+            raise UnsupportedGraphError(f"{name} requires floating point operands")
         if matmul_uses_multiply(name, lhs_shape, rhs_shape, output_dtype):
             # Ascend bmm and 2-D FP16 mm preserve the sign of a one-term
             # product. Initializing a Cube accumulator to zero can lose -0.
@@ -520,10 +541,21 @@ class _AscendFXImporter(TorchFXImporter):
         output_dtype = self._convert_data_type(args.dtype or value.struct_info.dtype)
         if output_dtype not in FLOAT_DTYPE_NAMES:
             raise UnsupportedGraphError("Ascend graph reductions support floating point dtypes only")
+        input_dtype = value.struct_info.dtype
         if cast_input:
             value = self._cast_value(value, output_dtype)
         value = self._cast_value(value, "float32")
-        value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
+        rank = value.struct_info.ndim
+        axis = args.dim
+        if axis is None and rank == 1:
+            axis = 0
+        if cast_input and isinstance(axis, int) and -rank <= axis < rank:
+            value = emit_sum(
+                self.block_builder, value, axis % rank, args.keepdim, mean=op is relax.op.mean,
+                input_dtype=input_dtype, output_dtype=output_dtype,
+            )
+        else:
+            value = self.block_builder.emit(op(value, axis=args.dim, keepdims=args.keepdim))
         return self._cast_value(value, output_dtype)
 
     def _sum(self, node):
@@ -583,10 +615,10 @@ class _AscendFXImporter(TorchFXImporter):
         return self._cast_value(value, dtype)
 
     def _add(self, node):
-        return self._add_sub(node, relax.op.add)
+        return self._binary_arithmetic(node, relax.op.add)
 
     def _sub(self, node):
-        return self._add_sub(node, relax.op.subtract)
+        return self._binary_arithmetic(node, relax.op.subtract)
 
     def _mul(self, node):
         return self._binary_arithmetic(node, relax.op.multiply)
@@ -598,10 +630,6 @@ class _AscendFXImporter(TorchFXImporter):
             if result is not None:
                 record("merge", result, *(n for step in group for n in (step.total, step.offset, step.result)))
                 return result
-        args = self.retrieve_args(node)
-        rounding_mode = args[2] if len(args) > 2 else node.kwargs.get("rounding_mode")
-        if rounding_mode is not None:
-            return super()._div(node)
         return self._binary_arithmetic(node, relax.op.divide)
 
     def _binary_arithmetic(self, node, op):
@@ -641,20 +669,8 @@ class _AscendFXImporter(TorchFXImporter):
         return self._cast_value(self.block_builder.emit(op(lhs, rhs)), dtype)
 
     def _square_power(self, node):
-        args = self.retrieve_args(node)
-        if len(args) != 2 or not isinstance(args[1], int | float) or args[1] != 2:
-            raise UnsupportedGraphError("Ascend graph pow currently supports only the constant exponent 2")
-        return self.block_builder.emit(relax.op.multiply(args[0], args[0]))
-
-    def _add_sub(self, node, op):
-        args = self.retrieve_args(node)
-        alpha = args[2] if len(args) > 2 else node.kwargs.get("alpha", 1)
-        if not isinstance(alpha, int | float) or alpha != 1:
-            # Splitting a scaled add into multiply followed by add introduces
-            # an intermediate rounding/overflow that Torch's opmath need not
-            # have. Keep this atomic operation in Torch until scheduled as one.
-            raise UnsupportedGraphError("Graph add/sub currently requires alpha=1")
-        return self._binary_arithmetic(node, op)
+        x = self.env[node.args[0]]
+        return self.block_builder.emit(relax.op.multiply(x, x))
 
 
 def _transposed_outputs(gm, inputs, imported, views, *, npu):
@@ -813,7 +829,7 @@ def _import_fx(
             raise UnsupportedGraphError(reason)
         if node.op == "call_module":
             module = gm.get_submodule(node.target)
-            if type(module) not in importer.convert_map or not is_plain_module(module):
+            if not is_plain_module(module):
                 raise UnsupportedGraphError(f"Graph conversion requires the standard {type(module).__name__} forward")
             if getattr(module, "inplace", False) is not False:
                 raise UnsupportedGraphError("Graph conversion requires out-of-place modules")
@@ -826,22 +842,29 @@ def _import_fx(
             if type(module) is torch.nn.RMSNorm and module.weight is not None:
                 # The Dynamo/backend path lifts this weight before conversion.
                 raise UnsupportedGraphError("RMSNorm module weights must be passed as graph inputs before conversion")
-        if node.op == "call_method":
+            key = type(module)
+        elif node.op == "call_method":
+            key = node.target
             reason = tensor_effect_reason(node)
             if reason is None and node.target == "addmm":
                 reason = addmm_partition_reason(node, inputs)
             if reason is not None:
                 raise UnsupportedGraphError(reason)
-        if node.op != "call_function":
+        elif node.op == "call_function":
+            key = function_name(node.target)
+            reason = native_function_reason(node, inputs if key in BAG_NAMES or key == "addmm" else None)
+            if reason is not None:
+                raise UnsupportedGraphError(f"Cannot convert {node.target}: {reason}")
+        else:
             continue
-        target = node.target
-        base = function_name(target)
-        reason = native_function_reason(node, inputs if base in BAG_NAMES or base == "addmm" else None)
-        if reason is not None:
-            raise UnsupportedGraphError(f"Cannot convert {target}: {reason}")
-        if isinstance(target, torch._ops.OpOverload):
-            converter = importer.convert_map[base]
-            custom_map[target.__name__] = lambda current, _importer, convert=converter: convert(current)
+        if key not in importer.convert_map:
+            raise UnsupportedGraphError(f"Cannot convert {node.name}: unsupported FX operator {key}")
+        if isinstance(node.target, torch._ops.OpOverload):
+            converter = importer.convert_map[key]
+            custom_map[node.target.__name__] = lambda current, _importer, convert=converter: convert(current)
+    for name, parameter in gm.named_parameters():
+        if parameter.dtype not in (torch.float16, torch.float32):
+            raise UnsupportedGraphError(f"Pass {name} as a graph input. Frozen parameters require float16 or float32")
     if fuse_normalization:
         importer.normalizations = normalization.ChainMatcher()
     mod = importer.from_fx(
