@@ -954,7 +954,7 @@
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 497,
+    "start": 494,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -971,7 +971,7 @@
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 357,
+    "start": 359,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -998,7 +998,7 @@
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "import_partition",
-    "start": 765,
+    "start": 781,
     "lines": [
       "def import_partition(gm, example_inputs, **options):",
       "    \"\"\"Import a baseline or rewrite with the Ascend scheduling contract enabled.\"\"\"",
@@ -1008,7 +1008,7 @@
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 440,
+    "start": 443,
     "lines": [
       "            def launch(values, device):",
       "                if local_guards:",
@@ -1029,7 +1029,7 @@
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 610,
+    "start": 613,
     "lines": [
       "        with context:",
       "            _record_input_stream(args, device)",
@@ -1045,7 +1045,7 @@
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 621,
+    "start": 624,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1112,7 +1112,7 @@
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "KernelComparison.measure",
-    "start": 371,
+    "start": 377,
     "lines": [
       "    def measure(self, trials, args, measure):",
       "        runners = [self.selected.runner]",
@@ -1207,7 +1207,7 @@
   "schedule": {
     "file": "../src/torch_tilelang/schedules/ascend/schedule.py",
     "symbol": "schedule_primfunc",
-    "start": 65,
+    "start": 67,
     "lines": [
       "    for schedule in (",
       "        try_schedule_concat,",
@@ -1215,10 +1215,10 @@
       "        try_schedule_getitem,",
       "        try_schedule_reshape,",
       "        try_schedule_softmax,",
-      "        try_schedule_reduction,",
+      "        partial(try_schedule_reduction, device=device),",
       "        try_schedule_gemm,",
       "        try_schedule_reduction_epilogue,",
-      "        try_schedule_reduction_prologue,",
+      "        partial(try_schedule_reduction_prologue, device=device),",
       "    ):",
       "        scheduled = schedule(func, config)",
       "        if scheduled is not None:",
@@ -1260,7 +1260,7 @@
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 401,
+    "start": 416,
     "lines": [
       "    outer = math.prod(source_shape[:axis])",
       "    inner = math.prod(source_shape[axis + 1:])",
