@@ -115,7 +115,7 @@ def generate(model, prompt, options=None):
 
 @torch.inference_mode()
 def run(device, args):
-    with _common.model_report(args, "图文生成") as metrics:
+    with _common.model_report(args, "图文生成") as metrics, _common.tuning_scope(args.backend):
         metrics["设备"] = f"{torch.npu.get_device_name(device)} ({device})"
         run_generation(device, args, metrics)
 

@@ -71,6 +71,15 @@ def compile_options(args):
     return dict(backend=backend, fullgraph=True, dynamic=False, options=options)
 
 
+def tuning_scope(backend):
+    """同一轮推理按需复用选优采集器，在独立测速前退出。"""
+    if backend == "tilelang":
+        from torch_tilelang import tuning_session
+
+        return tuning_session()
+    return nullcontext()
+
+
 def model_report(args, title):
     """多图推理只生成一个整网入口，其他运行方式无需加载编译后端。"""
     if args.backend == "tilelang" and args.debug:
@@ -87,19 +96,20 @@ def run_inference(model, batches, args, evaluate, *, atol):
     compiled = torch.compile(model, **options) if options else None
     outputs, references = [], []
     max_error = 0.0
-    for batch, inputs in enumerate(batches, 1):
-        expected = model(*inputs).cpu()
-        if compiled is None:
-            outputs.append(expected)
-            continue
-        actual = compiled(*inputs).cpu()
-        torch.testing.assert_close(
-            actual, expected, rtol=1e-4, atol=atol,
-            msg=lambda detail: f"第 {batch} 批数值校验失败\n{detail}",
-        )
-        max_error = max(max_error, (actual - expected).abs().max().item())
-        outputs.append(actual)
-        references.append(expected)
+    with tuning_scope(args.backend):
+        for batch, inputs in enumerate(batches, 1):
+            expected = model(*inputs).cpu()
+            if compiled is None:
+                outputs.append(expected)
+                continue
+            actual = compiled(*inputs).cpu()
+            torch.testing.assert_close(
+                actual, expected, rtol=1e-4, atol=atol,
+                msg=lambda detail: f"第 {batch} 批数值校验失败\n{detail}",
+            )
+            max_error = max(max_error, (actual - expected).abs().max().item())
+            outputs.append(actual)
+            references.append(expected)
 
     metrics = evaluate(torch.cat(outputs), torch.cat(references) if references else None)
     fields = [args.backend if compiled is not None else "Eager"]

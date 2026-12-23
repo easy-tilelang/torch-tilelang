@@ -13,6 +13,40 @@ from torch_tilelang.compat import profiler
 from torch_tilelang.errors import MeasurementUnavailableError
 
 
+@tilelang.testing.requires_ascend
+def test_partitions_share_one_monitor_across_native_work(monkeypatch):
+    mspti = pytest.importorskip("mspti")
+    x = torch.randn(64, 256, device="npu")
+    bias = torch.randn(256, device="npu")
+    if not hasattr(mspti.KernelMonitor, "flush_all") or profiler._current_mspti_stream() is None:
+        pytest.skip("MSPTI stream filtering and flushing required")
+    gm = torch.fx.symbolic_trace(lambda x, b: torch.relu(torch.sin(torch.relu(x + b)) * b))
+    run = make_backend()(gm, (x, bias))
+    parts = run.graph_report.partitions
+    assert len(parts) == 2
+    events = []
+    monitor = profiler._monitor
+
+    def tracked_monitor():
+        instance, result = monitor()
+        stop = instance.stop
+
+        def tracked_stop():
+            events.append("stop")
+            return stop()
+
+        events.append("create")
+        instance.stop = tracked_stop
+        return instance, result
+
+    monkeypatch.setattr(profiler, "_monitor", tracked_monitor)
+    for value in (x, -x):
+        torch.testing.assert_close(run(value, bias), gm(value, bias))
+        assert all(p.fusion_decision.candidate_device_ms for p in parts)
+        assert events == ["create", "stop"]
+        assert not profiler.profiling_active()
+
+
 @contextmanager
 def _external_kernel_names():
     try:

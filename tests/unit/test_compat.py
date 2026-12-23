@@ -1,11 +1,13 @@
 """Compiler and profiler adapters preserve the graph execution contract."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from torch_tilelang import GraphConfig
+from torch_tilelang import GraphConfig, tuning_session
 from torch_tilelang.compat import profiler
 from torch_tilelang.compat import tilelang as graph_tilelang
 from torch_tilelang.errors import MeasurementUnavailableError, UnsupportedGraphError
@@ -148,8 +150,6 @@ def test_mspti_flushes_on_runner_fault_and_does_not_hide_it(monkeypatch):
 
 @pytest.fixture
 def fake_capture(monkeypatch):
-    from contextlib import nullcontext
-
     monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), synchronize=lambda: None), raising=False)
 
     def runner():
@@ -157,6 +157,123 @@ def fake_capture(monkeypatch):
 
     runner.kernel_count = 1
     return (runner, runner), (), SimpleNamespace(type="npu"), 3
+
+
+@pytest.fixture
+def tuning_capture(fake_capture, monkeypatch):
+    runners, _, device, _ = fake_capture
+    runners[0].kernel_reports = (SimpleNamespace(name="op"),)
+    caller = SimpleNamespace(device=device, stream_id=1)
+    torch.npu.current_stream = lambda: caller
+    torch.npu.Stream = lambda: SimpleNamespace(device=device, stream_id=3)
+    torch.npu.stream = nullcontext
+    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: (0, 3))
+    monkeypatch.setattr(profiler, "_measure_trace", lambda *a: pytest.fail("unexpected trace export"))
+    monitor = _Monitor()
+    monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
+
+    def deliver(name="op", stream=3, duration=1000):
+        for i in reversed(range(2 * 3 * 4 * 8)):
+            monitor.callback(SimpleNamespace(name=name, type="KERNEL_AIVEC", device_id=0, stream_id=stream,
+                                             start=i * 5000, end=i * 5000 + duration))
+        return monitor.MSPTI_SUCCESS
+
+    return monitor, deliver
+
+
+def test_tuning_scope_polls_each_window_and_releases_subscription(fake_capture, tuning_capture):
+    monitor, deliver = tuning_capture
+    flushes = 0
+
+    def flush():
+        nonlocal flushes
+        flushes += 1
+        if flushes % 2:
+            return deliver("warmup", stream=1)
+        return deliver(duration=flushes * 1000)
+
+    monitor.flush_all = flush
+    with tuning_session():
+        assert not hasattr(monitor, "callback")
+        for duration in (0.002, 0.004):
+            with tuning_session():
+                assert profiler.measure_kernel_plans(*fake_capture) == ((duration,) * 3,) * 2
+            assert monitor.stopped == 0
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(MeasurementUnavailableError, match="another profiler"):
+                pool.submit(profiler.measure_kernel_plans, *fake_capture).result()
+    assert flushes == 4 and monitor.stopped == 1
+
+
+def test_slow_first_flush_still_polls_for_delayed_records(fake_capture, tuning_capture, monkeypatch):
+    monitor, deliver = tuning_capture
+    elapsed = 0.
+
+    def flush():
+        nonlocal elapsed
+        if not elapsed:
+            elapsed = 2 * profiler._FLUSH_TIMEOUT
+            return monitor.MSPTI_SUCCESS
+        return deliver()
+
+    monitor.flush_all = flush
+    monkeypatch.setattr(profiler, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda _: None))
+    monkeypatch.setattr(profiler, "_measure_mspti", lambda *args: pytest.fail("unexpected isolated retry"))
+    with tuning_session():
+        assert profiler.measure_kernel_plans(*fake_capture) == ((0.001,) * 3,) * 2
+    assert monitor.stopped == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "status", "wrong_sequence"])
+def test_tuning_discards_bad_window_before_isolated_retry(fake_capture, tuning_capture, monkeypatch, failure):
+    monitor, deliver = tuning_capture
+    monkeypatch.setattr(profiler, "_FLUSH_TIMEOUT", 0)
+    monitor.flush_all = lambda: deliver("unrelated") if failure == "wrong_sequence" else int(failure == "status")
+
+    def retry(run, counts, repeats, batches):
+        assert monitor.stopped == 1
+        return _capture_times(((1.,) * repeats, (2.,) * repeats))
+
+    monkeypatch.setattr(profiler, "_measure_mspti", retry)
+    with tuning_session():
+        assert profiler.measure_kernel_plans(*fake_capture) == ((1.,) * 3, (2.,) * 3)
+    assert monitor.stopped == 1
+
+
+def test_native_measurement_closes_shared_monitor_before_inferring_count(fake_capture, tuning_capture, monkeypatch):
+    monitor, deliver = tuning_capture
+    monitor.flush_all = deliver
+
+    def native():
+        pass
+
+    native.kernel_count = None
+
+    def isolated(run, counts, repeats, batches):
+        assert monitor.stopped == 1 and counts == (1, None)
+        return _capture_times(((1.,) * repeats, (2.,) * repeats))
+
+    with tuning_session():
+        profiler.measure_kernel_plans(*fake_capture)
+        assert monitor.stopped == 0
+        monkeypatch.setattr(profiler, "_measure_mspti", isolated)
+        runners, *args = fake_capture
+        assert profiler.measure_kernel_plans((runners[0], native), *args) == ((1.,) * 3, (2.,) * 3)
+    assert monitor.stopped == 1
+
+
+def test_tuning_does_not_retry_synchronization_fault(fake_capture, tuning_capture):
+    monitor, _ = tuning_capture
+    monitor.flush_all = lambda: pytest.fail("unexpected flush")
+
+    def synchronize():
+        if hasattr(monitor, "callback"):
+            raise RuntimeError("device fault")
+
+    torch.npu.synchronize = synchronize
+    with pytest.raises(RuntimeError, match="device fault"), tuning_session():
+        profiler.measure_kernel_plans(*fake_capture)
+    assert monitor.stopped == 1
 
 
 @pytest.mark.parametrize("status", [0, 1, 2])

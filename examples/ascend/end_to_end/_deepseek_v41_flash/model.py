@@ -545,6 +545,9 @@ class Attention(nn.Module):
         bsz, seqlen, _ = kv.size()
         win = self.window_size
         cache = self.window_kv_cache[:bsz]
+        if isinstance(start_pos, torch.Tensor):
+            cache.index_copy_(1, start_pos[:1] % win, kv)
+            return cache
         if start_pos:
             cache[:, start_pos % win] = kv.squeeze(1)
             return cache
@@ -769,7 +772,7 @@ class Block(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        start_pos: int,
+        start_pos: int | torch.Tensor,
         pre_mix: torch.Tensor,
         image_mask: torch.Tensor | None,
         *attn_args,
@@ -818,15 +821,22 @@ def get_dspark_topk_idxs(window_size: int, bsz: int, block_size: int, start_pos:
 
 
 class DSparkAttention(Attention):
-    def forward(self, x: torch.Tensor, start_pos: int, main_x: torch.Tensor, topk_idxs: torch.Tensor | None):
+    def forward(self, x: torch.Tensor, start_pos: int | torch.Tensor, main_x: torch.Tensor, topk_idxs: torch.Tensor | None):
         assert self.compress_ratio == 0
-        end_pos = start_pos + main_x.size(1)
-        main_kv = self._project_kv(main_x, self.freqs_cis[start_pos:end_pos])
+        if isinstance(start_pos, torch.Tensor):
+            # One main token followed by the draft block. Gather real pairs so
+            # the device index operation does not require a complex dtype.
+            rows = torch.view_as_real(self.freqs_cis).index_select(0, start_pos)
+            freqs = torch.view_as_complex(rows)
+        else:
+            length = main_x.size(1) + (x.size(1) if start_pos else 0)
+            freqs = self.freqs_cis[start_pos : start_pos + length]
+        main_kv = self._project_kv(main_x, freqs[: main_x.size(1)])
         window = self._update_window(main_kv, start_pos)
-        if start_pos == 0:
+        if topk_idxs is None:
             return x
 
-        freqs_cis = self.freqs_cis[end_pos : end_pos + x.size(1)]
+        freqs_cis = freqs[main_x.size(1) :]
         q, _ = self._project_query(x, freqs_cis)
         # Draft tokens attend to the stored main-model positions and to one another.
         kv = torch.cat([window, self._project_kv(x, freqs_cis)], dim=1)
@@ -877,8 +887,8 @@ class DSparkBlock(Block):
         self.embed: Embedding | None = None
         self.head: Head | None = None
 
-    def forward(self, x: torch.Tensor, start_pos: int, pre_mix: torch.Tensor, main_x: torch.Tensor, topk_idxs):
-        if start_pos == 0:
+    def forward(self, x: torch.Tensor, start_pos: int | torch.Tensor, pre_mix: torch.Tensor, main_x: torch.Tensor, topk_idxs):
+        if topk_idxs is None:
             self.attn(x, start_pos, main_x, topk_idxs)  # prefill only seeds the window KV cache
             return x, pre_mix
         return super().forward(x, start_pos, pre_mix, None, main_x, topk_idxs)  # drafts are text: no VL bias
@@ -890,7 +900,7 @@ class DSparkBlock(Block):
         draft_input_ids[:, 0] = input_ids
         x = self.embed(draft_input_ids)
         x = x.unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
-        return x, main_x
+        return x, main_x, make_identity_pre_mix(x, self.hc_mult)
 
     def forward_head(
         self,
@@ -925,15 +935,19 @@ class Draft(nn.ModuleList):
     """Standalone draft forward, preserving the numbered mtp.* weights and shared embedding and head."""
 
     def forward(self, input_ids: torch.Tensor, main_hidden: torch.Tensor, start_pos: int = 0):
-        h, main_x = self[0].forward_embed(main_hidden, input_ids)
-        pre_mix = make_identity_pre_mix(h, self[0].hc_mult)
-        # Every layer attends to the same positions. Build the indices once per decode step.
-        topk_idxs = None
-        if start_pos:
-            topk_idxs = get_dspark_topk_idxs(self[0].attn.window_size, h.size(0), h.size(1), start_pos, h.device)
+        topk_idxs = self.decode_indices(input_ids, start_pos) if start_pos else None
+        return self.run_layers(input_ids, main_hidden, start_pos, topk_idxs)
+
+    def decode_indices(self, input_ids: torch.Tensor, start_pos: int):
+        return get_dspark_topk_idxs(self[0].attn.window_size, input_ids.size(0), self[0].block_size, start_pos, input_ids.device)
+
+    def run_layers(
+        self, input_ids: torch.Tensor, main_hidden: torch.Tensor, start_pos: int | torch.Tensor, topk_idxs: torch.Tensor | None
+    ):
+        h, main_x, pre_mix = self[0].forward_embed(main_hidden, input_ids)
         for layer in self:
             h, pre_mix = layer(h, start_pos, pre_mix, main_x, topk_idxs)
-        if start_pos:
+        if topk_idxs is not None:
             return self[-1].forward_head(h, pre_mix, input_ids)
 
 

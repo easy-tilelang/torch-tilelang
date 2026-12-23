@@ -1,6 +1,7 @@
 """独立测量三层 DSpark 草稿网络，主模型仅用于准备输入。
 
     python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+    python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --decode-steps 16
     python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
 """
 
@@ -19,17 +20,44 @@ WARMUP = 3
 ROUNDS = 9
 
 
-def make_request(device):
-    """保留草稿网络和主模型实际产生的三个输入，释放视觉编码器和主干。"""
+def make_request(device, decode_steps=2):
+    """保留草稿网络和主模型逐步产生的输入，释放视觉编码器和主干。"""
     model = flash.make_model(device)
     prompt = flash.make_prompt(device)
     length = prompt["input_ids"].size(1)
+    limit = model.max_seq_len - length - model.mtp[0].block_size
+    if not 1 <= decode_steps <= limit:
+        raise ValueError(f"当前提示和草稿块长度要求 --decode-steps 在 1 到 {limit} 之间")
     token, _, hidden = model(**prompt)
     steps = [(token, hidden, 0)]
-    for pos in (length, length + 1):
+    for pos in range(length, length + decode_steps):
         token, _, hidden = model(token[:, None], pos)
         steps.append((token, hidden, pos))
     return model.mtp, steps
+
+
+def compile_draft(draft, steps, options):
+    """分开捕获预填充和解码。位置值只在编译图外用于选择本步的张量输入。"""
+    prefill = torch.compile(draft, **options)
+    # 专家路由依赖运行时的 token，允许 Dynamo 分图。
+    decode = torch.compile(draft.run_layers, **dict(options, fullgraph=False))
+    window = draft[0].attn.window_size
+    indices = {}
+    inputs = {}
+    for ids, _, pos in steps[1:]:
+        # 窗口填满后，所有位置都使用同一组注意力索引。
+        valid = min(window, pos + 1)
+        if valid not in indices:
+            indices[valid] = draft.decode_indices(ids, pos)
+        positions = torch.arange(pos, pos + 1 + draft[0].block_size, device=ids.device)
+        inputs[pos] = positions, indices[valid]
+
+    def run(ids, hidden, pos):
+        if pos == 0:
+            return prefill(ids, hidden, pos)
+        return decode(ids, hidden, *inputs[pos])
+
+    return run
 
 
 def measure_step(run, inputs):
@@ -82,7 +110,9 @@ def print_timings(backend, samples, sequences):
     method = f"各预热 {WARMUP} 次，交替采集 {ROUNDS} 轮，取计算内核累计耗时中位数"
     print(f"Draft 整网 Device  |  {method}")
     metrics = {"设备计时": method}
-    for label, stages in [("预填充", slice(1)), ("两步解码", slice(1, None)), ("整网合计", slice(None))]:
+    steps = len(samples[0][0]) - 1
+    decode_label = "两步解码" if steps == 2 else f"{steps} 步解码"
+    for label, stages in [("预填充", slice(1)), (decode_label, slice(1, None)), ("整网合计", slice(None))]:
         times = [median(sum(row[stages]) for row in rows) for rows in samples]
         counts = [sum(len(names) for names in list(seq.values())[stages]) for seq in sequences]
         metrics[label] = (
@@ -96,7 +126,7 @@ def print_timings(backend, samples, sequences):
 @torch.inference_mode()
 def run(device, args):
     torch.manual_seed(41)
-    draft, steps = make_request(device)
+    draft, steps = make_request(device, args.decode_steps)
     expected, _ = replay(draft, steps, draft)
     for (_, _, pos), (output, _) in zip(steps, expected):
         if pos:
@@ -121,14 +151,14 @@ def run(device, args):
 
 def benchmark(draft, steps, expected, options, backend):
     options, reports = flash.capture_reports(options)
-    # 专家路由依赖运行时的 token，允许 Dynamo 分图。整个草稿前向都在计时范围内。
-    compiled = torch.compile(draft, **dict(options, fullgraph=False))
+    compiled = compile_draft(draft, steps, options)
     runners = (draft, compiled)
-    for i in range(WARMUP):
-        if i:
-            replay(draft, steps, draft)
-        actual, _ = replay(draft, steps, compiled, reports=reports)
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    with _common.tuning_scope(backend):
+        for i in range(WARMUP):
+            if i:
+                replay(draft, steps, draft)
+            actual, _ = replay(draft, steps, compiled, reports=reports)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
     print(f"{backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
 
     samples = ([], [])
@@ -147,7 +177,9 @@ def benchmark(draft, steps, expected, options, backend):
 
 
 if __name__ == "__main__":
-    args = _common.inference_parser("独立测量草稿模型相对 Eager 的整网 Device 加速比").parse_args()
+    parser = _common.inference_parser("独立测量草稿模型相对 Eager 的整网 Device 加速比")
+    parser.add_argument("--decode-steps", type=int, default=2, help="连续解码步数，默认为 2")
+    args = parser.parse_args()
     device = _common.init_device(args.device)
     print(f"{torch.npu.get_device_name(device)} ({device})  |  batch_size=1  |  {args.backend or 'Eager'}", flush=True)
     run(device, args)
