@@ -72,5 +72,6 @@ def test_draft_releases_tuning_before_device_timing(events, monkeypatch):
         return [], (1., 2., 3.)
 
     monkeypatch.setattr(draft, "replay", replay)
+    monkeypatch.setattr(draft, "compile_draft", lambda model, steps, options: model)
     draft.benchmark(torch.nn.Identity(), (), [], {"backend": "tilelang"}, "tilelang")
     assert events == ["enter", *(["warmup"] * (2 * draft.WARMUP - 1)), "exit", *(["measure"] * (2 * draft.ROUNDS))]

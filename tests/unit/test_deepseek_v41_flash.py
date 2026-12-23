@@ -48,9 +48,53 @@ def test_standalone_draft_matches_interleaved_generation_and_replays_from_empty_
                                        rtol=0, atol=0)
         else:
             assert output is None
-    compiled = torch.compile(draft, backend="eager", fullgraph=False, dynamic=False)
+    compiled = draft_example.compile_draft(draft, steps, dict(backend="eager", dynamic=False, fullgraph=True))
     second, _ = draft_example.replay(draft, steps, compiled)
     torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_draft_reuses_compiled_attention_across_two_window_wraps(single_thread):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(41)
+        draft, steps = draft_example.make_request("cpu", decode_steps=16)
+    assert [pos for _, _, pos in steps] == [0, *range(13, 29)]
+    expected, _ = draft_example.replay(draft, steps, draft)
+    graphs = []
+    updates = []
+
+    def capture(graph, _inputs):
+        graphs.append(graph)
+        if not any(node.target == "index_copy_" for node in graph.graph.nodes):
+            return graph.forward
+
+        def run(*args):
+            updates.append(graph)
+            return graph(*args)
+
+        return run
+
+    compiled = draft_example.compile_draft(draft, steps, dict(backend=capture, dynamic=False, fullgraph=True))
+    counts = []
+
+    def checked_step(ids, hidden, pos):
+        before = len(updates)
+        output = compiled(ids, hidden, pos)
+        if pos:
+            # A stable graph count alone could also mean Dynamo fell back to eager.
+            assert len(updates) - before == len(draft)
+            counts.append(len(graphs))
+        return output
+
+    actual, _ = draft_example.replay(draft, steps, checked_step)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(set(counts)) == 1
+
+
+@pytest.mark.parametrize("steps", [0, 17])
+def test_draft_rejects_steps_outside_rotary_table(steps, single_thread):
+    with pytest.raises(ValueError, match="--decode-steps"):
+        draft_example.make_request("cpu", decode_steps=steps)
 
 
 def test_draft_reports_median_of_request_totals(capsys):

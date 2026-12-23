@@ -184,15 +184,18 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 
 #### 单独测量 Draft 整网加速比
 
-[草稿网络脚本](../examples/ascend/end_to_end/deepseek_v41_draft.py)使用上面的微缩配置。主模型只运行一次图文请求，提前准备位置 0、13、14 的 token 和隐藏状态。随后脚本保留独立的三层 `Draft` 模块，释放主干和视觉编码器。每轮从空的滑窗 KV 缓存开始，预填充写入 13 个位置，再连续解码两步，每步预测 3 个候选 token。
+[草稿网络脚本](../examples/ascend/end_to_end/deepseek_v41_draft.py)使用上面的微缩配置。主模型先按顺序生成每一步的 token 和隐藏状态，随后脚本只保留独立的三层 `Draft` 模块和输入。每轮从空的滑窗 KV 缓存开始，预填充写入 13 个位置，再从位置 13 开始连续解码，每步预测 3 个候选 token。默认解码两步，传入 `--decode-steps 16` 可覆盖位置 13～28，包括滑窗在位置 16 和 24 两次回绕。
 
 ```bash
 python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
+python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --decode-steps 16
 python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
 TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
 ```
 
-脚本将整个草稿模块传给 `torch.compile`。MoE 根据输入动态选择专家，因此允许 Dynamo 分图。Eager 与编译版本使用相同的权重和输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
+预填充和解码分别调用 `torch.compile`。解码时，编译图接收长度固定的位置张量，例如位置 13 传入 `[13, 14, 15, 16]`，第一项对应主模型，后三项对应草稿块。图内用它读取旋转位置编码，并用第一项对窗口大小取余，写入对应的 KV 槽位。滑窗已满时，各步共用同一组注意力索引。位置递增只改变张量的值。MoE 根据输入动态选择专家，仍允许 Dynamo 分图，专家收到的 token 数变化也可能触发新图编译。
+
+Eager 保留整数位置路径。两种实现使用相同的权重和主模型输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
 
 TileLang 默认在一次多分区 FX 图执行中复用 MSPTI。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
 
@@ -205,9 +208,9 @@ with tuning_session():
         compiled(*inputs)
 ```
 
-**在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。「两步解码」只统计位置 13、14，「整网合计」还包括草稿预填充。
+**在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。编译版本在预热前准备位置张量和可复用的注意力索引，这部分也不计入设备耗时。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。解码行统计全部解码步，「整网合计」还包括草稿预填充。
 
-省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 时，终端和[整网报告](#model-report)显示相同的三组耗时、启动次数和加速比。预填充、解码位置和专家收到的 token 数变化都可能触发新图编译，可以在同一份报告中展开查看。
+省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 时，终端和[整网报告](#model-report)显示相同的三组耗时、启动次数和加速比。可在同一份报告中展开查看各张图的分区和原生调用。
 
 #### 命令行参数
 
@@ -217,6 +220,7 @@ with tuning_session():
 | `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。 |
 | `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |
+| `--decode-steps 16` | 仅独立 Draft。默认解码 2 步。当前最大序列长度为 32，扣除 13 个提示位置和 3 个草稿位置后，可选 1～16 步。 |
 | `--batch-size=4` | 仅分类和推荐。每批推理的样本数，须为正整数，默认 256。 |
 | `--num-batches=2` | 仅分类和推荐。推理批数，须为正整数，默认 4。 |
 
