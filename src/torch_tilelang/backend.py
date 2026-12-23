@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import logging
@@ -501,6 +502,7 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
             partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))
 
         guard = _manual_graph_guard(gm) if original is gm else None
+        tuning_scope = profiler.tuning_session if len(planned) > 1 else nullcontext
 
         def run(*args):
             # Check before any partition or native effect runs.
@@ -510,7 +512,8 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
                 return original(*args)
             report.fallback_reason = None
             try:
-                return partitioned(*args)
+                with tuning_scope():
+                    return partitioned(*args)
             finally:
                 if debug_session is not None:
                     debug_session.flush()

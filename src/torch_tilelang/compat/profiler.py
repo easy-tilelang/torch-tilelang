@@ -1,10 +1,13 @@
 """Keep missing profiling evidence distinct from device execution failures."""
 
 import ctypes
+from contextlib import contextmanager
+from functools import partial
 import logging
 import math
 import os
-from threading import Lock
+from threading import Lock, local
+import time
 from typing import NamedTuple
 
 from ..errors import MeasurementUnavailableError
@@ -14,6 +17,9 @@ WARMUP_CALLS = 10
 CALLS_PER_ROUND = 64
 # MSPTI subscriptions and torch_npu profiling are process-wide resources.
 _capture_lock = Lock()
+_tuning = local()
+_subscriber = None
+_FLUSH_TIMEOUT = 0.100
 
 
 class _MonitorBusy(MeasurementUnavailableError):
@@ -31,11 +37,14 @@ class _UnscorableTrace(MeasurementUnavailableError):
 
 
 def profiling_active() -> bool:
-    """Check ownership without registering a callback or loading MSPTI."""
+    """Check for competing profilers without registering a callback or loading MSPTI."""
     import torch
 
     if torch.autograd._profiler_enabled():
         return True
+    owner = _subscriber
+    if owner is not None:
+        return owner is not getattr(_tuning, "session", None)
     try:
         # KernelMonitor.start can succeed and replace an existing callback.
         # CANN exposes the read-only session query only through its C API.
@@ -180,15 +189,19 @@ def _monitor():
     return KernelMonitor(), MsptiResult
 
 
-def _measure_mspti(run, counts, repeats, batches):
-    """Capture native activity records in memory without a trace export."""
-    monitor, result = _monitor()
-    records = []
-    status = monitor.start(records.append)
+def _start_monitor(monitor, result, callback):
+    status = monitor.start(callback)
     if status == result.MSPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED:
         raise _MonitorBusy("another profiler is active")
     if status != result.MSPTI_SUCCESS:
         raise MeasurementUnavailableError(f"MSPTI start failed: {status}")
+
+
+def _measure_mspti(run, counts, repeats, batches):
+    """Capture native activity records in memory without a trace export."""
+    monitor, result = _monitor()
+    records = []
+    _start_monitor(monitor, result, records.append)
     try:
         run()
     finally:
@@ -196,6 +209,10 @@ def _measure_mspti(run, counts, repeats, batches):
         status = monitor.stop()
     if status != result.MSPTI_SUCCESS:
         raise MeasurementUnavailableError(f"MSPTI stop failed: {status}")
+    return _mspti_samples(records, counts, repeats, batches)
+
+
+def _mspti_samples(records, counts, repeats, batches):
     try:
         kernels = [
             _Kernel((r.device_id, r.stream_id), r.name, r.start, r.end - r.start)
@@ -204,6 +221,121 @@ def _measure_mspti(run, counts, repeats, batches):
         return _samples(kernels, counts, repeats, batches, current_stream=_current_mspti_stream)
     except (AttributeError, TypeError, ValueError) as error:
         raise MeasurementUnavailableError(f"invalid MSPTI kernel records: {error}") from error
+
+
+class _TuningSession:
+    """Reserve one stream for measured launches. Warmups and user work stay on the caller stream."""
+
+    def __init__(self):
+        self.monitor = None
+        self.stream = None
+        self.records = None
+
+    def close(self):
+        global _subscriber
+        if self.monitor is None:
+            return
+        try:
+            status = self.monitor.stop()
+            if status != self.success:
+                raise _MonitorBusy(f"MSPTI stop failed: {status}")
+        finally:
+            self.monitor = _subscriber = None
+
+    def _start(self):
+        global _subscriber
+        stream = _current_mspti_stream()
+        if stream is None:
+            return False
+        monitor, result = _monitor()
+        if not hasattr(monitor, "flush_all"):
+            return False
+
+        def receive(record):
+            records = self.records
+            if records is not None and (record.device_id, record.stream_id) == stream and record.type.startswith("KERNEL"):
+                records.append(record)
+
+        _start_monitor(monitor, result, receive)
+        self.success = result.MSPTI_SUCCESS
+        self.monitor = monitor
+        _subscriber = self
+        return True
+
+    def _flush(self, names, counts, repeats, batches):
+        def flush():
+            status = self.monitor.flush_all()
+            if status != self.success:
+                raise MeasurementUnavailableError(f"MSPTI flush failed: {status}")
+
+        # A large initial flush can spend the entire timeout delivering callbacks.
+        # Give the asynchronous tail its own bounded polling interval.
+        expected = sum(counts) * repeats * batches
+        flush()
+        deadline = time.monotonic() + _FLUSH_TIMEOUT
+        while len(self.records) < expected:
+            if time.monotonic() >= deadline:
+                raise MeasurementUnavailableError(f"MSPTI flush timeout: {len(self.records)}/{expected} kernels")
+            time.sleep(0.001)
+            flush()
+        capture = _mspti_samples(self.records, counts, repeats, batches)
+        if capture.names != names:
+            raise MeasurementUnavailableError("MSPTI launch sequence differs from compiled plans")
+        return capture
+
+    def _window(self, names, run, counts, repeats, batches):
+        import torch
+
+        current = torch.npu.current_stream()
+        if self.stream is None or self.stream.device != current.device or self.stream == current:
+            self.close()
+            self.stream = torch.npu.Stream()
+        if self.stream == current:
+            return None
+        with torch.npu.stream(self.stream):
+            if self.monitor is None and not self._start():
+                return None
+            self.records = []
+            try:
+                run()
+                try:
+                    return self._flush(names, counts, repeats, batches)
+                except MeasurementUnavailableError as error:
+                    logger.debug("Retrying with an isolated MSPTI capture: %s", error)
+                    return None
+            finally:
+                self.records = None
+
+    def measure(self, runners, run, counts, repeats, batches):
+        names = tuple(tuple(k.name for k in getattr(r, "kernel_reports", ())) for r in runners)
+        if tuple(map(len, names)) == counts and all(counts):
+            capture = self._window(names, run, counts, repeats, batches)
+            if capture is not None:
+                return capture
+        # Unknown launch counts (e.g. native Torch) require a stop to delimit
+        # the capture. Discard incomplete windows before retrying them as well.
+        self.close()
+        return _measure_mspti(run, counts, repeats, batches)
+
+
+@contextmanager
+def tuning_session():
+    """Share a lazy MSPTI subscription across compiled calls on the current thread."""
+    if getattr(_tuning, "session", None) is not None:
+        yield
+        return
+    session = _tuning.session = _TuningSession()
+    try:
+        yield
+    finally:
+        del _tuning.session
+        if session.monitor is not None:
+            with _capture_lock:
+                try:
+                    session.close()
+                except _MonitorBusy as error:
+                    # The validated windows are complete. Preserve any runner exception.
+                    logger.warning("%s", error)
 
 
 def _measure_trace(run, counts, repeats, batches):
@@ -279,12 +411,14 @@ def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None,
         batch_size = 8
         if raw:
             groups, batch_size = 1, CALLS_PER_ROUND
+        session = getattr(_tuning, "session", None)
+        measure = partial(session.measure, runners) if session is not None else _measure_mspti
         try:
             if accept_short is not None:
-                pilot = collect(_measure_mspti, repeats, 16)
+                pilot = collect(measure, repeats, 16)
                 if accept_short(pilot.samples):
                     return pilot
-            capture = collect(_measure_mspti, repeats * groups, batch_size)
+            capture = collect(measure, repeats * groups, batch_size)
         except (_MonitorBusy, _UnscorableTrace):
             raise
         except _AmbiguousLaunches:

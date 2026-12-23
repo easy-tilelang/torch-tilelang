@@ -124,11 +124,12 @@ def benchmark(draft, steps, expected, options, backend):
     # 专家路由依赖运行时的 token，允许 Dynamo 分图。整个草稿前向都在计时范围内。
     compiled = torch.compile(draft, **dict(options, fullgraph=False))
     runners = (draft, compiled)
-    for i in range(WARMUP):
-        if i:
-            replay(draft, steps, draft)
-        actual, _ = replay(draft, steps, compiled, reports=reports)
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    with _common.tuning_scope(backend):
+        for i in range(WARMUP):
+            if i:
+                replay(draft, steps, draft)
+            actual, _ = replay(draft, steps, compiled, reports=reports)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
     print(f"{backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
 
     samples = ([], [])

@@ -129,6 +129,8 @@ with torch.inference_mode():
 
 在仓库根目录运行以下命令。示例都用固定随机种子生成合成数据，无需下载数据或权重。[图文生成](#multimodal)运行一条有状态的请求，[Draft 整网测速](#draft)单独比较草稿网络和 Eager 的设备耗时。分类和推荐在 NPU 上做 FP32 推理，默认运行 **4 批，每批 256 条，共 1,024 条样本**。
 
+四个示例都通过[公共入口](../examples/ascend/end_to_end/_common.py)按需复用 TileLang 选优采集器。分类和推荐覆盖全部推理批次，图文生成覆盖主模型和草稿模型的两步解码，Draft 在预热结束时释放采集器，再独立测量整网耗时。是否开启 `--debug` 不改变这些范围。Eager 和其他后端跳过该入口中的 TileLang 采集。
+
 分类和推荐脚本最后用一行汇总所有批次的结果。Eager 只显示任务指标。启用编译后，脚本用相同权重和输入逐批对照 Eager。校验通过时，汇总行还会显示全部样本的最大绝对误差。若误差超出容差，报错会指出失败的批次。
 
 使用 TileLang 时，首批输入触发编译，后续批次用同规格的新数据复用执行计划。加上 `--debug` 后，打开终端打印的 `index.html` 查看首批输入的[整图性能对比](#debug)。`--num-batches` 控制推理批数，调试器的预热次数和采样轮数保持不变。
@@ -191,6 +193,17 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft
 ```
 
 脚本将整个草稿模块传给 `torch.compile`。MoE 根据输入动态选择专家，因此允许 Dynamo 分图。Eager 与编译版本使用相同的权重和输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
+
+TileLang 默认在一次多分区 FX 图执行中复用 MSPTI。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
+
+```python
+from torch_tilelang import tuning_session
+
+compiled = torch.compile(model, backend="tilelang")
+with tuning_session():
+    for inputs in warmup_batches:
+        compiled(*inputs)
+```
 
 **在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。「两步解码」只统计位置 13、14，「整网合计」还包括草稿预填充。
 
