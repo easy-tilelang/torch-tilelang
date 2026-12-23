@@ -148,7 +148,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
                 return build_runner(mod, config, kernel_pool=pool), labels
 
             stage = comparison or KernelComparison(selected)
-            result, applied = tune(candidate, stage, args, reference, compile_variant)
+            result, applied = tune(candidate, stage, args, reference, compile_variant, pool=pool)
             labels = applied or labels
             selected = stage.finish(args)
             comparison = None

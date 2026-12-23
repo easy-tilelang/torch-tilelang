@@ -148,3 +148,76 @@ def test_discard_preserves_a_different_vector_width(tmp_path):
     schedule_cache.store(path, "new", (4, 32, 128, 4))
     schedule_cache.discard(path, "new", (4, 32, 128, 1))
     assert schedule_cache.lookup(path, "new") == (4, 32, 128, 4)
+
+
+def test_batch_overlaps_unique_kernels_and_reuses_inflight_requests(monkeypatch):
+    from threading import Barrier
+    from torch_tilelang.schedules.ascend import schedule
+
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    mod = fx_to_relax(gm, [torch.empty(96, 1024)])
+    func = next(f for f in mod.functions.values() if isinstance(f, tvm.tirx.PrimFunc))
+    barrier = Barrier(2, timeout=10)
+
+    def compile_kernel(scheduled, config):
+        barrier.wait()
+        return object()
+
+    monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
+    monkeypatch.setattr(runtime, "_compile_scheduled", compile_kernel)
+    monkeypatch.setattr(schedule, "schedule_primfunc", lambda f, *a, **kw: f.without_attr("test_hint"))
+    monkeypatch.setattr(tvm.ir, "structural_hash", lambda _: 0)
+    config = GraphConfig()
+    pool = runtime.KernelPool()
+    with pool.batch():
+        first = pool.submit(func, config)
+        same = pool.submit(func, config)
+        equivalent = pool.submit(func.with_attr("test_hint", 1), config)
+        other = pool.submit(func.with_attr("global_symbol", "other"), config)
+        assert first() is same() is equivalent()
+        assert other() is not first()
+    assert (pool.hits, pool.misses, pool.submissions) == (1, 3, 2)
+
+
+def test_batch_failure_does_not_poison_retry(monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(x))
+    mod = fx_to_relax(gm, [torch.empty(96, 1024)])
+    func = next(f for f in mod.functions.values() if isinstance(f, tvm.tirx.PrimFunc))
+    pool = runtime.KernelPool()
+
+    def fail(*args):
+        raise ValueError("compile failed")
+
+    monkeypatch.setattr(runtime, "_compile_scheduled", fail)
+    with pool.batch(), pytest.raises(ValueError, match="compile failed"):
+        pool.compile(func, GraphConfig())
+    monkeypatch.setattr(runtime, "_compile_scheduled", lambda *_: "ok")
+    with pool.batch():
+        assert pool.compile(func, GraphConfig()) == "ok"
+
+
+def test_candidate_batch_delays_assembly_and_isolates_failures():
+    pool = runtime.KernelPool()
+    events = []
+
+    def build(choice):
+        events.append(("build", choice))
+        if choice == 1:
+            raise ValueError("unsupported schedule")
+
+        def finish():
+            events.append(("finish", choice))
+            if choice == 2:
+                raise RuntimeError("device compilation failed")
+
+        pool.assemble(finish)
+        return choice, ("group",)
+
+    results = pool.prepare_candidates(range(4), build)
+    assert events == [("build", i) for i in range(4)] + [("finish", i) for i in (0, 2, 3)]
+    assert results[0].result() == (0, ("group",))
+    with pytest.raises(ValueError, match="unsupported schedule"):
+        results[1].result()
+    with pytest.raises(RuntimeError, match="device compilation failed"):
+        results[2].result()
+    assert results[3].result() == (3, ("group",))

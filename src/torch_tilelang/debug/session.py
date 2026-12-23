@@ -19,6 +19,7 @@ from tvm import relax
 
 from ..compat.profiler import CALLS_PER_ROUND, WARMUP_CALLS, capture_kernel_plans
 from ..compat.tilelang import describe_kernel
+from ..compile_stats import phase
 from ..errors import MeasurementUnavailableError, UnsupportedGraphError
 from ..fx_reference import can_profile_reference
 from ..guards import snapshot_replay_inputs
@@ -448,6 +449,7 @@ class DebugSession:
         self.data["run"] = run
         print(*_performance_lines(run), sep="\n", flush=True)
 
+    @phase("report")
     def save(self):
         from .html import render
 
