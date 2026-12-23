@@ -20,6 +20,7 @@ from torch.utils import _pytree
 from tilelang import tvm
 from tvm import relax, tirx
 
+from .compile_stats import phase
 from .debug import record
 from .compat import profiler
 from .errors import MeasurementUnavailableError
@@ -191,6 +192,7 @@ def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_r
             raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
 
 
+@phase("validation")
 def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]) -> None:
     """Check output values, layout and storage aliasing on real inputs.
 

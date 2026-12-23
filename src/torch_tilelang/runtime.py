@@ -7,15 +7,19 @@ storage allocator or convert live NPU tensors through TVM's DeviceAPI.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 
 import torch
 
 from tilelang import tvm
 from tvm import relax, tirx
 
+from .compile_stats import phase
 from .debug import record
 from .config import GraphConfig, _DeviceConfig, device_vector_cores
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
@@ -135,7 +139,13 @@ def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig, *, alternatives=No
     from .schedules.ascend.schedule import schedule_primfunc
 
     scheduled = schedule_primfunc(func, config, alternatives=alternatives)
-    return compile_scheduled_kernel(scheduled, config)
+    return _compile_scheduled(scheduled, config)
+
+
+def _compile_scheduled(scheduled, config):
+    symbol = scheduled.attrs.get("global_symbol", "main") if scheduled.attrs else "main"
+    with phase(f"kernel {symbol}"):
+        return compile_scheduled_kernel(scheduled, config)
 
 
 class KernelPool:
@@ -144,29 +154,113 @@ class KernelPool:
     def __init__(self, device=None):
         self._vector_cores = device_vector_cores(device)
         self._entries = {}
+        self._scheduled = {}
+        self.submissions = 0
         self._alternatives = {}
+        self._executor = None
+        self._deferred = None
         self.hits = 0
         self.misses = 0
 
-    def compile(self, func, config):
+    @contextmanager
+    def batch(self):
+        """Only the owning thread schedules IR and updates the cache."""
+        if self._executor is not None:
+            yield
+            return
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        with ThreadPoolExecutor(min(4, cpus), thread_name_prefix="tl-compile") as executor:
+            self._executor = executor
+            try:
+                yield
+            finally:
+                self._executor = None
+
+    def prepare_candidates(self, choices, build):
+        """Share compilation across a round, isolating failures by choice."""
+        results = {}
+        pending = []
+        with self.batch():
+            for choice in choices:
+                result = results[choice] = Future()
+                self._deferred = []
+                try:
+                    trial = build(choice)
+                except Exception as error:
+                    result.set_exception(error)
+                else:
+                    pending.append((self._deferred, result, trial))
+                finally:
+                    self._deferred = None
+        for callbacks, result, trial in pending:
+            try:
+                for finish in callbacks:
+                    finish()
+            except Exception as error:
+                result.set_exception(error)
+            else:
+                result.set_result(trial)
+        return results
+
+    def assemble(self, finish):
+        if self._deferred is None:
+            finish()
+        else:
+            self._deferred.append(finish)
+
+    def submit(self, func, config):
+        from .schedules.ascend.schedule import schedule_primfunc
+
         if self._vector_cores is not None and type(config) is GraphConfig:
             config = _DeviceConfig(**vars(config), vector_cores=self._vector_cores)
         key = (config, tvm.ir.structural_hash(func))
         bucket = self._entries.setdefault(key, [])
-        for previous, kernel in bucket:
+        for previous, future, alternatives in bucket:
             if tvm.ir.structural_equal(previous, func):
+                if future.done() and future.exception() is not None:
+                    # A failed submission may have been abandoned before assembly.
+                    bucket[:] = [entry for entry in bucket if entry[1] is not future]
+                    break
                 self.hits += 1
-                return kernel
+                return partial(self._resolve, future, alternatives)
         self.misses += 1
-        if isinstance(config, _DeviceConfig):
-            alternatives = []
-            kernel = _compile_kernel(func, config, alternatives=alternatives)
-            if alternatives:
-                self._alternatives[id(kernel)], = alternatives
+        alternatives = [] if isinstance(config, _DeviceConfig) else None
+        if self._executor is None:
+            kwargs = {} if alternatives is None else dict(alternatives=alternatives)
+            future = Future()
+            self.submissions += 1
+            future.set_result(_compile_kernel(func, config, **kwargs))
         else:
-            kernel = _compile_kernel(func, config)
-        bucket.append((func, kernel))
+            with phase("schedule"):
+                scheduled = schedule_primfunc(func, config, alternatives=alternatives)
+            future = self._submit_scheduled(scheduled, config)
+        bucket.append((func, future, alternatives))
+        return partial(self._resolve, future, alternatives)
+
+    def _submit_scheduled(self, scheduled, config):
+        # Different tuning parameters can lower to the same kernel. Only the
+        # target and scheduled IR are passed on to the TileLang compiler.
+        key = (config.target, tvm.ir.structural_hash(scheduled))
+        bucket = self._scheduled.setdefault(key, [])
+        for previous, future in bucket:
+            if tvm.ir.structural_equal(previous, scheduled):
+                if not future.done() or future.exception() is None:
+                    return future
+                bucket[:] = [entry for entry in bucket if entry[1] is not future]
+                break
+        self.submissions += 1
+        future = self._executor.submit(_compile_scheduled, scheduled, config)
+        bucket.append((scheduled, future))
+        return future
+
+    def _resolve(self, future, alternatives):
+        kernel = future.result()
+        if alternatives:
+            self._alternatives[id(kernel)], = alternatives
         return kernel
+
+    def compile(self, func, config):
+        return self.submit(func, config)()
 
     def schedule_groups(self, runner):
         """All launches of one compiled kernel must use the same schedule."""
@@ -230,7 +324,7 @@ class TorchGraphRunner:
     """
 
     def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None,
-                 *, native_compiler: Callable | None = None):
+                 *, native_compiler: Callable | None = None, pool=None):
         self.mod = mod
         # An injected compiler can run on builds without Ascend support.
         self._requires_npu = kernel_compiler is None
@@ -340,6 +434,7 @@ class TorchGraphRunner:
         self.has_runtime_guards = guards.has_guards
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
+        pending = []
         for (name, transpose_indices), alignment in variants.items():
             func = pending_kernels[name]
             if alignment:
@@ -347,23 +442,40 @@ class TorchGraphRunner:
             if transpose_indices:
                 func = func.with_attr(TIR_TRANSPOSE_ATTR, transpose_indices)
             try:
-                kernel = compiler(func, self.config)
+                if pool is None:
+                    kernel = compiler(func, self.config)
+                    pending.append(lambda value=kernel: value)
+                else:
+                    pending.append(pool.submit(func, self.config))
             except Exception as exc:
                 record("candidate", self, failed=name, error=f"{type(exc).__name__}: {exc}")
                 raise
-            actual_context = getattr(kernel, "backend_context", None)
-            if actual_context is not None:
-                if self.backend_context is not None and actual_context.module.name != self.target_backend:
-                    raise UnsupportedGraphError(
-                        f"Expected graph target {self.target_backend!r}, got {actual_context.module.name!r} for kernel {name!r}"
-                    )
-                self.backend_context = actual_context
-            compiled_kernels[name, transpose_indices] = kernel
-            label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
-            self.kernels[label] = kernel
-        # One compiled variant can be launched repeatedly. Keep plan order.
-        self._launches = tuple(compiled_kernels[key] for key in launches)
-        record("candidate", self)
+
+        def finish():
+            for (name, transpose_indices), resolve in zip(variants, pending, strict=True):
+                try:
+                    kernel = resolve()
+                except Exception as exc:
+                    record("candidate", self, failed=name, error=f"{type(exc).__name__}: {exc}")
+                    raise
+                actual_context = getattr(kernel, "backend_context", None)
+                if actual_context is not None:
+                    if self.backend_context is not None and actual_context.module.name != self.target_backend:
+                        raise UnsupportedGraphError(
+                            f"Expected graph target {self.target_backend!r}, got {actual_context.module.name!r} for kernel {name!r}"
+                        )
+                    self.backend_context = actual_context
+                compiled_kernels[name, transpose_indices] = kernel
+                label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
+                self.kernels[label] = kernel
+            # One compiled variant can be launched repeatedly. Keep plan order.
+            self._launches = tuple(compiled_kernels[key] for key in launches)
+            record("candidate", self)
+
+        if pool is None:
+            finish()
+        else:
+            pool.assemble(finish)
 
     @property
     def target_backend(self) -> str | None:
@@ -632,5 +744,8 @@ def build_runner(
     can execute on NPU when the layout contracts agree. Graphs with
     Ascend-specific mixed scalar rounding require NPU inputs at execution.
     """
-    native_compiler = kernel_pool.compile if kernel_pool is not None else None
-    return TorchGraphRunner(mod, config or GraphConfig(), kernel_compiler, native_compiler=native_compiler)
+    config = config or GraphConfig()
+    if kernel_pool is None or kernel_compiler is not None:
+        return TorchGraphRunner(mod, config, kernel_compiler)
+    with kernel_pool.batch():
+        return TorchGraphRunner(mod, config, pool=kernel_pool)

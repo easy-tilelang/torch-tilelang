@@ -160,7 +160,7 @@ def _winner(decisions, tolerance):
     return next(i for i, value in times.items() if value * (1 - tolerance) <= fastest)
 
 
-def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant):
+def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant, *, pool=None):
     """Compare validated variants with the partition's pending or selected plan."""
     default = plan.default
     regular = tuple(search_space(default))
@@ -187,6 +187,9 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
             if path is not None:
                 schedule_cache.discard(path, digest, astuple(cached))
         trials = []
+        prepared = {}
+        if pool is not None and choices is schedules:
+            prepared = pool.prepare_candidates((c for c in regular if c not in validated), compile_variant)
         for index, choice in enumerate(choices):
             if index >= len(regular) and trials:
                 break
@@ -195,7 +198,7 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
                 trials.append(validated[choice])
                 continue
             try:
-                runner, applied = compile_variant(choice)
+                runner, applied = prepared[choice].result() if choice in prepared else compile_variant(choice)
             except Exception as error:
                 record("event", "schedule", schedule=choice, error=str(error))
                 notes.append(f"{choice} compile failed: {error}")

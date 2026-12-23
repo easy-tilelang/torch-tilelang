@@ -7,6 +7,7 @@ import os
 from threading import Lock
 from typing import NamedTuple
 
+from ..compile_stats import phase
 from ..errors import MeasurementUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -229,6 +230,7 @@ def _measure_trace(run, counts, repeats, batches):
             raise MeasurementUnavailableError(f"invalid NPU trace: {error}") from error
 
 
+@phase("measurement")
 def measure_kernel_plans(runners, inputs, device, repeats, **kwargs):
     return capture_kernel_plans(runners, inputs, device, repeats, **kwargs).samples
 

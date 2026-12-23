@@ -162,6 +162,23 @@ print(mod["main"].script())
 
 </details>
 
+### 首次编译与耗时诊断
+
+[执行器](../src/torch_tilelang/runtime.py)在调用线程完成布局特化和调度检查，将独立内核提交给线程池。每批最多使用 4 个工作线程，并受当前进程可用 CPU 数量限制。相同目标下结构相同的调度后 TIR 共享编译任务。任务完成顺序不影响内核启动顺序。编译异常在装配对应方案时抛出，后续请求可以重试。
+
+水平调优先单独验证缓存命中的方案。需要搜索时，常规候选共享一批编译任务，按原顺序校验。只有常规候选全部不可用时才尝试恢复方案。编译并行度不改变设备计时和选优规则。
+
+在首次调用前启用 Python 日志，可查看导入、基线构建、融合、调度替换、重写、单内核编译、验证、计时和报告保存的主机耗时。
+
+```python
+import logging
+
+logging.basicConfig()
+logging.getLogger("torch_tilelang.compile").setLevel(logging.INFO)
+```
+
+各阶段的 `wall_ms` 包含嵌套调用，并发内核的耗时会重叠，不能直接累加。`hits` 和 `misses` 统计分区内调度前的复用情况，二者之和为请求数。`submissions` 统计调度后去重的编译提交数，包含 TileLang 持久化缓存命中。使用支持 JIT 诊断的 TileLang 时，可在启动 Python 前设置 `TILELANG_JIT_DIAGNOSTICS=1`，结合 `cache.compile`、`lower` 和 `adapter` 日志区分实际编译和缓存加载。比较冷启动时为每个进程指定独立的空 `TILELANG_CACHE_DIR` 和新的 `TORCH_TILELANG_AUTOTUNE_CACHE` 文件路径，复测热缓存时沿用这两个路径。
+
 <a id="fusion-candidates"></a>
 
 ## 4. 构建并校验融合候选

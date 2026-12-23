@@ -19,6 +19,7 @@ from .capabilities.registry import MODULES
 from .capabilities.views import is_dtype_query
 from .compat import profiler
 from .compat.tilelang import KernelReport, resolve_graph_context, resolved_config
+from .compile_stats import phase
 from .config import GraphConfig
 from .debug import DebugSession, record, report_timing
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
@@ -202,7 +203,8 @@ class _CompiledPartition(torch.nn.Module):
         # Preserve early bounds errors before unrelated user side effects.
         with torch.no_grad():
             try:
-                mod = import_partition(self.original, args, require_npu=True)
+                with phase("import"):
+                    mod = import_partition(self.original, args, require_npu=True)
             except UnsupportedGraphError as error:
                 return reference, str(error), None
             check_native_guards(mod, args)
@@ -214,14 +216,16 @@ class _CompiledPartition(torch.nn.Module):
         # A supported FX region can still receive an unsupported runtime layout
         # or matmul mode. A capability rejection is distinct from a timing win.
         try:
-            mod = import_partition(self.original, args, require_npu=True)
+            with phase("import"):
+                mod = import_partition(self.original, args, require_npu=True)
         except UnsupportedGraphError as error:
             mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None
             return self.reference.forward, str(error), mode
 
         device = compute_device(args)
         pool = KernelPool(device)
-        baseline = build_runner(mod, self.config, kernel_pool=pool)
+        with phase("baseline", pool):
+            baseline = build_runner(mod, self.config, kernel_pool=pool)
         try:
             baseline._check_device(device)
             baseline._check_reshape_inputs(args)
@@ -249,11 +253,14 @@ class _CompiledPartition(torch.nn.Module):
     def _optimize(self, mod, baseline, args, pool, joint):
         from .candidates import profile_rewrites
 
-        comparison = self._initial_fusion(mod, baseline, args, pool)
+        with phase("initial fusion", pool):
+            comparison = self._initial_fusion(mod, baseline, args, pool)
         if not joint:
-            comparison.add_schedules(pool, self.reference, args)
-        return profile_rewrites(self.original, comparison.selected, args, self.config, reference=self.reference,
-                                pool=pool, comparison=comparison)
+            with phase("schedule alternatives", pool):
+                comparison.add_schedules(pool, self.reference, args)
+        with phase("rewrites", pool):
+            return profile_rewrites(self.original, comparison.selected, args, self.config, reference=self.reference,
+                                    pool=pool, comparison=comparison)
 
     def _initial_fusion(self, mod, baseline, args, pool):
         """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""
