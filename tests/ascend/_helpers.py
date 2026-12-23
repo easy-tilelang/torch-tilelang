@@ -22,15 +22,16 @@ def _capture_backend(config=None):
 def _capture_kernels(monkeypatch):
     import torch_tilelang.runtime as runtime
 
-    compile_kernel = runtime._compile_kernel
+    # Both synchronous and parallel compilation pass through this entry point.
+    compile_scheduled = runtime._compile_scheduled
     kernels = []
 
-    def capture(func, config, **kwargs):
-        kernel = compile_kernel(func, config, **kwargs)
+    def capture(scheduled, config):
+        kernel = compile_scheduled(scheduled, config)
         kernels.append(kernel)
         return kernel
 
-    monkeypatch.setattr(runtime, "_compile_kernel", capture)
+    monkeypatch.setattr(runtime, "_compile_scheduled", capture)
     return kernels
 
 
