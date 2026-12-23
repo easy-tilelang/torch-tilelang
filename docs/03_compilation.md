@@ -198,7 +198,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 <details>
 <summary>一次校验能保证什么？</summary>
 
-[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。若存在动态索引检查，先运行带检查的计划，防止非法索引先进入原生实现。
+[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。
 
 前端还会保留计算语义。例如对 `x * 0` 保留零操作数，避免把包含 NaN 的结果化简为全零。低精度逐元素运算保留中间舍入，归约使用 FP32 累加。累加顺序可能与 PyTorch 不同。
 
@@ -237,9 +237,9 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 <a id="native-comparison"></a>
 
-**原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划、包含动态索引检查的计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
+**原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
 
-[`debug` 的整图性能对比](02_usage.md#debug)在选优结束后执行。它可以使用已校验的索引副本重复测量，结果只写入调试报告，不改变后续批次的执行方案。单图调试在一次图执行结束时统一保存新增的分区规格。[整网调试](02_usage.md#model-report)跳过单图对比和分区补测，退出作用域时集中生成各图详情并更新索引。
+[`debug` 的整图性能对比](02_usage.md#debug)在选优结束后执行。测量结果只写入调试报告，不改变后续批次的执行方案。单图调试在一次图执行结束时统一保存新增的分区规格。[整网调试](02_usage.md#model-report)跳过单图对比和分区补测，退出作用域时集中生成各图详情并更新索引。
 
 <details>
 <summary>采样次数、并发和重试</summary>
@@ -271,7 +271,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 [计划选择](../src/torch_tilelang/backend.py)还会区分类型、设备、梯度和混合精度状态、步幅、存储偏移是否为零、地址对齐类别及物理布局。例如同样长的两个连续切片可能需要不同的访存宽度。矩阵乘精度和视图分派只在计划依赖它们时检查。准备成功后才更新缓存。实测胜出的 Torch 计划和能力回退也可按相同条件复用。
 
-即使命中计划，动态索引仍会[逐次检查范围](../src/torch_tilelang/guards.py)，因为同一向量中的值可能已经改变。成对索引允许轴范围内的负下标。分段求和要求行号非负、偏移从零开始且非递减，并且不超过索引总数。
+索引值可以逐批变化，内核每次读取当前输入。编译和执行时，框架都不会为了检查索引范围或偏移顺序而把向量读回主机。具体取值约束见[成对索引与分段求和](operators.md#indexing)。
 
 [TorchGraphRunner](../src/torch_tilelang/runtime.py) 在当前设备流上登记输入，按计划分配输出、启动内核，并在每个中间值最后一次使用后释放对应槽位。`record_stream` 保护存储生命周期，跨流读写依赖仍需调用方用事件或 `wait_stream` 保证。
 
@@ -284,7 +284,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 以普通 FX 图里的 `x.to(y.relu().dtype)` 为例，转换只需要 ReLU 结果的类型，计算本身可以消去。若两边类型相同，转换也会消去，最终返回 `x`。
 
-这样的分区仍经过首次校验，保留必要的视图和索引检查，跳过融合与计时。报告显示 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。[真机用例](../tests/ascend/test_capability_execution.py)
+这样的分区仍经过首次校验，保留必要的视图操作，跳过融合与计时。报告显示 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。[真机用例](../tests/ascend/test_capability_execution.py)
 
 </details>
 

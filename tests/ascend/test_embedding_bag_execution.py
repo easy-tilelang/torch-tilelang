@@ -139,10 +139,7 @@ def test_debug_report_tracks_grouped_launch(tmp_path):
     args = (ids, torch.arange(256, device="npu") * 5, smaller, torch.randn(1400, 16, device="npu"))
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
-        # This row is valid only for the larger table. Recheck it after profiling.
-        ids[0] = smaller.size(0)
-        with pytest.raises(RuntimeError, match="embedding_bag index"):
-            compiled(*args)
+        # Profiling must leave subsequent calls reading the live shared indices.
         ids[0] = smaller.size(0) - 1
         torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
     path, = tmp_path.glob("graph-*/report.json")

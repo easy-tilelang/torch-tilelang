@@ -52,7 +52,7 @@ def test_unequal_scheduled_grids_stop_before_timing(cpu_bags):
 
 
 @pytest.mark.parametrize("shared,bags,cores", [(False, 128, 4), (True, 256, 8)])
-def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags, shared, bags, cores):
+def test_fixed_launches_replay_every_output_and_observe_live_inputs(cpu_bags, shared, bags, cores):
     inputs = benchmark.make_inputs("cpu", bags, shared)
     assert (inputs[0] is inputs[3]) == (inputs[2] is inputs[5]) == shared
     config = _ScheduleConfig(target="ascendc", vector_width=4)
@@ -72,10 +72,6 @@ def test_fixed_launches_replay_every_output_and_keep_live_graph_guards(cpu_bags,
         replay()
         torch.testing.assert_close(outputs, expected, check_stride=True)
         torch.testing.assert_close(call(), expected, check_stride=True)
-        inputs[0][0] = -1
-        with pytest.raises(RuntimeError, match="embedding_bag index"):
-            call()
-        inputs[0][0] = 3
     assert benchmark.cores_per_table(groups) == cores
 
 

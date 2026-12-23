@@ -31,7 +31,6 @@ from .fx_ops import (
 )
 from .fx_views import is_reshape_call, materialize_views, resolve_view_shape
 from .gelu import gelu_exact_bf16
-from .guards import eliminate_dead_code
 from .horizontal import HorizontalGroups, HorizontalRule
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
@@ -869,9 +868,9 @@ def _import_fx(
         [
             relax.transform.LegalizeOps(legalizers),
             relax.transform.AnnotateTIROpPattern(),
+            relax.transform.DeadCodeElimination(),
         ]
     )(mod)
-    mod = eliminate_dead_code(mod)
     if any(alignments):
         mod["main"] = mod["main"].with_attr(OFFSET_ALIGNMENT_ATTR, alignments)
     if transposes:

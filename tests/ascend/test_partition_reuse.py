@@ -1,4 +1,4 @@
-"""Revisit measured and guarded plans through the normal Ascend backend."""
+"""Revisit cached plans through the normal Ascend backend."""
 
 from contextlib import contextmanager
 
@@ -184,27 +184,52 @@ def test_alternating_slice_alignments_reuse_two_measured_plans(target):
 
 
 @tilelang.testing.requires_ascend
+def test_cached_lookup_uses_live_device_indices_without_host_readback(monkeypatch):
+    def lookup(table, ids, offsets, scores, rows, cols):
+        return torch.nn.functional.embedding_bag(ids, table, offsets, mode="sum"), scores[:, rows, cols]
+
+    def unexpected_readback(*args, **kwargs):
+        pytest.fail("Cached indexing copied a tensor to the host")
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend()
+    compiled = torch.compile(lookup, backend=backend, fullgraph=True, dynamic=False)
+    ids = torch.tensor([0, 1, 2, 3], device="npu")
+    offsets = torch.tensor([0, 2], device="npu")
+    rows = torch.tensor([0, 1], device="npu")
+    args = (torch.randn(4, 16, device="npu"), ids, offsets, torch.randn(2, 3, 4, device="npu"),
+            rows, torch.tensor([0, 3], device="npu"))
+    torch.testing.assert_close(compiled(*args), lookup(*args))
+    ids[0], offsets[1], rows[0] = 3, 0, -1
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "cpu", unexpected_readback)
+        actual = compiled(*args)
+    torch.testing.assert_close(actual, lookup(*args))
+    report, = reports
+    part, = report.partitions
+    assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("switch", [False, True], ids=["same-plan", "restored-plan"])
-def test_gather_plan_rechecks_mutated_indices(monkeypatch, switch):
-    monkeypatch.setattr(profiler, "capture_kernel_plans", lambda *a, **kw: pytest.fail("cannot bypass index checks"))
+def test_gather_plan_compares_native_and_reuses_live_indices(switch):
     gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
     x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
     i = torch.tensor([0, 1], device="npu")
     run = make_backend(GraphConfig(compare_native=True))(gm, (x, i))
     torch.testing.assert_close(run(x, i), gm(x, i))
     part, = run.graph_report.partitions
-    first = part.fusion_decision
-    assert part.compiled and first is not None and part.backend_decision is None
+    first = part.backend_decision
+    assert first is not None
     if switch:
         j = torch.tensor([1], device="npu")
         torch.testing.assert_close(run(x, j), gm(x, j))
-        assert part.fusion_decision is not first
-    i.fill_(3)
-    with pytest.raises(IndexError, match="dimension 1"):
-        run(x, i)
-    assert part.compiled and part.fusion_decision is first
+        assert part.backend_decision is not first
     i.fill_(-1)
     torch.testing.assert_close(run(x, i), gm(x, i))
+    if first.candidate_device_ms:
+        assert part.backend_decision is first
+    assert not part.fallback_calls and part.compiled_calls + part.native_calls == 2 + int(switch)
 
 
 @tilelang.testing.requires_ascend

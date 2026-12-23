@@ -954,7 +954,7 @@
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 497,
+    "start": 462,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -971,7 +971,7 @@
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 357,
+    "start": 327,
     "lines": [
       "    def forward(self, *args):",
       "        linear_storage_by_id = {}",
@@ -998,7 +998,7 @@
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "import_partition",
-    "start": 765,
+    "start": 764,
     "lines": [
       "def import_partition(gm, example_inputs, **options):",
       "    \"\"\"Import a baseline or rewrite with the Ascend scheduling contract enabled.\"\"\"",
@@ -1008,11 +1008,9 @@
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 440,
+    "start": 547,
     "lines": [
       "            def launch(values, device):",
-      "                if local_guards:",
-      "                    check_guards(local_guards, values)",
       "                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)",
       "                if transposed_inputs:",
       "                    buffers = [values[index] for index in operands]",
@@ -1029,12 +1027,10 @@
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 610,
+    "start": 715,
     "lines": [
       "        with context:",
       "            _record_input_stream(args, device)",
-      "            if self._input_guards:",
-      "                check_guards(self._input_guards, values)",
       "            for destination, execute, releases in self._execution_plan:",
       "                values[destination] = execute(values, device)",
       "                for slot in releases:",
@@ -1045,7 +1041,7 @@
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 621,
+    "start": 724,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1061,7 +1057,11 @@
       "    can execute on NPU when the layout contracts agree. Graphs with",
       "    Ascend-specific mixed scalar rounding require NPU inputs at execution.",
       "    \"\"\"",
-      "    native_compiler = kernel_pool.compile if kernel_pool is not None else None"
+      "    config = config or GraphConfig()",
+      "    if kernel_pool is None or kernel_compiler is not None:",
+      "        return TorchGraphRunner(mod, config, kernel_compiler)",
+      "    with kernel_pool.batch():",
+      "        return TorchGraphRunner(mod, config, pool=kernel_pool)"
     ]
   },
   "validate": {
@@ -1069,9 +1069,6 @@
     "symbol": "validate_runner",
     "start": 203,
     "lines": [
-      "        guarded = getattr(runner, \"has_runtime_guards\", False)",
-      "        if guarded:",
-      "            actual = runner(*inputs)",
       "        expected = reference(*inputs)",
       "        # Even a plan with no view instructions can accidentally expose an",
       "        # input or reuse an output. Cloning loses those aliases and may also",
@@ -1080,8 +1077,7 @@
       "        layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None",
       "                   for v in _pytree.tree_leaves(expected)]",
       "        expected = _snapshot(expected)",
-      "        if not guarded:",
-      "            actual = runner(*inputs)",
+      "        actual = runner(*inputs)",
       "        _assert_outputs_close(",
       "            actual,",
       "            expected,",
@@ -1096,7 +1092,7 @@
   "candidate": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "make_fusion_candidate",
-    "start": 49,
+    "start": 50,
     "lines": [
       "    grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)",
       "    # FuseTIR can simplify aliases even without a fusion group. Check what",
@@ -1112,7 +1108,7 @@
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "KernelComparison.measure",
-    "start": 371,
+    "start": 367,
     "lines": [
       "    def measure(self, trials, args, measure):",
       "        runners = [self.selected.runner]",
@@ -1150,7 +1146,7 @@
   "reductions": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "reduction_flags",
-    "start": 114,
+    "start": 115,
     "lines": [
       "def reduction_flags(mod: tvm.IRModule) -> tuple[bool, tuple[bool, ...]]:",
       "    \"\"\"Scan each PrimFunc once for the module and per-output reduction flags.",

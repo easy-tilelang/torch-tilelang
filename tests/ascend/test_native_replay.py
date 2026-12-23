@@ -40,7 +40,7 @@ def test_indirect_method_override_is_never_profiled(fn):
 
 
 @tilelang.testing.requires_ascend
-def test_guarded_dispatch_returns_the_single_user_result():
+def test_native_gather_runs_custom_activation_once_per_call():
     x = torch.arange(24, dtype=torch.float32, device="npu").reshape(2, 3, 4)
     index = torch.tensor([0, 1], device=x.device)
     gm = torch.fx.symbolic_trace(lambda x, i: x.relu()[:, i, i])
@@ -53,12 +53,13 @@ def test_guarded_dispatch_returns_the_single_user_result():
         return result
 
     x.relu = activate
-    torch.testing.assert_close(run(x, index), initial.square()[:, index, index])
-    torch.testing.assert_close(x, initial + 1)
-    index.fill_(3)
-    with pytest.raises(IndexError, match="dimension 1"):
-        run(x, index)
-    torch.testing.assert_close(x, initial + 1)
+    for step in range(2):
+        if step:
+            index.fill_(-1)
+        torch.testing.assert_close(run(x, index), (initial + step).square()[:, index, index])
+        torch.testing.assert_close(x, initial + step + 1)
+    part, = run.graph_report.partitions
+    assert part.fallback_calls == 2
 
 
 @tilelang.testing.requires_ascend
@@ -102,12 +103,11 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
     expected = y[:, reversed_rows, i]
     torch.testing.assert_close(run(x, y, (reversed_rows + 1).as_subclass(CustomIndex), i), expected)
     torch.testing.assert_close(run(x, y, WrappedIndex(reversed_rows), i), expected)
-    # Storage-backed subclasses that delegate to Torch still require bounds checks.
+
     class OrdinaryIndex(torch.Tensor):
         pass
 
-    with pytest.raises(IndexError, match="dimension 1"):
-        run(x, y, (i + 1).as_subclass(OrdinaryIndex), i)
+    torch.testing.assert_close(run(x, y, reversed_rows.as_subclass(OrdinaryIndex), i), expected)
     x.reshape = reshape
     torch.testing.assert_close(run(x, y, i, i), y[:, i, i].half())
     assert calls == ["index", "reshape"] and part.fallback_calls == 4
@@ -117,7 +117,7 @@ def test_restored_plan_respects_host_index_and_eliminated_view_dispatch():
 
 
 @tilelang.testing.requires_ascend
-def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
+def test_zero_kernel_cast_observes_custom_dispatch_and_restores_plan():
     gm = torch.fx.symbolic_trace(lambda x, t, i: x.to(tensor=t[:, i, i]))
     x = torch.arange(4., device="npu")
     t = torch.randn(2, 3, 4, device="npu")
@@ -137,20 +137,18 @@ def test_zero_kernel_cast_observes_custom_dispatch_and_keeps_index_checks():
 
     with CastToHalf():
         actual = run(x, t, i)
-        i.fill_(3)
-        with pytest.raises(IndexError, match="dimension 1"):
-            run(x, t, i)
     torch.testing.assert_close(actual, x.half())
-    assert calls == [1]
+    assert calls == [1] and part.fallback_calls == 1
     i.fill_(-1)
     assert run(x, t, i) is x
+    assert part.compiled_calls == 2 and part.kernel_count == 0
 
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dynamo", [False, True], ids=["fx", "dynamo"])
 @pytest.mark.parametrize("bag", [False, True], ids=["paired", "embedding_bag"])
 @torch.inference_mode()
-def test_index_bounds_follow_custom_table_view(dynamo, bag):
+def test_native_indexing_uses_custom_table_view(dynamo, bag):
     def read(table, rows, aux):
         if bag:
             return F.embedding_bag(rows, table.view(-1, 4), aux, mode="sum")
@@ -180,23 +178,18 @@ def test_index_bounds_follow_custom_table_view(dynamo, bag):
         value = original(*shape)
         if height == 2:
             return value[..., :2, :]
-        return torch.cat((value, torch.full_like(value[..., :1, :], 99)), dim=-2)
+        return torch.cat((torch.full_like(value[..., :1, :], 99), value), dim=-2)
 
     setattr(table, method, resize)
-    height = 4
-    rows[1] = 3
-    expected = read(*args)
-    calls.clear()
-    torch.testing.assert_close(run(*args), expected)
-    assert calls == [4]
-
-    height = 2
-    rows[1] = 2
-    error, message = (RuntimeError, r"index 2 outside \[0, 2\)") if bag else (IndexError, "dimension 1 with size 2")
-    with pytest.raises(error, match=message):
-        run(*args)
-    assert calls == [4, 2]
+    rows[1] = 1
+    for height in (4, 2):
+        expected = read(*args)
+        calls.clear()
+        torch.testing.assert_close(run(*args), expected)
+        assert calls == [height]
+    assert part.fallback_calls == 2
 
     delattr(table, method)
+    rows[1] = 2
     torch.testing.assert_close(run(*args), initial)
     assert len(reports) == 1 and part.compiled_calls == 2 and part.fusion_decision is first

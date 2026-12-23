@@ -24,7 +24,6 @@ from .debug import record
 from .config import GraphConfig, _DeviceConfig, device_vector_cores
 from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
 from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor
-from .guards import GuardPlan, check_guards
 from .layout import (
     CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
     TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
@@ -426,12 +425,9 @@ class TorchGraphRunner:
 
         relax.analysis.post_order_visit(self.main.body, check)
         compiled_kernels = {}
-        guards = GuardPlan(pending_kernels, self.main)
         transposed_returns = _transposed_return_buffers(self.main, native=self._requires_npu)
-        variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns, guards)
+        variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns)
         self.kernel_count = len(launches)
-        self._input_guards = guards.input_guards
-        self.has_runtime_guards = guards.has_guards
         # Compile outside the FFI visitor callback: this preserves the Python
         # exception type and keeps toolchain invocation outside IR traversal.
         pending = []
@@ -490,7 +486,7 @@ class TorchGraphRunner:
         """Read ABI metadata only when the backend reports the selected plan."""
         return tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
 
-    def _build_execution_plan(self, kernels, transposed_returns, guards):
+    def _build_execution_plan(self, kernels, transposed_returns):
         """Resolve IR once into Python operations and integer value slots."""
         variables = {param: index for index, param in enumerate(self.main.params)}
         reshape_inputs = set()
@@ -511,7 +507,7 @@ class TorchGraphRunner:
 
         def kernel_operand(source, field):
             # Only kernel reads need a device copy. Keep the original slot for
-            # host views, returns and guards, and share one copy per invocation.
+            # host views and returns, and share one copy per invocation.
             if field.struct_info.dtype not in ("int32", "int64"):
                 return source
             if source not in staged:
@@ -537,7 +533,6 @@ class TorchGraphRunner:
                     width = min(width or 4, layout.alignment)
             variants[key] = width
 
-            local_guards = guards.bind(key[0], inputs)
             operands = tuple(kernel_operand(index, field) for index, field in zip(inputs, expr.args[1].fields))
             allocations = []
             for i, spec in enumerate(specs):
@@ -550,8 +545,6 @@ class TorchGraphRunner:
             returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
 
             def launch(values, device):
-                if local_guards:
-                    check_guards(local_guards, values)
                 outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
                 if transposed_inputs:
                     buffers = [values[index] for index in operands]
@@ -564,7 +557,7 @@ class TorchGraphRunner:
                     outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))
                 return outputs if returns_tuple else outputs[0]
 
-            slot = emit(operands + tuple(guard.slot for guard in local_guards), launch)
+            slot = emit(operands, launch)
             if not returns_tuple:
                 kernel_outputs.add(slot)
             if transposed_outputs:
@@ -721,8 +714,6 @@ class TorchGraphRunner:
         context = torch.npu.device(device) if device.type == "npu" else torch.device(device)
         with context:
             _record_input_stream(args, device)
-            if self._input_guards:
-                check_guards(self._input_guards, values)
             for destination, execute, releases in self._execution_plan:
                 values[destination] = execute(values, device)
                 for slot in releases:

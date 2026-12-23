@@ -286,7 +286,7 @@ def test_metadata_only_computation_can_disappear_on_respecialization(monkeypatch
     assert part.compiled_calls == 4 and not part.fallback_calls
 
 
-def test_eliminated_index_still_checks_bounds_on_reuse(monkeypatch):
+def test_eliminated_index_needs_no_host_read_on_reuse(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x, t, i, j: x.to(t[:, i, j].dtype))
     x, t = torch.randn(3, 4), torch.randn(2, 3, 4)
     i, j = torch.tensor([0, 1]), torch.tensor([1, 2])
@@ -294,9 +294,9 @@ def test_eliminated_index_still_checks_bounds_on_reuse(monkeypatch):
     assert run(x, t, i, j) is x
     part, = run.graph_report.partitions
     assert part.compiled and not part.kernel_count and not part.fallback_calls
-    with pytest.raises(IndexError, match="index 3 is out of bounds for dimension 1"):
-        run(x, t, i + 2, j)
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda *args: pytest.fail("Unused indices were read"))
     assert run(x, t, i - 2, j) is x
+    assert part.compiled_calls == 2
 
 
 @pytest.mark.parametrize("shared", [False, True])

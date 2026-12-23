@@ -1,7 +1,7 @@
 """Ascend SIMT schedules for paired advanced indexing and indexed dot products.
 
-The graph runner checks each live index vector against the corresponding
-extent before launch. Both schedules use the canonical negative-index rule.
+Both schedules read the current vectors on device and wrap negative indices
+once relative to the corresponding dimension.
 """
 
 from __future__ import annotations
