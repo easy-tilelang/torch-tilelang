@@ -195,6 +195,11 @@ def is_device_query(node: torch.fx.Node) -> bool:
             and isinstance(node.args[0], torch.fx.Node) and node.args[1] == "device")
 
 
+def is_tensor_cast(node: torch.fx.Node) -> bool:
+    return (node.op == "call_method" and node.target in (CAST_METHODS | NATIVE_CAST_METHODS)
+            or node.op == "call_function" and node.target in ATEN_CASTS)
+
+
 def _bind_to(node, options):
     # Tensor and dtype operands both supply the result dtype. A positional
     # device (including a traced x.device) shifts the dtype slot.

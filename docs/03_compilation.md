@@ -36,6 +36,21 @@ flowchart TD
 
 [有序分区器](../src/torch_tilelang/ordered.py)只合并相邻且满足条件的节点，遇到原生调用、写入或属性读取就断开。在上篇的 `sin` 版本中，打开「分区后 FX」可以直接看到 `torch.sin` 留在两个分区调用之间。分区之间传递的仍是 PyTorch 张量。
 
+<a id="index-producers"></a>
+
+<details>
+<summary>图内计算索引和偏移时，为什么上游算子会留给 PyTorch？</summary>
+
+例如，`row = (x.sum(-1) * 8).long()` 决定了 `table[:, row, col]` 读取哪一行。如果两种归约顺序得到的浮点数分别略小于 8 和恰好等于 8，转成整数后就会分别读到下标 7 和 8 对应的两行。即使浮点误差在校验容差内，查表结果也可能完全不同。
+
+[索引分区规则](../src/torch_tilelang/capabilities/indexing.py)从成对索引的两个下标和 `EmbeddingBag` 求和的行号、分段偏移反向追踪同一张 FX 图中的取值来源。追踪会穿过 `.long()` 等原生调用，让 PyTorch 在原设备上执行决定取值的计算。只为类型转换提供目标类型或设备的张量不受影响。查表及后续融合仍按各自的条件编译，包括成对索引与矩阵乘形成的索引点积。
+
+这一步只分析图结构。直接传入的索引和偏移仍由执行计划读取，复用计划时无需为此回传数据或等待设备。若计算结果还供其他分支使用，共享的计算也会保留为原生调用。考虑到不同输入可能共享存储，分区器还会保守保留此前可识别的原位写入和 `out=` 写入所依赖的计算，可能减少融合机会。
+
+分析范围限于当前图中可见的依赖，无法追溯图外计算或不透明调用内部的隐式写入。调用方仍须保证每批数据满足[索引与偏移的取值约束](operators.md#indexing)。[分区测试](../tests/unit/test_index_producers.py) · [设备重放测试](../tests/ascend/test_partition_reuse.py)
+
+</details>
+
 <a id="planning-facts"></a>
 
 <details>
@@ -198,7 +213,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 <details>
 <summary>一次校验能保证什么？</summary>
 
-[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。若存在动态索引检查，先运行带检查的计划，防止非法索引先进入原生实现。
+[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。
 
 前端还会保留计算语义。例如对 `x * 0` 保留零操作数，避免把包含 NaN 的结果化简为全零。低精度逐元素运算保留中间舍入，归约使用 FP32 累加。累加顺序可能与 PyTorch 不同。
 
@@ -237,9 +252,9 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 <a id="native-comparison"></a>
 
-**原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划、包含动态索引检查的计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
+**原生比较按分区进行。** 默认只在 TileLang 方案中选优。开启 [`compare_native`](02_usage.md#options) 后，满足安全重放条件的分区才与原始 Torch 分区比较。零内核计划和可能触发自定义分派的调用会跳过比较。计时有效但收益不足时选择 Torch，计时不可用时保留已验证的 TileLang 方案。[原生选择测试](../tests/ascend/test_native_selection.py)
 
-[`debug` 的整图性能对比](02_usage.md#debug)在选优结束后执行。它可以使用已校验的索引副本重复测量，结果只写入调试报告，不改变后续批次的执行方案。单图调试在一次图执行结束时统一保存新增的分区规格。[整网调试](02_usage.md#model-report)跳过单图对比和分区补测，退出作用域时集中生成各图详情并更新索引。
+[`debug` 的整图性能对比](02_usage.md#debug)在选优结束后执行。测量结果只写入调试报告，不改变后续批次的执行方案。单图调试在一次图执行结束时统一保存新增的分区规格。[整网调试](02_usage.md#model-report)跳过单图对比和分区补测，退出作用域时集中生成各图详情并更新索引。
 
 <details>
 <summary>采样次数、并发和重试</summary>
@@ -271,7 +286,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 [计划选择](../src/torch_tilelang/backend.py)还会区分类型、设备、梯度和混合精度状态、步幅、存储偏移是否为零、地址对齐类别及物理布局。例如同样长的两个连续切片可能需要不同的访存宽度。矩阵乘精度和视图分派只在计划依赖它们时检查。准备成功后才更新缓存。实测胜出的 Torch 计划和能力回退也可按相同条件复用。
 
-即使命中计划，动态索引仍会[逐次检查范围](../src/torch_tilelang/guards.py)，因为同一向量中的值可能已经改变。成对索引允许轴范围内的负下标。分段求和要求行号非负、偏移从零开始且非递减，并且不超过索引总数。
+索引值可以逐批变化，内核每次读取当前输入。编译和执行时，框架都不会为了检查索引范围或偏移顺序而把向量读回主机。具体取值约束见[成对索引与分段求和](operators.md#indexing)。
 
 [TorchGraphRunner](../src/torch_tilelang/runtime.py) 在当前设备流上登记输入，按计划分配输出、启动内核，并在每个中间值最后一次使用后释放对应槽位。`record_stream` 保护存储生命周期，跨流读写依赖仍需调用方用事件或 `wait_stream` 保证。
 
@@ -284,7 +299,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 以普通 FX 图里的 `x.to(y.relu().dtype)` 为例，转换只需要 ReLU 结果的类型，计算本身可以消去。若两边类型相同，转换也会消去，最终返回 `x`。
 
-这样的分区仍经过首次校验，保留必要的视图和索引检查，跳过融合与计时。报告显示 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。[真机用例](../tests/ascend/test_capability_execution.py)
+这样的分区仍经过首次校验，保留必要的视图操作，跳过融合与计时。报告显示 `compiled=True`、`kernel_count=0`，调用计入 `compiled_calls`。[真机用例](../tests/ascend/test_capability_execution.py)
 
 </details>
 

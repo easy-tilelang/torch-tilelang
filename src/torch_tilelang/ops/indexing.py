@@ -1,7 +1,5 @@
 """Paired advanced indexing, including its fused batched dot product."""
 
-from typing import NamedTuple
-
 from tvm import te, tirx
 
 from ..errors import UnsupportedGraphError
@@ -21,7 +19,7 @@ def validate_pair(data, first, second):
 
 
 def normalize_index(index, extent):
-    """Wrap a checked Python index exactly once, in the address arithmetic dtype."""
+    """Wrap a negative Python index exactly once, in the address arithmetic dtype."""
     value = index.astype("int64")
     return tirx.Select(value < 0, value + extent, value)
 
@@ -73,22 +71,3 @@ def match_indexed_dot(func):
     if any(int(x.shape[d]) != int(y.shape[d]) for d in (0, 2)) or int(ii.shape[0]) != int(jj.shape[0]):
         return None
     return buffers if matches_te(func, indexed_dot) else None
-
-
-class IndexBound(NamedTuple):
-    """An index operand and its logical dimension in the indexed tensor."""
-
-    operand: int
-    axis: int
-    extent: int
-
-
-def index_bounds(func) -> tuple[IndexBound, ...]:
-    """Derive bounds from the same verified ABI and computation used by schedules."""
-    if buffers := match_gather(func):
-        _, rows, cols = map(int, buffers[0].shape)
-        return IndexBound(1, 1, rows), IndexBound(2, 2, cols)
-    if buffers := match_indexed_dot(func):
-        x, y = buffers[:2]
-        return IndexBound(2, 1, int(x.shape[1])), IndexBound(3, 2, int(y.shape[1]))
-    return ()

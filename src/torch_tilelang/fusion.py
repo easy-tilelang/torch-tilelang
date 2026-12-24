@@ -200,11 +200,6 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
     mismatches become GraphValidationError. Only optional candidates may be discarded.
     """
     with torch.no_grad():
-        # Run guarded plans first so invalid initial indices raise before
-        # launching the eager device implementation, even for intermediates.
-        guarded = getattr(runner, "has_runtime_guards", False)
-        if guarded:
-            actual = runner(*inputs)
         expected = reference(*inputs)
         # Even a plan with no view instructions can accidentally expose an
         # input or reuse an output. Cloning loses those aliases and may also
@@ -213,8 +208,7 @@ def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]
         layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
                    for v in _pytree.tree_leaves(expected)]
         expected = _snapshot(expected)
-        if not guarded:
-            actual = runner(*inputs)
+        actual = runner(*inputs)
         _assert_outputs_close(
             actual,
             expected,

@@ -156,6 +156,32 @@ def test_debug_compares_once_per_plan_and_keeps_user_call_counts(tmp_path, monke
     assert "speedup" not in data["run"] and "int64" in data["run"]["timing_error"]
 
 
+def test_debug_replays_original_index_tensors(tmp_path, monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda x, i, j: x[:, i, j])
+    args = (torch.randn(2, 3, 4), torch.tensor([-3, 2]), torch.tensor([-4, 3]))
+    measured = []
+
+    def compile_kernel(func, config):
+        def gather(x, i, j, out):
+            out.copy_(x[:, i, j])
+
+        gather.prim_func = named_primfunc(func, config)
+        return gather
+
+    def measure(runners, inputs, device, repeats, *, raw):
+        measured.append(inputs)
+        torch.testing.assert_close(runners[0](*inputs), runners[1](*inputs))
+        name = runners[1].kernel_reports[0].name
+        eager, compiled = (0.004,) * repeats, (0.002,) * repeats
+        return profiler.KernelCapture((("index",), (name,)), (eager, compiled), ((eager,), (compiled,)))
+
+    monkeypatch.setattr(session, "capture_kernel_plans", measure)
+    run = _cpu_backend(monkeypatch, config=GraphConfig(debug=str(tmp_path)), compiler=compile_kernel)(gm, args)
+    torch.testing.assert_close(run(*args), gm(*args))
+    observed, = measured
+    assert all(t is original for t, original in zip(observed, args, strict=True))
+
+
 def test_debug_boundaries_and_repeated_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "capture_kernel_plans", lambda *a, **kw: pytest.fail("native graph replayed"))
     config = GraphConfig(debug=str(tmp_path))

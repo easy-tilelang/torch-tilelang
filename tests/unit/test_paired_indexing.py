@@ -1,4 +1,4 @@
-"""Exercise dynamic index checks in the real graph executor with CPU kernels."""
+"""Exercise paired indices in the graph executor with CPU and meta tensors."""
 
 import operator
 
@@ -7,9 +7,8 @@ import torch
 
 from tests.unit._helpers import _cpu_kernel_compiler
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.fusion import make_fusion_candidate, validate_runner
+from torch_tilelang.fusion import make_fusion_candidate
 from torch_tilelang.fx_ops import bmm_nt, reshape_contiguous
-from torch_tilelang.guards import snapshot_replay_inputs
 
 
 def _runner(gm, args, *, indexed_dot=False):
@@ -42,7 +41,7 @@ def index_graph(request):
 
 @pytest.mark.parametrize("row_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("col_dtype", [torch.int32, torch.int64])
-def test_recheck_both_axes_before_launch_and_recover(index_graph, row_dtype, col_dtype):
+def test_reuse_reads_live_indices_at_both_axis_boundaries(index_graph, row_dtype, col_dtype):
     gm, data, dot = index_graph
     rows, cols = data[0].shape[1], data[1].shape[1] if dot else data[0].shape[2]
     i = torch.tensor([0, 1, 1], dtype=row_dtype)
@@ -52,65 +51,33 @@ def test_recheck_both_axes_before_launch_and_recover(index_graph, row_dtype, col
     assert runner.kernel_count == 1
     torch.testing.assert_close(runner(*args), gm(*args))
 
-    # Reuse the same storage and change a non-leading index after warmup.
+    # Mutate each vector in place after warmup, including both valid extremes.
     for index, extent in ((i, rows), (j, cols)):
         index[0] = -extent
         index[1] = extent - 1
-        limits = torch.iinfo(index.dtype)
-        for invalid in (-extent - 1, extent, limits.min, limits.max):
-            index[-1] = invalid
-            launches.clear()
-            with pytest.raises(IndexError):
-                runner(*args)
-            assert not launches
-            index[-1] = -1
-            torch.testing.assert_close(runner(*args), gm(*args))
+        index[-1] = -1
+        torch.testing.assert_close(runner(*args), gm(*args))
+    assert len(launches) == 3
 
 
-def test_initial_validation_rejects_invalid_indices_before_reference(index_graph):
+def test_device_indices_reach_kernel_without_host_readback(index_graph):
     gm, data, dot = index_graph
-    args = (*data, torch.tensor([0, -4]), torch.tensor([0, 1]))
+    # Meta tensors cannot be copied to CPU or read as Python scalars.
+    args = tuple(t.to("meta") for t in (*data, torch.tensor([0, -1]), torch.tensor([0, 1])))
     runner, launches = _runner(gm, args, indexed_dot=dot)
-
-    def reference(*inputs):
-        pytest.fail("Invalid indices reached the reference implementation")
-
-    with pytest.raises(IndexError):
-        validate_runner(runner, reference, args)
-    assert not launches
+    assert runner(*args).shape == (2, 2)
+    (i, j), = launches
+    assert i is args[-2] and j is args[-1]
 
 
-def test_shared_index_must_fit_both_axes():
+def test_shared_index_is_passed_to_both_axes():
     gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
     x = torch.randn(2, 3, 5)
     i = torch.tensor([-3, -1, 2])
     runner, launches = _runner(gm, (x, i))
     torch.testing.assert_close(runner(x, i), gm(x, i))
-    launches.clear()
-    i[-1] = 3  # Valid column but invalid row.
-    with pytest.raises(IndexError):
-        runner(x, i)
-    assert not launches
-
-
-@pytest.mark.parametrize("eliminated", [False, True])
-def test_replay_snapshots_reshaped_indices_and_keeps_all_bounds(eliminated):
-    def model(x, indices):
-        i = indices.reshape(-1)
-        gathered = x[:, i, i]
-        return x.relu().type_as(gathered) if eliminated else gathered
-
-    gm = torch.fx.symbolic_trace(model)
-    x = torch.arange(30.).reshape(2, 3, 5)
-    indices = torch.tensor([[-3, 0, 2]], dtype=torch.int32)
-    mod = fx_to_relax(gm, (x, indices))
-    replay = snapshot_replay_inputs(mod, (x, indices))
-    assert replay[0] is x
-    torch.testing.assert_close(replay[1], indices)
-    indices[0, 1] = 3  # Valid for columns only, including when the gather was eliminated.
-    assert replay[1][0, 1].item() == 0
-    with pytest.raises(IndexError, match="dimension 1"):
-        snapshot_replay_inputs(mod, (x, indices))
+    (rows, cols), = launches
+    assert rows is cols is i
 
 
 def test_host_views_and_kernel_operands_use_distinct_slots():
@@ -128,32 +95,25 @@ def test_host_views_and_kernel_operands_use_distinct_slots():
     _, _, original, view = runner(x, i, j)
     assert original is i and view is not i and view.data_ptr() == i.data_ptr()
     assert launches[0][0] is launches[1][1] and launches[0][1] is launches[1][0]
-    view[0] = 3
-    with pytest.raises(IndexError):
-        runner(x, i, j)
-    assert len(launches) == 2
     view[0] = 1
     runner(x, i, j)
+    assert len(launches) == 4
     assert launches[0][0] is not launches[2][0]
 
 
-def test_shared_kernel_checks_each_call_site():
+def test_shared_kernel_uses_distinct_operands_per_call():
     gm = torch.fx.symbolic_trace(lambda x, i, j, k: (x[:, i, j], x[:, i, k]))
     args = (torch.randn(2, 3, 5), torch.tensor([0, 1]), torch.tensor([0, 2]), torch.tensor([1, 3]))
     runner, launches = _runner(gm, args)
     assert runner.kernel_count == 2 and len(runner.kernels) == 1
     torch.testing.assert_close(runner(*args), gm(*args))
     for cols in args[2:]:
-        launches.clear()
-        cols[-1] = 5
-        with pytest.raises(IndexError):
-            runner(*args)
-        assert all(j is not cols for _, j in launches)
         cols[-1] = -5
         torch.testing.assert_close(runner(*args), gm(*args))
+        assert launches[-2][1] is args[2] and launches[-1][1] is args[3]
 
 
-def test_intermediate_index_checked_after_reshape():
+def test_reshaped_index_tracks_input_storage():
     graph = torch.fx.Graph()
     x, i, j = [graph.placeholder(name) for name in ("x", "i", "j")]
     flat = graph.call_function(reshape_contiguous, (i, (3,)))
@@ -162,15 +122,13 @@ def test_intermediate_index_checked_after_reshape():
     args = (torch.randn(1, 3, 4), torch.tensor([[0, 2, -1]]), torch.tensor([1, -4, 2]))
     runner, launches = _runner(gm, args)
     torch.testing.assert_close(runner(*args), gm(*args))
-    launches.clear()
-    args[1][0, 1] = -4
-    with pytest.raises(IndexError, match="dimension 1"):
-        validate_runner(runner, lambda *_: pytest.fail("Invalid index reached reference"), args)
-    assert not launches
+    args[1][0, 1] = -3
+    torch.testing.assert_close(runner(*args), gm(*args))
+    assert launches[-1][0].data_ptr() == args[1].data_ptr()
 
 
 @pytest.mark.parametrize("consumer", ["addmm", "to", "type_as"])
-def test_dead_gather_keeps_input_checks_through_fusion(consumer):
+def test_dead_gather_is_eliminated_before_fusion(consumer):
     def model(x, i, j, a, b):
         value = x[:, i.reshape(-1), j]
         if consumer == "addmm":
@@ -183,33 +141,25 @@ def test_dead_gather_keeps_input_checks_through_fusion(consumer):
     assert "getitem" not in mod
     runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
     torch.testing.assert_close(runner(*args), gm(*args))
-    candidate = build_runner(make_fusion_candidate(mod), kernel_compiler=lambda *_: lambda *_: pytest.fail("Reached kernel"))
-    for index, bad in ((args[1][0], 4), (args[2], -6)):
-        index[1] = bad
-        for plan in (runner, candidate):
-            with pytest.raises(IndexError):
-                validate_runner(plan, lambda *_: pytest.fail("Reached reference"), args)
-        index[1] = -1
-        torch.testing.assert_close(runner(*args), gm(*args))
+    assert "getitem" not in make_fusion_candidate(mod)
 
 
-@pytest.mark.parametrize("bag_first", [True, False])
 @pytest.mark.parametrize("bag_live", [True, False])
-def test_dead_and_live_accesses_check_inputs_in_source_order(bag_first, bag_live):
+def test_only_live_index_operation_is_launched(bag_live):
     def model(x, i, j, table, rows, offsets):
-        if bag_first:
-            bag = torch.nn.functional.embedding_bag(rows, table, offsets, mode="sum")
+        bag = torch.nn.functional.embedding_bag(rows, table, offsets, mode="sum")
         gathered = x[:, i, j]
-        if not bag_first:
-            bag = torch.nn.functional.embedding_bag(rows, table, offsets, mode="sum")
         return bag.type_as(gathered) if bag_live else gathered.type_as(bag)
 
-    args = (torch.randn(2, 3, 4), torch.tensor([3]), torch.tensor([1]), torch.randn(2, 4), torch.tensor([-1]), torch.tensor([0]))
+    tensors = (torch.randn(2, 3, 4), torch.tensor([2]), torch.tensor([1]), torch.randn(2, 4), torch.tensor([1]), torch.tensor([0]))
+    args = tuple(t.to("meta") for t in tensors)
     mod = fx_to_relax(torch.fx.symbolic_trace(model), args)
-    runner = build_runner(mod, kernel_compiler=lambda *_: lambda *_: pytest.fail("Reached kernel"))
+    launches = []
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda *inputs: launches.append(inputs))
     assert runner.kernel_count == 1
-    with pytest.raises(RuntimeError if bag_first else IndexError):
-        runner(*args)
+    runner(*args)
+    operands, = launches
+    assert operands[0] is (args[4] if bag_live else args[0])
 
 
 @pytest.mark.parametrize("i", [torch.tensor([0.0, 1.0]), torch.tensor([0]), torch.tensor([[0, 1]])])

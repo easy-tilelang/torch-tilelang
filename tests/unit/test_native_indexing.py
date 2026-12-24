@@ -1,4 +1,4 @@
-"""Native dispatch must check indices without compiling the consumer graph."""
+"""Native indexing must respect user dispatch, errors and side effect order."""
 
 import pytest
 import torch
@@ -9,7 +9,7 @@ from tests.unit._helpers import _cpu_backend
 
 
 @pytest.mark.parametrize("source", ["input", "view", "computed", "eliminated"])
-def test_native_dispatch_checks_live_indices_before_side_effects(monkeypatch, source):
+def test_native_dispatch_preserves_eager_side_effect_order(monkeypatch, source):
     def fn(data, indices):
         if source == "computed":
             indices = indices + 1
@@ -38,15 +38,18 @@ def test_native_dispatch_checks_live_indices_before_side_effects(monkeypatch, so
     torch.testing.assert_close(run(x, index), expected)
     assert not compiled and len(calls) == 1
     index[1] = 2 if source == "computed" else 3
-    with pytest.raises(IndexError, match="dimension 1"):
+    with pytest.raises(IndexError) as eager:
+        fn(x.clone(), index)
+    with pytest.raises(IndexError) as native:
         run(x, index)
-    assert len(calls) == 1
+    assert str(native.value) == str(eager.value)
+    assert len(calls) == 2
     index[1] = 1
     torch.testing.assert_close(run(x, index), expected)
-    assert not compiled and len(calls) == 2
+    assert not compiled and len(calls) == 3
 
 
-def test_native_checks_do_not_invoke_index_methods(monkeypatch):
+def test_native_indexing_does_not_invoke_index_methods(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x, i: x[:, i, i])
     x = torch.randn(2, 3, 5)
     index = torch.tensor([0, 1])
@@ -54,16 +57,16 @@ def test_native_checks_do_not_invoke_index_methods(monkeypatch):
     run = _cpu_backend(monkeypatch)(gm, (x, index))
 
     def unexpected(*args):
-        pytest.fail("Reading index bounds invoked a user method")
+        pytest.fail("Native indexing invoked a user method")
 
     index.cpu = index.reshape = unexpected
     torch.testing.assert_close(run(x, index), expected)
     index[-1] = 3
-    with pytest.raises(IndexError, match="dimension 1"):
+    with pytest.raises(IndexError, match="index 3 is out of bounds"):
         run(x, index)
 
 
-def test_native_bounds_follow_view_through_intermediate_operations(monkeypatch):
+def test_native_indexing_observes_reshaped_input(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x, i, j: x.reshape(2, -1, 4).relu()[:, i, j])
     x = torch.arange(24.)
     rows, cols = torch.tensor([0, 2]), torch.tensor([-5, 4])
@@ -80,7 +83,7 @@ def test_native_bounds_follow_view_through_intermediate_operations(monkeypatch):
     lambda x, table, i: table.to(x.reshape(-1))[:, i, i],
     lambda x, table, i: table.softmax(dim=-1, dtype=x.reshape(-1).dtype)[:, i, i],
 ], ids=["independent", "cast_target", "dtype_query"])
-def test_unrelated_view_keeps_early_bounds_check(monkeypatch, fn):
+def test_view_executes_once_before_native_indexing(monkeypatch, fn):
     gm = torch.fx.symbolic_trace(fn)
     x, table = torch.randn(2, 2), torch.randn(2, 3, 4)
     index = torch.tensor([0, 1])
@@ -94,12 +97,12 @@ def test_unrelated_view_keeps_early_bounds_check(monkeypatch, fn):
 
     x.reshape = observe
     index[1] = 3
-    with pytest.raises(IndexError, match="dimension 1"):
+    with pytest.raises(IndexError, match="index 3 is out of bounds"):
         run(x, table, index)
-    assert not calls
+    assert calls == [1]
     index[1] = 1
     torch.testing.assert_close(run(x, table, index), expected)
-    assert calls == [1]
+    assert calls == [1, 1]
 
 
 @pytest.mark.parametrize("override", ["reshape", "getitem", "instance"])
@@ -134,7 +137,7 @@ def test_native_index_dispatch_can_change_the_index_range(monkeypatch, override)
     assert len(calls) == part.fallback_calls == 1
 
 
-def test_native_bounds_follow_user_modes_and_restore_them_on_error(monkeypatch):
+def test_native_indexing_respects_user_modes_across_errors(monkeypatch):
     calls = []
 
     class OneBased(TorchDispatchMode):
@@ -159,13 +162,13 @@ def test_native_bounds_follow_user_modes_and_restore_them_on_error(monkeypatch):
     expected = gm(x, i - 1, j - 1)
     run = _cpu_backend(monkeypatch)(gm, (x, i, j))
     with ShiftColumn(), OneBased():
-        with pytest.raises(IndexError, match="index 3.*dimension 1"):
+        with pytest.raises(IndexError, match="index 3 is out of bounds"):
             run(x, i + 1, j)
         torch.testing.assert_close(run(x, i, j), expected)
     assert calls == ["getitem", "index"] * 2
 
 
-def test_native_bag_checks_transformed_rows_and_offsets(monkeypatch):
+def test_native_bag_uses_transformed_rows_and_offsets(monkeypatch):
     class OneBased(torch.overrides.TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
             if func is embedding_bag:
@@ -178,7 +181,6 @@ def test_native_bag_checks_transformed_rows_and_offsets(monkeypatch):
     run = _cpu_backend(monkeypatch)(gm, (i, w, o))
     with OneBased():
         torch.testing.assert_close(run(i, w, o), w[[0, 2]])
-        with pytest.raises(RuntimeError, match="index 3 outside"):
-            run(i + 1, w, o)
-        with pytest.raises(RuntimeError, match="offsets must start"):
-            run(i, w, o + 1)
+        torch.testing.assert_close(run(i.flip(0), w, o), w[[2, 0]])
+        o.fill_(1)
+        torch.testing.assert_close(run(i, w, o), torch.stack((torch.zeros_like(w[0]), w[0] + w[2])))

@@ -78,7 +78,7 @@ def prepare(inputs, config, width=None):
         return run
 
     # Only the fixed comparison overrides grouping. Keep the actual Dynamo,
-    # partition and runtime guard paths for the synchronized graph timings.
+    # partition and runtime paths for the synchronized graph timings.
     def lower(graph, args, **options):
         return import_partition(_rewrite_graph(graph), args, fuse_bags=True, horizontal_capacity=width, **options)
 
@@ -156,8 +156,7 @@ def run(device, target, bags, shared, rounds):
     plans["baseline"] = prepare(inputs, config, width=0)
     plans["optimized"], selection = prepare_optimized(inputs, config)
 
-    # Every captured output must track the live index buffers. Validate before
-    # replaying the raw kernels, which bypass all graph-level bounds checks.
+    # Verify that both graph calls and raw kernels read the updated index buffers.
     for indices in dict.fromkeys(inputs[::3]):
         indices.random_(0, _ROWS)
     expected = eager()

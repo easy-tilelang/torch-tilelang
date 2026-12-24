@@ -59,7 +59,7 @@ _TABLE = (2, FLOAT_DTYPES)
 
 
 def match_embedding_bag(func):
-    """Verify the full reduction before binding guards or rebuilding its loop."""
+    """Verify the full reduction before rebuilding its loop."""
     buffers = match_buffers(func, _INDICES, _INDICES, _TABLE, _TABLE)
     if buffers is None:
         return None

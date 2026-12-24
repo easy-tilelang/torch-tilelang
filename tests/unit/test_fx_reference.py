@@ -210,7 +210,7 @@ def test_tensor_override_bypasses_cached_plan_and_candidate_validation(monkeypat
     assert part.compiled_calls == 2 and part.fallback_reason is None
 
 
-def test_tensor_override_keeps_dynamic_checks_before_reference(monkeypatch):
+def test_tensor_override_preserves_side_effects_before_native_index_error(monkeypatch):
     x = torch.randn(2, 3, 4)
     index = torch.tensor([0, 1])
     gm = torch.fx.symbolic_trace(lambda x, i: x.relu()[:, i, i])
@@ -235,9 +235,10 @@ def test_tensor_override_keeps_dynamic_checks_before_reference(monkeypatch):
     part, = run.graph_report.partitions
     assert part.fallback_calls == 1 and part.fusion_decision is None and len(calls) == 1
     index.fill_(3)
-    with pytest.raises(IndexError, match="dimension 1"):
+    with pytest.raises(IndexError, match="index 3 is out of bounds"):
         run(x, index)
-    assert len(calls) == 1
+    assert len(calls) == 2
+    torch.testing.assert_close(x, initial + 2)
 
 
 @pytest.mark.parametrize("warm", [True, False])

@@ -17,20 +17,19 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 
 from .capabilities.inference import discard_unreliable_cast_metadata
 from .capabilities.registry import MODULES
-from .capabilities.views import is_dtype_query
 from .compat import profiler
 from .compat.tilelang import KernelReport, resolve_graph_context, resolved_config
 from .compile_stats import phase
 from .config import GraphConfig
 from .debug import DebugSession, record, report_timing
 from .frontend import UnsupportedGraphError, _has_forward_hooks, import_partition, validate_inputs
-from .fx_embedding_bag import BAG_SUM_TARGETS, materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
+from .fx_embedding_bag import materialize_embedding_bag_outputs as _materialize_embedding_bag_outputs
 from .fx_ops import (
     CAST_METHODS, UnsupportedMatmulMode, autocast_dtype, cast_args, has_global_forward_hooks, is_plain_module,
     is_plain_reshape_source, is_plain_tensor, npu_matmul_mode, paired_index, paired_index_args, rms_norm_argument_reason,
     reshape_contiguous, transpose_view_input,
 )
-from .fx_reference import PLAIN_TENSORS, PartitionSources, can_profile_reference, has_dispatch_mode, requires_native_dispatch
+from .fx_reference import PartitionSources, can_profile_reference, requires_native_dispatch
 from .fx_views import materialize_views, rewrite_bmm_transposes
 from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
 from .ordered import NativeNodeReport, partition_in_order
@@ -88,29 +87,16 @@ def _expand_rms_norm_modules(gm):
 
 
 def _view_dependencies(graph):
-    """Track explicit views for dispatch, and which can change an indexed read."""
-    views, access_views, operands = set(), set(), set()
+    """Find partition inputs whose view methods can affect dispatch."""
+    views = set()
     for node in reversed(graph.nodes):
-        if node.op == "call_method" and node.target in CAST_METHODS and (node in views or node in operands):
-            # Only the receiver can supply the shape or alias the result.
-            source = cast_args(node).input
-            for dependencies in (views, access_views, operands):
-                if node in dependencies:
-                    dependencies.add(source)
-        elif node.target in (paired_index, *BAG_SUM_TARGETS) or (node in operands and not is_dtype_query(node)):
-            operands.update(node.all_input_nodes)
         if node.target is reshape_contiguous:
             views.add(node.args[0])
-            if node in operands:
-                access_views.add(node.args[0])
-
-    inputs = [node for node in graph.nodes if node.op == "placeholder"]
-
-    def positions(nodes):
-        return frozenset(i for i, node in enumerate(inputs) if node in nodes)
-
-    # An access without views still needs checks for custom dispatch modes.
-    return positions(views), positions(access_views) if operands else None
+        elif node in views and node.op == "call_method" and node.target in CAST_METHODS:
+            # Only the receiver can supply the shape or alias the result.
+            views.add(cast_args(node).input)
+    inputs = (node for node in graph.nodes if node.op == "placeholder")
+    return frozenset(i for i, node in enumerate(inputs) if node in views)
 
 
 def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
@@ -183,33 +169,12 @@ class _CompiledPartition(torch.nn.Module):
         self.config = config
         self.report = report
         self._has_transpose_views = any(transpose_view_input(node) is not None for node in original.graph.nodes)
-        self._view_inputs, self._access_view_inputs = _view_dependencies(original.graph)
+        self._view_inputs = _view_dependencies(original.graph)
         self._plans: list[_CompiledPartition._Plan] = []
         self._reported_plan = None
         self._target_backend = report.target_backend
         self.debug_session: DebugSession | None = None
         self._compile_lock = threading.Lock()
-
-    def _prepare_dispatch(self, args):
-        from .guards import check_native_guards, guard_native_accesses
-
-        reason = "Custom tensor dispatch requires native Torch"
-        reference = self.reference.forward
-        if self._access_view_inputs is None:
-            return reference, reason, None
-        # A custom view may change the index values or the table dimensions.
-        if (has_dispatch_mode() or any(type(value) not in PLAIN_TENSORS for value in args)
-                or any(not is_plain_reshape_source(args[i]) for i in self._access_view_inputs)):
-            return guard_native_accesses(reference), reason, None
-        # Preserve early bounds errors before unrelated user side effects.
-        with torch.no_grad():
-            try:
-                with phase("import"):
-                    mod = import_partition(self.original, args, require_npu=True)
-            except UnsupportedGraphError as error:
-                return reference, str(error), None
-            check_native_guards(mod, args)
-        return reference, reason, None
 
     def _prepare(self, args):
         from .fusion import compare_native, validate_runner
@@ -236,16 +201,12 @@ class _CompiledPartition(torch.nn.Module):
         record("event", "baseline", runner=baseline, validation="passed", kernels=baseline.kernel_count)
         mode = "FP32" if baseline.requires_fp32_matmul else None
         if not baseline.kernel_count:
-            # DCE can leave only aliases, views and input guards. Run those
-            # instructions on every call, with no fusion or timing to do.
+            # DCE can leave only aliases and views, with no kernels to time.
             return baseline, None, mode
-        # An unguarded single launch can compare its schedules with Torch
-        # directly. Rewrites with index checks must retain those guards.
-        native = (self.config.compare_native and device.type == "npu"
-                  and not baseline.has_runtime_guards and can_profile_reference(args))
+        native = self.config.compare_native and device.type == "npu" and can_profile_reference(args)
         joint = native and baseline.kernel_count == 1
         runner = self._optimize(mod, baseline, args, pool, joint)
-        if native and not runner.has_runtime_guards:
+        if native:
             compare_native(runner, self.reference, args, device, pool=pool if joint and runner.runner is baseline else None)
         if self.debug_session is not None and not self.debug_session.closed:
             report_timing(baseline, getattr(runner, "runner", runner), args)
@@ -291,12 +252,13 @@ class _CompiledPartition(torch.nn.Module):
         return KernelComparison(selected)
 
     def _new_plan(self, signature, args):
-        prepare = self._prepare_dispatch if signature is None else self._prepare
-        if self.debug_session is None or self.debug_session.closed:
-            runner, reason, mode = prepare(args)
-        else:
-            with self.debug_session.capture(self.report.name, args):
-                runner, reason, mode = prepare(args)
+        debug = self.debug_session is not None and not self.debug_session.closed
+        with self.debug_session.capture(self.report.name, args) if debug else nullcontext():
+            if signature is None:
+                runner, reason, mode = self.reference.forward, "Custom tensor dispatch requires native Torch", None
+            else:
+                runner, reason, mode = self._prepare(args)
+            if debug:
                 record("event", "final", fallback=reason, execution=getattr(runner, "execution_backend", None),
                        decision=getattr(runner, "backend_decision", None) or getattr(runner, "fusion_decision", None))
                 record("finish", runner)
