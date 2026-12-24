@@ -1,13 +1,13 @@
 """Check NPU input specialization when storage changes between calls."""
 
 from collections import Counter
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import GraphConfig, build_runner, fx_to_relax
+from torch_tilelang import GraphConfig, build_runner, fx_to_relax, layout
 from torch_tilelang.frontend import UnsupportedGraphError
 
 from tests.ascend._targets import runtime_targets
@@ -112,9 +112,9 @@ def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, tar
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-def test_cache_hit_queries_physical_format_once_per_tensor(target, kernel_count_timer):
-    import torch_npu
-
+def test_cache_hit_queries_physical_format_once_per_tensor(target, kernel_count_timer, monkeypatch):
+    query = Mock(wraps=layout._npu_format_query())
+    monkeypatch.setattr(layout, "_npu_format_query", lambda: query)
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)
@@ -122,14 +122,45 @@ def test_cache_hit_queries_physical_format_once_per_tensor(target, kernel_count_
     run = backend(gm, (x, y))
     torch.testing.assert_close(run(x, y), gm(x, y))
     for inputs in ((x, y), (x, x), (x, y)):
-        with patch.object(torch_npu, "get_npu_format", wraps=torch_npu.get_npu_format) as query:
-            actual = run(*inputs)
+        query.reset_mock()
+        actual = run(*inputs)
         assert Counter(id(call.args[0]) for call in query.call_args_list) == {id(tensor): 1 for tensor in inputs}
         torch.testing.assert_close(actual, gm(*inputs))
     (part,) = reports[0].partitions
     assert part.compiled_calls == 4 and part.fallback_calls == 0
     assert kernel_count_timer == [(2, 1)]
     assert part.fusion_decision.accepted and part.kernel_count == 1
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_cached_host_indices_only_register_device_inputs(target, monkeypatch):
+    gm = torch.fx.symbolic_trace(lambda i, x, j: x[:, i, j])
+    x = torch.arange(24, device="npu", dtype=torch.float32).reshape(2, 3, 4)
+    i, j = torch.tensor([0, 1]), torch.tensor([1, 2])
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    run = backend(gm, (i, x, j))
+    torch.testing.assert_close(run(i, x, j), gm(i, x, j))
+
+    registered = []
+    record_stream = torch.Tensor.record_stream
+
+    def observe(value, stream):
+        registered.append((id(value), stream))
+        return record_stream(value, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", observe)
+    stream = torch.npu.Stream()
+    fresh = x.clone()
+    i[0], j[1] = 2, 3
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        result = run(i, fresh, j)
+    torch.npu.current_stream().wait_stream(stream)
+    assert registered == [(id(fresh), stream)]
+    torch.testing.assert_close(result, gm(i, fresh, j))
+    (part,) = reports[0].partitions
+    assert part.compiled_calls == 2 and not part.fallback_calls
 
 
 @tilelang.testing.requires_ascend

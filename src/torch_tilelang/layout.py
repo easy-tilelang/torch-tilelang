@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
@@ -60,7 +62,18 @@ def is_dense_transpose(value: torch.Tensor) -> bool:
 
 # ACL NCHW, ND, NCDHW, NC and NCL store logical axes in order. FRACTAL_NZ,
 # for example, can report the very same Torch shape and stride.
-_LINEAR_FORMATS = (0, 2, 30, 35, 47)
+_LINEAR_FORMATS = frozenset((0, 2, 30, 35, 47))
+
+
+@cache
+def _npu_format_query():
+    """Resolve the integer Torch operator once, never cache a tensor's format."""
+    from torch_npu import get_npu_format
+
+    # The Python API may wrap the same dispatcher result in a Format enum.
+    # Older integrations can still use that API without a registered packet.
+    packet = getattr(torch.ops.npu, "get_npu_format", None)
+    return getattr(packet, "op", get_npu_format)
 
 
 def has_linear_npu_storage(value: torch.Tensor) -> bool:
@@ -73,9 +86,7 @@ def has_linear_npu_storage(value: torch.Tensor) -> bool:
     # override it even when ordinary arithmetic on the tensor works.
     if type(value) not in (torch.Tensor, torch.nn.Parameter):
         return False
-    from torch_npu import get_npu_format
-
-    return int(get_npu_format(value)) in _LINEAR_FORMATS
+    return int(_npu_format_query()(value)) in _LINEAR_FORMATS
 
 
 def make_input_guard(inputs):
@@ -90,6 +101,7 @@ def make_input_guard(inputs):
         return None
     alignment = tuple(4 * value.element_size() for value in inputs)
     npu_indices = tuple(i for i, value in enumerate(inputs) if value.device.type == "npu")
+    query = _npu_format_query() if npu_indices else None
 
     def matches(args):
         if len(args) != len(alignment) or not check(*args):
@@ -98,11 +110,10 @@ def make_input_guard(inputs):
         for value, width in zip(args, alignment):
             if value.storage_offset() or value.data_ptr() % width or value.is_neg():
                 return False
-        if npu_indices:
-            from torch_npu import get_npu_format
-
-            return all(get_npu_format(args[i]) in _LINEAR_FORMATS for i in npu_indices)
-        return True
+        if query is None:
+            return True
+        tensors = args if len(npu_indices) == len(args) else (args[i] for i in npu_indices)
+        return _LINEAR_FORMATS.issuperset(map(query, tensors))
 
     return matches
 
