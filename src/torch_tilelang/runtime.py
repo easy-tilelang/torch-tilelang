@@ -13,6 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
+from operator import itemgetter
 
 import torch
 
@@ -293,6 +294,22 @@ def _record_input_stream(inputs, device):
                 value.record_stream(stream)
 
 
+def _read_operands(slots, transposed):
+    """Bind slot positions, never the tensors supplied by a particular invocation."""
+    if transposed:
+        def read(values):
+            buffers = [values[i] for i in slots]
+            for i in transposed:
+                buffers[i] = buffers[i].t()
+            return tuple(buffers)
+        return read
+    if len(slots) > 1:
+        return itemgetter(*slots)
+    if slots:
+        return lambda values: (values[slots[0]],)
+    return lambda values: ()
+
+
 class NativeRunner:
     """Replay the pure, pre-rewrite FX region with the same partition ABI."""
 
@@ -543,19 +560,20 @@ class TorchGraphRunner:
                     shape = shape[::-1]
                 allocations.append((shape, spec.dtype))
             returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
+            read = _read_operands(operands, transposed_inputs)
+            if not returns_tuple:
+                shape, dtype = allocations[0]
 
             def launch(values, device):
+                if not returns_tuple:
+                    output = torch.empty(shape, dtype=dtype, device=device)
+                    kernels[key](*(read(values) + (output,)))
+                    return output.t() if transposed_outputs else output
                 outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
-                if transposed_inputs:
-                    buffers = [values[index] for index in operands]
-                    for i in transposed_inputs:
-                        buffers[i] = buffers[i].t()
-                    kernels[key](*buffers, *outputs)
-                else:
-                    kernels[key](*(values[index] for index in operands), *outputs)
+                kernels[key](*(read(values) + outputs))
                 if transposed_outputs:
                     outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))
-                return outputs if returns_tuple else outputs[0]
+                return outputs
 
             slot = emit(operands, launch)
             if not returns_tuple:
@@ -676,9 +694,7 @@ class TorchGraphRunner:
                 raise UnsupportedGraphError(f"This graph is incompatible with NPU autocast to {amp_dtype}")
 
     def __call__(self, *args):
-        return self._run_with_storage_formats(args, {})
-
-    def _run_with_storage_formats(self, args, linear_storage_by_id: dict[int, bool]):
+        linear_storage_by_id = {}
         if len(args) != len(self.input_specs):
             raise ValueError(f"Graph expects {len(self.input_specs)} inputs, got {len(args)}")
         if not args:
@@ -706,6 +722,14 @@ class TorchGraphRunner:
                 or (value.requires_grad and torch.is_grad_enabled())
             ):
                 raise ValueError("Graph input does not match its compiled shape, dtype, device, or layout")
+        return self._execute_validated(args, device)
+
+    def _execute_validated(self, args, device):
+        """Run after direct validation or an exact partition plan match.
+
+        The partition checks the current call's tensor metadata, storage and
+        dispatch. Stream ownership and value-dependent work remain per call.
+        """
         values = list(args) + [None] * (self._num_slots - len(args))
 
         # The existing kernel adapter supplies Torch's current NPU stream to

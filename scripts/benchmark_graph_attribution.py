@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import torch
 from torch_tilelang import GraphConfig, build_runner, make_backend
-from torch_tilelang.backend import _signature
+from torch_tilelang.backend import _CompiledPartition, _signature
 from torch_tilelang.fusion import make_fusion_candidate
 from torch_tilelang.runtime import TorchGraphRunner
 
@@ -89,19 +89,25 @@ def prepare(name, target, device):
 
 
 def capture_partition(fn):
-    """Cached partitions enter the runner directly with per-call storage formats."""
-    runners = []
-    run = TorchGraphRunner._run_with_storage_formats
+    """Capture the actual cached signature and argument slots used for this call."""
+    plans = []
+    select = _CompiledPartition._select_plan
 
-    def capture_runner(runner, args, linear_storage_by_id):
-        runners.append((runner, args, linear_storage_by_id))
-        return run(runner, args, linear_storage_by_id)
+    def capture(partition, signature, args):
+        plan, cached = select(partition, signature, args)
+        if cached:
+            plans.append((plan, args))
+        return plan, cached
 
-    with patch.object(TorchGraphRunner, "_run_with_storage_formats", capture_runner):
+    with patch.object(_CompiledPartition, "_select_plan", capture):
         launches, _ = kernel_replay.capture_launches(fn)
-    if len(runners) != 1:
-        raise RuntimeError(f"Expected one warmed partition execution, captured {len(runners)}")
-    return launches, *runners[0]
+    if len(plans) != 1:
+        raise RuntimeError(f"Expected one warmed partition execution, captured {len(plans)}")
+    plan, args = plans[0]
+    runner = getattr(plan.runner, "runner", plan.runner)
+    if not isinstance(runner, TorchGraphRunner):
+        raise RuntimeError("Expected a compiled partition")
+    return launches, runner, args, plan
 
 
 def host_round(fn, samples=51):
@@ -116,7 +122,7 @@ def host_round(fn, samples=51):
     return statistics.median(times)
 
 
-def host_probes(launches, runner, inputs, linear_storage_by_id, rounds):
+def host_probes(launches, runner, inputs, plan, rounds):
     # All three workloads use one output per native call; keep native outputs
     # alive during replay, so no allocation, layout conversion or graph wrapper
     # runs inside the adapter submission probe.
@@ -126,14 +132,14 @@ def host_probes(launches, runner, inputs, linear_storage_by_id, rounds):
         return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype, device in allocations]
 
     def signature():
-        return _signature(inputs, transpose_views=runner.has_transpose_views, linear_storage_by_id={})
+        return _signature(inputs, transpose_views=runner.has_transpose_views, previous=plan)
 
     probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": kernel_replay.preallocated(launches)}
     results = {name: [host_round(fn) for _ in range(rounds)] for name, fn in probes.items()}
-    # Retain the actual input validation, stream recording and slot setup.
+    # The signature probe above covers input validation. Keep stream recording and slot setup.
     # Returning the first input makes this a host-only control invocation.
     with patch.object(runner, "_execution_plan", ()), patch.object(runner, "_result_slot", 0):
-        enter = partial(runner._run_with_storage_formats, inputs, linear_storage_by_id)
+        enter = partial(runner._execute_validated, inputs, plan.signature.device)
         results["runner_entry"] = [host_round(enter) for _ in range(rounds)]
     return results
 
@@ -201,7 +207,7 @@ def validate_device_profile(profile, part):
 
 def run(name, target, device, rounds):
     variants, report, args = prepare(name, target, device)
-    launches, runner, inputs, formats = capture_partition(variants["compiled"])
+    launches, runner, inputs, plan = capture_partition(variants["compiled"])
     part, = report.partitions
     backend = runner.backend_context.module.name
     if (not launches or len(launches) != part.kernel_count or part.target_backend != backend
@@ -223,7 +229,7 @@ def run(name, target, device, rounds):
         "kernel_symbols": [str(kernel.prim_func.attrs["global_symbol"]) for kernel, _ in launches],
         "adapters": sorted({type(kernel.adapter).__name__ for kernel, _ in launches}),
         "timing": measurements["scopes"][name], "timing_protocol": measurements["protocol"],
-        "isolated_host_us": host_probes(launches, runner, inputs, formats, rounds), "device_profile": profile,
+        "isolated_host_us": host_probes(launches, runner, inputs, plan, rounds), "device_profile": profile,
     }
 
 
