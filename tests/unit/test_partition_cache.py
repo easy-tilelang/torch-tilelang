@@ -2,10 +2,13 @@
 
 import weakref
 
+import pytest
 import torch
 
 from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler
-from torch_tilelang.backend import _CompiledPartition
+from torch_tilelang import runtime
+from torch_tilelang.backend import PartitionReport, _CompiledPartition, _signature
+from torch_tilelang.config import GraphConfig
 
 
 def test_partition_reuses_compiled_and_fallback_plans(monkeypatch):
@@ -73,3 +76,53 @@ def test_reshape_dispatch_changes_do_not_displace_plain_plan(monkeypatch):
         torch.testing.assert_close(run(x), gm(x))
         assert part.compiled and part.fusion_decision is decision
     assert (part.compiled_calls, part.fallback_calls) == (3, 2)
+
+
+def test_cached_partition_skips_duplicate_layout_validation_but_direct_runner_checks(monkeypatch):
+    _cpu_backend(monkeypatch)
+    gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+    part = _CompiledPartition(gm, GraphConfig(), PartitionReport("add"))
+    x, y = torch.randn(4, 4), torch.randn(4, 4)
+    first = part(x, y)
+    saved = first.clone()
+    plan = part._reported_plan
+    checks = []
+    original = runtime.input_layout_reason
+
+    def observe(value, **kwargs):
+        checks.append(id(value))
+        return original(value, **kwargs)
+
+    monkeypatch.setattr(runtime, "input_layout_reason", observe)
+    for inputs in ((y, y), (-x, y), (y, x)):
+        torch.testing.assert_close(part(*inputs), gm(*inputs))
+        assert part._reported_plan is plan
+    assert not checks
+    torch.testing.assert_close(first, saved)
+    with pytest.raises(ValueError, match="layout"):
+        plan.runner(x.t(), y)
+    assert checks
+
+
+def test_guarded_signature_tracks_live_storage_and_tensor_metadata(monkeypatch):
+    _cpu_backend(monkeypatch)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
+    part = _CompiledPartition(gm, GraphConfig(), PartitionReport("relu"))
+    base = torch.arange(-12., 12.)
+    x = base[:16].view(4, 4)
+    part(x)
+    plan = part._reported_plan
+    if plan.input_guard is not None:
+        assert _signature((x.clone(),), previous=plan) is plan.signature
+    # DLPack rebases the slice to offset zero without aligning the physical pointer.
+    unaligned = torch.from_dlpack(base[1:17]).view_as(x)
+    assert unaligned.storage_offset() == 0
+    for changed in (unaligned, base[4:20].view_as(x), x.t(), x.view(2, 8), x.double(), x._neg_view(), x.clone().requires_grad_()):
+        assert _signature((changed,), previous=plan) == _signature((changed,)) != plan.signature
+    with torch.no_grad():
+        assert _signature((x,), previous=plan) != plan.signature
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert _signature((x,), previous=plan) != plan.signature
+    x.set_(unaligned)
+    torch.testing.assert_close(part(x), gm(x))
+    assert part._reported_plan is not plan

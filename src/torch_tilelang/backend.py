@@ -31,7 +31,7 @@ from .fx_ops import (
 )
 from .fx_reference import PartitionSources, can_profile_reference, requires_native_dispatch
 from .fx_views import materialize_views, rewrite_bmm_transposes
-from .layout import _linear_storage_for_call, compute_device, input_offset_alignment
+from .layout import _linear_storage_for_call, compute_device, input_offset_alignment, make_input_guard
 from .ordered import NativeNodeReport, partition_in_order
 from .runtime import KernelPool, build_runner
 
@@ -99,11 +99,28 @@ def _view_dependencies(graph):
     return frozenset(i for i, node in enumerate(inputs) if node in views)
 
 
-def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
+@dataclass(frozen=True, slots=True)
+class _Signature:
+    device: torch.device | None
+    grad_enabled: bool
+    autocast: torch.dtype | None
+    tensors: tuple
+
+
+def _signature(args, *, transpose_views=False, previous=None):
     if transpose_views and not all(is_plain_tensor(value) for value in args):
         # Unsupported tensor subclasses can override even shape/stride queries.
         return ("unsupported matrix transpose operand", tuple(type(value) for value in args))
-    result = [torch.is_grad_enabled(), autocast_dtype(compute_device(args))]
+    device = compute_device(args)
+    grad, amp = torch.is_grad_enabled(), autocast_dtype(device)
+    # Only the signature is reused. The locked lookup still checks matmul
+    # precision, reshape dispatch and pending measurements on the selected plan.
+    if (previous is not None and previous.input_guard is not None
+            and grad == previous.signature.grad_enabled and amp == previous.signature.autocast
+            and previous.input_guard(args)):
+        return previous.signature
+    result = []
+    linear_storage_by_id = {}
     for value in args:
         if isinstance(value, torch.Tensor):
             layout = value.layout
@@ -117,7 +134,7 @@ def _signature(args, *, transpose_views=False, linear_storage_by_id=None):
             result.append((tuple(value.shape), value.dtype, value.device, layout, value.is_neg(), value.requires_grad))
         else:
             result.append((type(value), repr(value)))
-    return tuple(result)
+    return _Signature(device, grad, amp, tuple(result))
 
 
 def _build_fusion_runner(mod, config, pool):
@@ -144,13 +161,14 @@ class _CompiledPartition(torch.nn.Module):
 
     @dataclass(slots=True)
     class _Plan:
-        signature: tuple | None
+        signature: _Signature | tuple | None
         runner: Callable
         fallback_reason: str | None
         matmul_mode: str | None = None
         reshape_dispatch: tuple[tuple[int, bool], ...] = ()
         retry_interval: int = 0
         remaining: int = 0
+        input_guard: Callable | None = None
 
         def retry_due(self):
             if not self.retry_interval:
@@ -271,7 +289,8 @@ class _CompiledPartition(torch.nn.Module):
             # when standard dispatch is restored on any such input.
             dispatch = tuple((i, False) for i, value in enumerate(args) if not is_plain_reshape_source(value))
         pending = getattr(runner, "measurement_pending", False) and compute_device(args).type == "npu"
-        return self._Plan(signature, runner, reason, mode, dispatch, retry_interval=int(pending))
+        guard = make_input_guard(args) if reason is None else None
+        return self._Plan(signature, runner, reason, mode, dispatch, retry_interval=int(pending), input_guard=guard)
 
     def _select_plan(self, signature, args):
         if signature is None:
@@ -325,9 +344,8 @@ class _CompiledPartition(torch.nn.Module):
         self._reported_plan = plan
 
     def forward(self, *args):
-        linear_storage_by_id = {}
         signature = None if requires_native_dispatch(args, view_inputs=self._view_inputs) else _signature(
-            args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id
+            args, transpose_views=self._has_transpose_views, previous=self._reported_plan
         )
         with self._compile_lock:
             plan, cached = self._select_plan(signature, args)
@@ -340,9 +358,9 @@ class _CompiledPartition(torch.nn.Module):
             else:
                 self.report.fallback_calls += 1
         if cached:
-            run_with_storage_formats = getattr(plan.runner, "_run_with_storage_formats", None)
-            if run_with_storage_formats is not None:
-                return run_with_storage_formats(args, linear_storage_by_id)
+            execute = getattr(plan.runner, "_execute_validated", None)
+            if execute is not None:
+                return execute(args, signature.device)
         return plan.runner(*args)
 
 

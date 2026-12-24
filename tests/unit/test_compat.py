@@ -47,6 +47,55 @@ def test_preflight_checks_the_codegen_used_by_tilelang(monkeypatch, device_compi
         graph_tilelang.resolve_graph_context(config, source_only=source_only)
 
 
+@pytest.mark.parametrize("profile", [False, True])
+def test_preallocated_kernel_keeps_stream_setup_and_live_arguments(monkeypatch, profile):
+    from unittest.mock import Mock, call
+
+    pytest.importorskip("tilelang.engine.host_mapped")
+    from tilelang.engine.param import KernelParam
+    from tilelang.jit.adapter import tvm_ffi
+    from tilelang.jit.kernel import JITKernel
+    from tvm import te
+
+    from tests.unit._helpers import _require_native_ascend
+
+    if not hasattr(tvm_ffi.TVMFFIKernelAdapter, "get_exportable_executable"):
+        pytest.skip("TileLang does not expose the preallocated executable")
+    config = GraphConfig(target="ascendc")
+    _require_native_ascend(config)
+    monkeypatch.setenv("TILELANG_ASCEND_PROFILE", str(int(profile)))
+    source = te.placeholder((2,), name="source")
+    result = te.compute((2,), lambda i: source[i] + source[i])
+    func = te.create_prim_func([source, result])
+    params = [KernelParam.from_buffer(func.buffer_map[p]) for p in func.params]
+    context = graph_tilelang.resolve_graph_context(config)
+    kernel = JITKernel(func, out_idx=[], backend_context=context, from_database=True)
+    adapter = tvm_ffi.TVMFFIKernelAdapter(params, [], kernel.target, func)
+    kernel._set_adapter(adapter)
+    original = kernel.torch_function
+    # Exercise the real adapter, replacing only the hardware boundaries.
+    install = Mock()
+    monkeypatch.setattr(tvm_ffi, "_install_torch_stream_exchange", install)
+    adapter.executable = Mock()
+    prepare = Mock(wraps=adapter._prepare_torch_device)
+    monkeypatch.setattr(adapter, "_prepare_torch_device", prepare)
+    bound = graph_tilelang._bind_graph_kernel(kernel)
+    assert (bound is kernel) == profile
+    assert kernel.torch_function is original
+    a, b = (Mock(spec=torch.Tensor, device=SimpleNamespace(type="npu")) for _ in range(2))
+    assert bound(a, b) == []
+    assert bound(b, a) == []
+    with pytest.raises(ValueError, match="expected 2 inputs"):
+        bound(a)
+    install.assert_called_once()
+    assert prepare.call_count == (2 if profile else 1)
+    assert adapter.executable.call_args_list == [call(a, b), call(b, a)]
+    adapter.executable.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        bound(a, b)
+    assert adapter.executable.call_count == 3
+
+
 def _paired_trace():
     events = [{"name": "process_name", "pid": 1, "args": {"name": "Ascend Hardware"}}]
     for order in ("AB", "BA", "AB"):

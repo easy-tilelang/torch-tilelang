@@ -58,6 +58,11 @@ def is_dense_transpose(value: torch.Tensor) -> bool:
     return type(offset) is int and offset == 0 and all(type(s) is int for s in strides) and strides == (1, value.shape[0])
 
 
+# ACL NCHW, ND, NCDHW, NC and NCL store logical axes in order. FRACTAL_NZ,
+# for example, can report the very same Torch shape and stride.
+_LINEAR_FORMATS = (0, 2, 30, 35, 47)
+
+
 def has_linear_npu_storage(value: torch.Tensor) -> bool:
     """Torch strides describe raw addresses only for unblocked, axis-ordered storage."""
     if value.layout != torch.strided:
@@ -70,9 +75,36 @@ def has_linear_npu_storage(value: torch.Tensor) -> bool:
         return False
     from torch_npu import get_npu_format
 
-    # ACL NCHW, ND, NCDHW, NC and NCL all store logical axes in order.
-    # FRACTAL_NZ, for example, reports the very same Torch shape and stride.
-    return int(get_npu_format(value)) in (0, 2, 30, 35, 47)
+    return int(get_npu_format(value)) in _LINEAR_FORMATS
+
+
+def make_input_guard(inputs):
+    """Fast match for validated, aligned strided inputs. Never retain a live tensor."""
+    if any(value.device.type not in ("cpu", "npu") or input_offset_alignment(value) for value in inputs):
+        return None
+    try:
+        # Dynamo checks type, dispatch keys, device index, dtype, requires_grad,
+        # shape and all strides. Other builds can still use the full signature.
+        check = torch._C._dynamo.guards.TensorGuards(*inputs, dynamic_dims_sizes=None, dynamic_dims_strides=None).check
+    except (AttributeError, TypeError):
+        return None
+    alignment = tuple(4 * value.element_size() for value in inputs)
+    npu_indices = tuple(i for i, value in enumerate(inputs) if value.device.type == "npu")
+
+    def matches(args):
+        if len(args) != len(alignment) or not check(*args):
+            return False
+        # Even unchanged objects and Torch strides can acquire new storage.
+        for value, width in zip(args, alignment):
+            if value.storage_offset() or value.data_ptr() % width or value.is_neg():
+                return False
+        if npu_indices:
+            from torch_npu import get_npu_format
+
+            return all(get_npu_format(args[i]) in _LINEAR_FORMATS for i in npu_indices)
+        return True
+
+    return matches
 
 
 def _linear_storage_for_call(value: torch.Tensor, linear_storage_by_id: dict[int, bool] | None) -> bool:

@@ -1,5 +1,6 @@
 """Resolve existing TileLang targets and use its shared compiler/cache."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -96,7 +97,51 @@ def describe_kernel(kernel) -> KernelReport | None:
 def compile_kernel(func, config: GraphConfig):
     """Compile a scheduled PrimFunc with caller-owned output buffers."""
     func = named_primfunc(func, config)
-    return tilelang.compile(func, target=config.target, out_idx=[])
+    return _bind_graph_kernel(tilelang.compile(func, target=config.target, out_idx=[]))
+
+
+def _bind_graph_kernel(kernel):
+    """Bind the preallocated tensor ABI without mutating TileLang's cached kernel."""
+    try:
+        from tilelang.engine.host_mapped import get_host_mapped_params
+        from tilelang.jit.adapter import TVMFFIKernelAdapter
+        from tilelang.jit.kernel import JITKernel
+    except ImportError:
+        return kernel
+
+    if type(kernel) is not JITKernel or type(kernel.adapter) is not TVMFFIKernelAdapter:
+        return kernel
+    adapter, original = kernel.adapter, kernel.torch_function
+    get_executable = getattr(adapter, "get_exportable_executable", None)
+    if not callable(get_executable) or not isinstance(getattr(kernel, "target", None), Target) or kernel.target.kind.name != "ascend":
+        return kernel
+    # Preserve instrumentation, including TileLang's optional Torch host ranges.
+    if original is not adapter.func or hasattr(original, "__wrapped__"):
+        return kernel
+    if getattr(adapter, "result_idx", None) != [] or not getattr(adapter, "params", None):
+        return kernel
+    arity = len(adapter.params)
+    if kernel.prim_func is None or len(kernel.prim_func.buffer_map) != arity or get_host_mapped_params(kernel.prim_func):
+        return kernel
+    executable = None
+
+    def submit(*buffers):
+        nonlocal executable
+        if len(buffers) != arity or buffers[0].device.type != "npu":
+            return original(*buffers)
+        if executable is None:
+            # The first call loads the binary and installs Torch's stream exchange.
+            result = original(*buffers)
+            executable = get_executable()
+            return result
+        # The runner already provides every input and output in physical ABI order.
+        # Raw Torch tensors let TVM-FFI query the current stream for each launch.
+        executable(*buffers)
+        return []
+
+    bound = copy(kernel)
+    bound.torch_function = submit
+    return bound
 
 
 def lower_for_source(func, config: GraphConfig):

@@ -619,13 +619,13 @@
     <article id="flow-launch" class="flow-panel">
       <dl class="flow-io">
         <div><dt>输入</dt><dd><code>x [7, 65] · bias [65]</code></dd></div>
-        <div><dt>执行计划</dt><dd>命中缓存时直接复用计划</dd></div>
+        <div><dt>执行计划</dt><dd>核对本批输入后复用计划和内核参数槽位</dd></div>
         <div><dt>输出</dt><dd>PyTorch 张量 [7, 65]</dd></div>
       </dl>
       <div class="flow-sources">
         <span>源码</span>
         <a data-preview="signature" href="../src/torch_tilelang/backend.py">forward</a>
-        <a data-preview="execute" href="../src/torch_tilelang/runtime.py">_run_with_storage_formats</a>
+        <a data-preview="execute" href="../src/torch_tilelang/runtime.py">_execute_validated</a>
         <a class="guide" href="03_compilation.md#partition-plans">执行计划复用 →</a>
       </div>
     </article>
@@ -955,7 +955,7 @@
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "make_backend",
-    "start": 462,
+    "start": 480,
     "lines": [
       "        report = GraphReport()",
       "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
@@ -972,12 +972,11 @@
   "signature": {
     "file": "../src/torch_tilelang/backend.py",
     "symbol": "_CompiledPartition.forward",
-    "start": 327,
+    "start": 346,
     "lines": [
       "    def forward(self, *args):",
-      "        linear_storage_by_id = {}",
       "        signature = None if requires_native_dispatch(args, view_inputs=self._view_inputs) else _signature(",
-      "            args, transpose_views=self._has_transpose_views, linear_storage_by_id=linear_storage_by_id",
+      "            args, transpose_views=self._has_transpose_views, previous=self._reported_plan",
       "        )",
       "        with self._compile_lock:",
       "            plan, cached = self._select_plan(signature, args)",
@@ -990,9 +989,9 @@
       "            else:",
       "                self.report.fallback_calls += 1",
       "        if cached:",
-      "            run_with_storage_formats = getattr(plan.runner, \"_run_with_storage_formats\", None)",
-      "            if run_with_storage_formats is not None:",
-      "                return run_with_storage_formats(args, linear_storage_by_id)",
+      "            execute = getattr(plan.runner, \"_execute_validated\", None)",
+      "            if execute is not None:",
+      "                return execute(args, signature.device)",
       "        return plan.runner(*args)"
     ]
   },
@@ -1009,27 +1008,41 @@
   "execute-plan": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 547,
+    "start": 563,
     "lines": [
+      "            read = _read_operands(operands, transposed_inputs)",
+      "            if not returns_tuple:",
+      "                shape, dtype = allocations[0]",
+      "",
       "            def launch(values, device):",
+      "                if not returns_tuple:",
+      "                    output = torch.empty(shape, dtype=dtype, device=device)",
+      "                    kernels[key](*(read(values) + (output,)))",
+      "                    return output.t() if transposed_outputs else output",
       "                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)",
-      "                if transposed_inputs:",
-      "                    buffers = [values[index] for index in operands]",
-      "                    for i in transposed_inputs:",
-      "                        buffers[i] = buffers[i].t()",
-      "                    kernels[key](*buffers, *outputs)",
-      "                else:",
-      "                    kernels[key](*(values[index] for index in operands), *outputs)",
+      "                kernels[key](*(read(values) + outputs))",
       "                if transposed_outputs:",
       "                    outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))",
-      "                return outputs if returns_tuple else outputs[0]"
+      "                return outputs"
     ]
   },
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
-    "symbol": "TorchGraphRunner._run_with_storage_formats",
-    "start": 715,
+    "symbol": "TorchGraphRunner._execute_validated",
+    "start": 727,
     "lines": [
+      "    def _execute_validated(self, args, device):",
+      "        \"\"\"Run after direct validation or an exact partition plan match.",
+      "",
+      "        The partition checks the current call's tensor metadata, storage and",
+      "        dispatch. Stream ownership and value-dependent work remain per call.",
+      "        \"\"\"",
+      "        values = list(args) + [None] * (self._num_slots - len(args))",
+      "",
+      "        # The existing kernel adapter supplies Torch's current NPU stream to",
+      "        # TVM-FFI. Keep raw Torch tensors at this boundary instead of wrapping",
+      "        # them in TVM tensors, which would bypass that exchange hook.",
+      "        context = torch.npu.device(device) if device.type == \"npu\" else torch.device(device)",
       "        with context:",
       "            _record_input_stream(args, device)",
       "            for destination, execute, releases in self._execution_plan:",
@@ -1042,7 +1055,7 @@
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 724,
+    "start": 748,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1226,12 +1239,12 @@
   "compile": {
     "file": "../src/torch_tilelang/compat/tilelang.py",
     "symbol": "compile_kernel",
-    "start": 96,
+    "start": 97,
     "lines": [
       "def compile_kernel(func, config: GraphConfig):",
       "    \"\"\"Compile a scheduled PrimFunc with caller-owned output buffers.\"\"\"",
       "    func = named_primfunc(func, config)",
-      "    return tilelang.compile(func, target=config.target, out_idx=[])"
+      "    return _bind_graph_kernel(tilelang.compile(func, target=config.target, out_idx=[]))"
     ]
   },
   "elementwise": {

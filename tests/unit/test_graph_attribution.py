@@ -15,7 +15,7 @@ from tests.unit._helpers import _cpu_backend
 from torch_tilelang import build_runner
 
 
-def test_warmed_partition_captures_fused_launch_and_storage_formats(monkeypatch):
+def test_warmed_partition_captures_fused_launch_and_validated_plan(monkeypatch):
     class FusedAddRelu:
         def __call__(self, x, bias, out):
             # The physical kernel ABI sees the dense input and output bases.
@@ -29,12 +29,12 @@ def test_warmed_partition_captures_fused_launch_and_storage_formats(monkeypatch)
     variants, report, _ = attribution.prepare("transpose_add_relu", "ascendc", torch.device("cpu"))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: False, synchronize=lambda: None), raising=False)
 
-    launches, runner, inputs, formats = attribution.capture_partition(variants["compiled"])
+    launches, runner, inputs, plan = attribution.capture_partition(variants["compiled"])
     assert report.partitions[0].compiled_calls == 3
     assert len(launches) == runner.kernel_count == 1
-    assert set(formats) == {id(value) for value in inputs}
+    assert plan.signature.device == inputs[0].device
     torch.testing.assert_close(launches[0][1][-1].t(), variants["eager"](), check_stride=True)
-    attribution.host_probes(launches, runner, inputs, formats, rounds=1)
+    attribution.host_probes(launches, runner, inputs, plan, rounds=1)
     torch.testing.assert_close(variants["compiled"](), variants["eager"]())
 
 
