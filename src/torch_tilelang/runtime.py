@@ -288,9 +288,10 @@ class KernelPool:
 def _record_input_stream(inputs, device):
     """Keep inputs alive on the consuming stream for either execution plan."""
     if device.type == "npu":
-        stream = torch.npu.current_stream(device)
+        stream = torch.npu.current_stream(device.index)
         for value in inputs:
-            if value.device == device:
+            # Both plans admit only same-device tensors and CPU index vectors.
+            if not value.is_cpu:
                 value.record_stream(stream)
 
 
@@ -735,7 +736,7 @@ class TorchGraphRunner:
         # The existing kernel adapter supplies Torch's current NPU stream to
         # TVM-FFI. Keep raw Torch tensors at this boundary instead of wrapping
         # them in TVM tensors, which would bypass that exchange hook.
-        context = torch.npu.device(device) if device.type == "npu" else torch.device(device)
+        context = torch.npu.device(device.index) if device.type == "npu" else torch.device(device)
         with context:
             _record_input_stream(args, device)
             for destination, execute, releases in self._execution_plan:
