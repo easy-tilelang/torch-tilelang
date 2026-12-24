@@ -193,19 +193,28 @@ def make_tiled_simt_kernel(func, config, size, emit, *, prefix):
     return make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
 
 
-def make_grouped_simt_kernel(func, config, sizes, emit):
+def make_grouped_simt_kernel(func, config, sizes, emit, *, allocate=core_ranges, unroll=None):
     """Assign independent work to core ranges, with one VF per input group."""
     _, threads, cores = schedule_limits(config)
     core = tirx.Var("core", "int32")
-    ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
+    tiles = [(size + threads - 1) // threads for size in sizes]
+    ranges = allocate(tiles, cores)
     branches = []
     for i, (size, span) in enumerate(zip(sizes, ranges, strict=True)):
         thread = tirx.Var(f"thread_{i}", "int32")
         step = tirx.Var(f"step_{i}", "int32")
-        linear = (tirx.Cast("int64", step) * len(span) + (core - span.start)) * threads + thread
+        steps = (tiles[i] + len(span) - 1) // len(span)
+        factor = math.gcd(steps, unroll[i]) if unroll else 1
+        index = step
+        if factor > 1:
+            inner = tirx.Var(f"inner_{i}", "int32")
+            index = step * factor + inner
+        linear = (tirx.Cast("int64", index) * len(span) + (core - span.start)) * threads + thread
         store, allocations = emit(i, linear)
-        loop = tirx.For(step, 0, math.ceil(size / (threads * len(span))), tirx.ForKind.SERIAL,
-                        tirx.IfThenElse(linear < size, store, None))
+        body = tirx.IfThenElse(linear < size, store, None)
+        if factor > 1:
+            body = tirx.For(inner, 0, factor, tirx.ForKind.UNROLLED, body)
+        loop = tirx.For(step, 0, steps // factor, tirx.ForKind.SERIAL, body)
         # Dispatch outside SIMT so each VF captures only its own buffers.
         vf = make_simt_vf(loop, thread, threads, allocations, i)
         branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))

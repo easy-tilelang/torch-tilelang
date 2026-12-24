@@ -115,6 +115,57 @@ def core_ranges(tiles: Sequence[int], cores: int) -> list[range]:
     return spans
 
 
+def balanced_core_ranges(tiles: Sequence[int], cores: int, *, weights: Sequence[int]) -> list[range]:
+    """Minimize peak work, breaking ties by the number of serial rounds.
+
+    A core runs its groups sequentially. Each round processes at most one
+    tile per core. A weight is the relative cost of a full tile.
+    """
+    original = core_ranges(tiles, cores)
+    total = sum(tiles)
+    if total <= cores:
+        return original
+
+    work = [count * weight for count, weight in zip(tiles, weights, strict=True)]
+    target = (sum(work) + cores - 1) // cores
+    order = sorted(range(len(work)), key=work.__getitem__, reverse=True)
+
+    def plan(rounding=None):
+        spans = original.copy()
+        loads = [0] * cores
+        rounds = [0] * cores
+        for i in order:
+            if rounding is not None:
+                width = min(tiles[i], max(1, (work[i] + rounding) // target))
+                spans[i] = _lightest_range(loads, width)
+            width = len(spans[i])
+            steps = (tiles[i] + width - 1) // width
+            for core in spans[i]:
+                loads[core] += steps * weights[i]
+                rounds[core] += steps
+        return (max(loads), max(rounds)), spans
+
+    best, spans = plan()
+    if best == (target, (total + cores - 1) // cores):
+        return spans
+    # Rounding up lets a dominant group use the full grid. Rounding to
+    # nearest avoids crowding out smaller groups when several are large.
+    for rounding in (target - 1, target // 2):
+        peak, candidate = plan(rounding)
+        if peak < best:
+            best, spans = peak, candidate
+    return spans
+
+
+def _lightest_range(loads: list[int], width: int) -> range:
+    def cost(start):
+        window = loads[start:start + width]
+        return max(window), sum(window)
+
+    start = min(range(len(loads) - width + 1), key=cost)
+    return range(start, start + width)
+
+
 def vector_core_budget(device: torch.device, configured: int) -> int:
     """Respect the graph budget and the available vector cores on this NPU."""
     return min(configured, device_vector_cores(device) or configured)

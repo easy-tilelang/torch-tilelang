@@ -129,7 +129,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 13
+_CACHE_VERSION = 14
 
 
 def _key(plan: LoweredPlan, args):

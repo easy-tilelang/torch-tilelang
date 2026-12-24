@@ -172,6 +172,7 @@ print(mod["main"].script())
 
 - 含分组求和、索引点积或交替归一化标记的函数只匹配对应的专用实现。调度器会核对计算、索引和缓冲区布局，标记冲突或不匹配时报错。
 - 普通函数先尝试逐元素调度。带切片对齐或转置读取约束的函数必须在这里匹配。其他函数可以继续尝试拼接、索引、重排、[专用 Softmax](operators.md#reductions)、归约、矩阵乘及归约前后处理。
+- [拼接](operators.md#concat-schedule)和分组求和共用分组内核的生成逻辑。拼接按各段的长度和复制宽度估算工作量，可让大段和小段共享计算核。分组求和沿用按表分配计算核的策略。
 - [归约与矩阵乘](../src/torch_tilelang/schedules/ascend/operators.py)按形状选择并行方式。例如矩阵乘通常使用 Cube 分块，部分单列 FP32 输出可以直接计算行点积。Cube 尾块依赖 TileLang 的 `AscendInsertOOBPadding`，物理行跨度须能用有符号 32 位字节数表示。[跨度边界测试](../tests/unit/test_gemm_dma.py)
 - 基线找不到适用规则会抛出 `UnsupportedScheduleError`。新算子应先判断现有调度能否覆盖其计算，再决定是否增加规则。[扩展步骤](operators.md#add-operator)
 
