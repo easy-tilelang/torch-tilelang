@@ -341,7 +341,7 @@ class TorchGraphRunner:
     """
 
     def __init__(self, mod: tvm.IRModule, config: GraphConfig, kernel_compiler: Callable | None = None,
-                 *, native_compiler: Callable | None = None, pool=None):
+                 *, native_compiler: Callable | None = None, pool=None, reuse: TorchGraphRunner | None = None):
         self.mod = mod
         # An injected compiler can run on builds without Ascend support.
         self._requires_npu = kernel_compiler is None
@@ -456,7 +456,13 @@ class TorchGraphRunner:
             if transpose_indices:
                 func = func.with_attr(TIR_TRANSPOSE_ATTR, transpose_indices)
             try:
-                if pool is None:
+                # A rewrite may preserve a previously selected schedule that
+                # differs from the pool default. Only reuse unchanged dense ABIs.
+                if reuse is not None and name in reuse.kernels:
+                    if alignment or transpose_indices or not mod[name].same_as(reuse.mod[name]):
+                        raise UnsupportedGraphError(f"Cannot reuse changed graph kernel {name!r}")
+                    pending.append(lambda value=reuse.kernels[name]: value)
+                elif pool is None:
                     kernel = compiler(func, self.config)
                     pending.append(lambda value=kernel: value)
                 else:

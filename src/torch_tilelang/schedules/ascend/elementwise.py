@@ -15,6 +15,7 @@ from tvm import s_tir, tirx
 from ...config import GraphConfig, _ScheduleConfig, schedule_limits
 from ...horizontal import core_ranges
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
+from .producer import SimtTask
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _SCALAR_INTRINSICS = tuple(tvm.ir.Op.get(name) for name in ("tirx.exp", "tirx.sqrt", "tirx.rsqrt", "tirx.fabs"))
@@ -614,8 +615,8 @@ def _vector_memory_stages(value, output, decoded, vector_lane, width):
     return tirx.SeqStmt(stages), [*locals_.values(), result]
 
 
-def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:
-    """Schedule one pure injective function, including inlined producer chains."""
+def _elementwise_computation(func):
+    """Prove complete output coverage and inline into one scalar expression."""
     if len(func.params) < 2 or any(param not in func.buffer_map for param in func.params):
         raise ElementwiseScheduleError("Expected tensor inputs and one tensor output")
     buffers = [func.buffer_map[param] for param in func.params]
@@ -630,8 +631,38 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None)
     coordinates, expression = _scalar_output(inlined, output)
     _validate_scalar(expression, coordinates, shape, inputs)
     inlined = preserve_product_rounding(inlined, expression)
-    expression = legalize_scalar_arithmetic(expression)
+    return inlined, output, shape, coordinates, legalize_scalar_arithmetic(expression)
 
+
+def _elementwise_store(output, shape, coordinates, expression, linear, vector_width):
+    decoded = decode_index(linear, shape)
+    if vector_width > 1:
+        vector_lane = tirx.Var("vector_lane", "int32")
+        # Chunks are aligned and fit in the final axis. Decode their shared
+        # outer coordinates once so broadcast loads have scalar GM addresses.
+        decoded[-1] = decoded[-1] + vector_lane
+    value = tirx.stmt_functor.substitute(expression, dict(zip(coordinates, decoded)))
+    if vector_width > 1:
+        return _vector_memory_stages(value, output, decoded, vector_lane, vector_width)
+    return tirx.BufferStore(output, value, decoded), ()
+
+
+def elementwise_task(func, config, max_width):
+    """Reuse the scalar expression and lane proof without the standalone grid."""
+    inlined, output, shape, coordinates, expression = _elementwise_computation(func)
+    tile, threads, _ = schedule_limits(config)
+    width = min(max_width, _vector_width(expression, coordinates, shape, tile, threads, config))
+    flags = tuple(map(str, inlined.attrs.get("tilelang_compile_flags", ()))) if inlined.attrs is not None else ()
+
+    def emit(linear):
+        return _elementwise_store(output, shape, coordinates, expression, linear * width, width)
+
+    return SimtTask(math.prod(shape) // width, width, emit, flags)
+
+
+def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:
+    """Schedule one pure injective function, including inlined producer chains."""
+    inlined, output, shape, coordinates, expression = _elementwise_computation(func)
     size = math.prod(shape)
     (tile_size, threads, num_cores), other = _launch_options(expression, size, config)
     if other is not None and alternatives is not None:
@@ -653,7 +684,6 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None)
     thread = tirx.Var("thread", "int32")
     tile_loop = tirx.Var("tile_loop", "int32")
     lane_loop = tirx.Var("lane_loop", "int32")
-    vector_lane = tirx.Var("vector_lane", "int32")
     lane = (lane_loop * threads + thread) * vector_width
     # FlattenBuffer also combines the inactive tiles and lanes before applying
     # the bounds guard. Its padded domain can exceed int32 even if size fits.
@@ -661,16 +691,7 @@ def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None)
     tile_index = tirx.Cast("uint32", tile_loop) if padded_size > index_limit else tile_loop
     tile = tile_index * grid + core
     linear = tirx.Cast("int64", tile) * tile_size + tirx.Cast("int64", lane)
-    decoded = decode_index(linear, shape)
-    if vector_width > 1:
-        # Chunks are aligned and fit in the final axis. Decode their shared
-        # outer coordinates once so broadcast loads have scalar GM addresses.
-        decoded[-1] = decoded[-1] + vector_lane
-    value = tirx.stmt_functor.substitute(expression, dict(zip(coordinates, decoded)))
-    store = tirx.BufferStore(output, value, decoded)
-    allocations = []
-    if vector_width > 1:
-        store, allocations = _vector_memory_stages(value, output, decoded, vector_lane, vector_width)
+    store, allocations = _elementwise_store(output, shape, coordinates, expression, linear, vector_width)
     guarded = tirx.IfThenElse(tirx.And(lane < tile_size, linear < size), store, None)
     body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
     body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)

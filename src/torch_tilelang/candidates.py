@@ -176,3 +176,33 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
         decision = selected.fusion_decision
         selected.fusion_decision = replace(decision, reason=", ".join([decision.reason, *attempts]))
     return selected
+
+
+def profile_concat(selected, args, *, reference, pool):
+    """Test one direct-write plan without reselecting unaffected kernels."""
+    from .concat_fusion import make_concat_candidate
+    from .runtime import TorchGraphRunner
+
+    previous = selected.runner
+    if not isinstance(previous, TorchGraphRunner) or previous.kernel_count < 2:
+        return selected
+
+    try:
+        mod = make_concat_candidate(previous.mod, previous.config)
+        if mod is None:
+            return selected
+        with pool.batch():
+            candidate = TorchGraphRunner(mod, previous.config, pool=pool, reuse=previous)
+    except Exception as error:
+        logger.debug("Producer + concat candidate compilation failed", exc_info=True)
+        record("event", "rewrite", rules=["producer_concat"], error=f"{type(error).__name__}: {error}")
+        return selected
+
+    result = select_fusion(previous, candidate, args, reference=reference)
+    selected.measurement_pending |= result.measurement_pending
+    decision = result.fusion_decision
+    record("event", "rewrite", rules=["producer_concat"], applied=["producer_concat"], decision=decision)
+    if decision.accepted:
+        selected.runner = result.runner
+        selected.fusion_decision = replace(decision, reason=f"producer_concat: {decision.reason}, {selected.fusion_decision.reason}")
+    return selected

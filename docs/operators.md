@@ -129,6 +129,26 @@ def step(cache, overlapping):
 
 [拼接约束](../src/torch_tilelang/capabilities/concat.py) · [成对索引](../src/torch_tilelang/ops/indexing.py) · [分段求和参数](../src/torch_tilelang/fx_embedding_bag.py) · [分段求和测试](../tests/ascend/test_embedding_bag_execution.py)
 
+<a id="producer-concat"></a>
+
+#### 哪些计算能和拼接一起执行
+
+对正尺寸、静态、紧凑的 FP32 拼接，编译器可以让上游 SIMT 计算直接把结果写入输出区间。普通输入仍在同一内核中复制。例如下面的广播加法与成对索引各自使用原始输入坐标，只在写回时加上对应的拼接偏移。
+
+```python
+def combine(x, bias, skip, scores, rows, cols):
+    return torch.cat([x + bias, skip, scores[:, rows, cols]], dim=-1)
+```
+
+[支持的计算](../src/torch_tilelang/schedules/ascend/producer.py)包括逐元素与广播、已内联的逐元素链、成对索引、索引点积，以及单表和分组的求和型 EmbeddingBag。每段可以有不同的计算和复制宽度。调度器按工作块数分核，允许大段与小段共享核。索引、偏移和空分段仍由对应的计算读取和处理。
+
+- 一个生产调用的所有输出必须各用一次，且都流向同一个拼接。多输出可以重排，也可以穿插其他输入。
+- 重复使用、另有消费者、作为图输出返回或经过视图变换的结果保留原计算。矩阵乘、跨线程归约等不支持直接写回的结果同样保留。只要有其他可吸收的计算，仍可尝试部分融合。
+- 当前跳过带输入偏移对齐或转置布局约束的分区。低精度拼接和拼接后拓宽沿用原调度。多次串联的拼接分别判断。
+- [分区选优](03_compilation.md#selection-timing)通过后，调试报告中对应内核的调度名为 `producer_concat`。新计划在首次构建时编译和测量，后续调用复用静态计划。
+
+[图改写](../src/torch_tilelang/concat_fusion.py) · [分段写回](../src/torch_tilelang/schedules/ascend/producer_concat.py) · [图与调度测试](../tests/unit/test_concat_fusion.py) · [设备测试](../tests/ascend/test_concat_fusion_execution.py)
+
 <a id="matrix"></a>
 
 ### 矩阵乘与线性投影

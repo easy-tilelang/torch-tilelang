@@ -158,7 +158,7 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 
 汇总行显示所有批次合计的输出形状 `(总样本数, 1)` 和分数的全局最小值、最大值。权重随机初始化，分数仅用于验证推理。
 
-在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。后续批次用新的查表索引验证输出。
+在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。若后续的[拼接融合](operators.md#producer-concat)也获选，最终内核列表中对应的两组计算会分别显示为 `producer_concat` 调度。后续批次用新的查表索引验证输出。
 
 <a id="multimodal"></a>
 
