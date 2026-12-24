@@ -13,6 +13,7 @@ from tilelang import tvm
 from tvm import s_tir, tirx
 
 from ...config import GraphConfig, _ScheduleConfig, schedule_limits
+from ...horizontal import core_ranges
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 
 _FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
@@ -190,6 +191,25 @@ def make_tiled_simt_kernel(func, config, size, emit, *, prefix):
     body = tirx.For(lane_loop, 0, lane_steps, tirx.ForKind.SERIAL, guarded)
     body = tirx.For(tile_loop, 0, tiles_per_core, tirx.ForKind.SERIAL, body)
     return make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
+
+
+def make_grouped_simt_kernel(func, config, sizes, emit):
+    """Assign independent work to core ranges, with one VF per input group."""
+    _, threads, cores = schedule_limits(config)
+    core = tirx.Var("core", "int32")
+    ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
+    branches = []
+    for i, (size, span) in enumerate(zip(sizes, ranges, strict=True)):
+        thread = tirx.Var(f"thread_{i}", "int32")
+        step = tirx.Var(f"step_{i}", "int32")
+        linear = (tirx.Cast("int64", step) * len(span) + (core - span.start)) * threads + thread
+        store, allocations = emit(i, linear)
+        loop = tirx.For(step, 0, math.ceil(size / (threads * len(span))), tirx.ForKind.SERIAL,
+                        tirx.IfThenElse(linear < size, store, None))
+        # Dispatch outside SIMT so each VF captures only its own buffers.
+        vf = make_simt_vf(loop, thread, threads, allocations, i)
+        branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))
+    return make_core_kernel(func, tirx.SeqStmt(branches), core, max(span.stop for span in ranges))
 
 
 def make_simt_vf(body, thread_var, threads, allocations, index):

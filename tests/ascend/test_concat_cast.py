@@ -1,17 +1,18 @@
-"""Match the entire concat and widening cast, preserving input and output order."""
+"""Check segmented copies and optional widening for ordered concatenation."""
 
 import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import fx_to_relax
+from torch_tilelang import GraphConfig, fx_to_relax
+from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang.fusion import kernel_count, make_fusion_candidate
+from torch_tilelang.runtime import build_runner
 from torch_tilelang.schedules.ascend import schedule_primfunc
 from torch_tilelang.schedules.ascend.concat import try_schedule_concat
 from tvm import te, tirx, topi
 
 from tests.ascend._targets import runtime_targets
-from torch_tilelang import GraphConfig
 from tests.ascend._helpers import _capture_backend
 
 
@@ -48,6 +49,33 @@ def test_concat_cast_rejects_unmatched_computations():
     assert try_schedule_concat(te.create_prim_func([right, left, widened])) is None
     for output in (topi.cast(joined, "float16"), topi.nn.relu(widened), topi.cast(topi.nn.relu(joined), "float32")):
         assert try_schedule_concat(te.create_prim_func([left, right, output])) is None
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("dtype,axis,shapes,width", [
+    (torch.float32, -1, ((67, 12), (67, 4), (67, 32)), 4),
+    (torch.float32, -1, ((73, 8), (73, 6), (73, 4)), 2),
+    (torch.float16, 1, ((3, 2, 12), (3, 5, 12), (3, 19, 12)), 4),
+    (torch.bfloat16, 0, ((1, 14), (9, 14), (23, 14)), 2),
+    (torch.float32, 0, ((7,), (1,), (1025,)), 1),
+])
+def test_concat_copies_disjoint_segments(target, dtype, axis, shapes, width):
+    graph = torch.fx.symbolic_trace(lambda x, y, z: torch.cat((x, y, z), dim=axis))
+    inputs = [torch.randn(shape, dtype=dtype, device="npu") for shape in shapes]
+    # More inputs than cores forces distinct segments to share a core.
+    runner = build_runner(fx_to_relax(graph, inputs), _ScheduleConfig(target=target, num_cores=2))
+    (kernel,) = runner.kernels.values()
+    assert runner.kernel_count == 1
+    assert int(kernel.prim_func.attrs["tl.graph_vector_width"]) == width
+    for step in range(2):
+        if step:
+            inputs[0].neg_()
+            inputs[1].fill_(-0.0)
+            inputs[2].fill_(float("inf"))
+        result, expected = runner(*inputs), graph(*inputs)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0, check_stride=True)
+        assert torch.equal(result.cpu().signbit(), expected.cpu().signbit())
 
 
 @tilelang.testing.requires_ascend

@@ -19,10 +19,9 @@ import math
 
 from tvm import tirx
 
-from ...config import _ScheduleConfig, schedule_limits
-from ...horizontal import core_ranges
+from ...config import _ScheduleConfig
 from ...ops.embedding_bag import bag_end, match_embedding_bag, match_grouped_bags
-from .elementwise import make_core_kernel, make_simt_vf, make_tiled_simt_kernel
+from .elementwise import make_grouped_simt_kernel, make_tiled_simt_kernel
 
 
 def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
@@ -103,28 +102,15 @@ def try_schedule_grouped_bags(func, config):
         return None
     count = int(func.attrs["tl.bag_group"])
     inputs, outputs = buffers[:-count], buffers[-count:]
-    _, threads, cores = schedule_limits(config)
-    core = tirx.Var("core", "int32")
     requested = getattr(config, "vector_width", _ScheduleConfig.vector_width)
     widths = [_lanes(b, requested) for b in outputs]
     sizes = [math.prod(map(int, b.shape)) // lanes for b, lanes in zip(outputs, widths)]
-    ranges = core_ranges([math.ceil(size / threads) for size in sizes], cores)
-    branches = []
-    for i, (size, span) in enumerate(zip(sizes, ranges)):
+
+    def emit(i, linear):
         indices, offsets, weight = inputs[3 * i:3 * i + 3]
-        output = outputs[i]
-        lanes = widths[i]
+        output, lanes = outputs[i], widths[i]
         chunks = int(output.shape[1]) // lanes
-        thread = tirx.Var(f"thread_{i}", "int32")
-        step = tirx.Var(f"step_{i}", "int32")
-        linear = (tirx.Cast("int64", step) * len(span) + (core - span.start)) * threads + thread
-        store, allocations = _bag_body(indices, offsets, weight, output, linear // chunks,
-                                       (linear % chunks) * lanes, lanes)
-        loop = tirx.For(step, 0, math.ceil(size / (threads * len(span))), tirx.ForKind.SERIAL,
-                        tirx.IfThenElse(linear < size, store, None))
-        # Dispatch before entering SIMT. Each VF captures only one table's
-        # buffers, independent of the number of tables in the launch.
-        vf = make_simt_vf(loop, thread, threads, allocations, i)
-        branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))
-    scheduled = make_core_kernel(func, tirx.SeqStmt(branches), core, max(span.stop for span in ranges))
+        return _bag_body(indices, offsets, weight, output, linear // chunks, (linear % chunks) * lanes, lanes)
+
+    scheduled = make_grouped_simt_kernel(func, config, sizes, emit)
     return _finish(scheduled, func, "grouped_embedding_bag")

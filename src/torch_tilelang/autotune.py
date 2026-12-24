@@ -129,7 +129,7 @@ _lock = Lock()
 
 
 # Bump when the lowering, search space or scoring contract changes.
-_CACHE_VERSION = 12
+_CACHE_VERSION = 13
 
 
 def _key(plan: LoweredPlan, args):
@@ -177,10 +177,17 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
             cached = next((choice for choice in schedules if astuple(choice) == values), None)
             source = "disk"
     notes = []
-    validated = {}
-    passes = [(cached,), schedules] if cached is not None else [schedules]
+    attempted = {}
+    passes = [schedules]
+    if cached is not None:
+        # A rewrite can beat the unfused baseline even with a poor schedule.
+        # Keep the default first for the same tie-break as a full search.
+        # Recovery choices already exhausted the regular resource budgets.
+        probe = (default, cached) if cached != default and cached in regular else (cached,)
+        passes.insert(0, probe)
     for choices in passes:
-        if cached is not None and choices is schedules:
+        searching = choices is schedules
+        if cached is not None and searching:
             with _lock:
                 if _cache.get(key) == cached:
                     _cache.pop(key)
@@ -188,15 +195,18 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
                 schedule_cache.discard(path, digest, astuple(cached))
         trials = []
         prepared = {}
-        if pool is not None and choices is schedules:
-            prepared = pool.prepare_candidates((c for c in regular if c not in validated), compile_variant)
+        if pool is not None and len(choices) > 1:
+            batch = regular if searching else choices
+            prepared = pool.prepare_candidates((c for c in batch if c not in attempted), compile_variant)
         for index, choice in enumerate(choices):
             if index >= len(regular) and trials:
                 break
-            # A slow cache hit needs fresh timing, not another build or validation.
-            if choice in validated:
-                trials.append(validated[choice])
+            # Reuse validation results, including failed builds, within this search.
+            if choice in attempted:
+                if attempted[choice] is not None:
+                    trials.append(attempted[choice])
                 continue
+            attempted[choice] = None
             try:
                 runner, applied = prepared[choice].result() if choice in prepared else compile_variant(choice)
             except Exception as error:
@@ -211,14 +221,14 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
                 record("event", "schedule", runner=runner, schedule=choice, validation=str(error))
                 notes.append(f"{choice} invalid: {error}")
                 continue
-            validated[choice] = (choice, runner, applied)
-            trials.append(validated[choice])
-        if not trials:
+            attempted[choice] = (choice, runner, applied)
+            trials.append(attempted[choice])
+        if not trials or (not searching and attempted[cached] is None):
             continue
         runners = [trial[1] for trial in trials]
         try:
             measure = measure_kernel_plans
-            if choices is not schedules:
+            if not searching and len(trials) == 1:
                 measure = partial(measure, accept_short=_clear_win)
             samples = comparison.measure(runners, args, measure)
         except MeasurementUnavailableError as error:
@@ -227,17 +237,20 @@ def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compi
         decisions = [_kernel_decision(samples[0], values) for values in samples[1:]]
         for (choice, runner, _), decision in zip(trials, decisions, strict=True):
             record("event", "schedule", runner=runner, schedule=choice, decision=decision,
-                   kernels=runner.kernel_count, cache=source if choices is not schedules else None)
+                   kernels=runner.kernel_count, cache=source if not searching and choice == cached else None)
             status = "" if decision.accepted else f" ({decision.reason})"
             notes.append(f"{choice}={median(decision.candidate_device_ms) * 1000:.3f}us/{runner.kernel_count}K{status}")
+        # A cache entry that fails against the baseline warrants a full search.
+        if not searching and not decisions[-1].accepted:
+            continue
         index = _winner(decisions, TIMING_TOLERANCE)
         if index is not None:
             choice, runner, applied = trials[index]
             record("event", "winner", runner=runner, schedule=choice)
             _remember(key, choice)
-            if path is not None and choices is schedules:
+            if path is not None and (searching or choice != cached):
                 schedule_cache.store(path, digest, astuple(choice))
-            mode = f"{source} cache hit" if choices is not schedules else "search"
+            mode = "search" if searching else f"{source} cache hit"
             reason = f"autotune {mode} chose {choice}, " + ", ".join(notes)
             return SelectedRunner(runner, replace(decisions[index], reason=reason)), applied
     return SelectedRunner(comparison.selected.runner, FusionDecision(False, "autotune rejected: " + ", ".join(notes))), ()

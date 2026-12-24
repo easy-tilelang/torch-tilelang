@@ -105,6 +105,8 @@ def step(cache, overlapping):
 
 单表分段求和默认每个偏移对应一段。设置 `include_last_offset=True` 时至少需要两个偏移，分段数等于偏移数减一。在当前昇腾实现中，即使最后一个偏移小于索引总数，最后一段也会读到索引向量末尾。
 
+对匹配标准拼接语义的紧凑张量，[拼接调度](../src/torch_tilelang/schedules/ascend/concat.py)按各输入的数据量分配计算核，一次启动内直接写入互不重叠的输出区间。输入数超过可用核数时，多个区间可以共用同一个核。各输入末维长度均为 4 的倍数时每次复制 4 个元素，均为偶数时可复制 2 个，其余情况逐元素复制。融合类型转换时逐元素读取并转换。
+
 [拼接约束](../src/torch_tilelang/capabilities/concat.py) · [成对索引](../src/torch_tilelang/ops/indexing.py) · [分段求和参数](../src/torch_tilelang/fx_embedding_bag.py) · [分段求和测试](../tests/ascend/test_embedding_bag_execution.py)
 
 <a id="matrix"></a>
