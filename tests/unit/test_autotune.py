@@ -1,6 +1,7 @@
 """Device-only tuning with deterministic synthetic timing and real Relax lowering."""
 
 from collections import OrderedDict
+from dataclasses import astuple
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from torch_tilelang import autotune as at
 from torch_tilelang.compat.profiler import _kernel_samples
 from torch_tilelang.errors import MeasurementUnavailableError
 from torch_tilelang.fusion import FusionDecision, GraphValidationError, KernelComparison, SelectedRunner
+from torch_tilelang.runtime import KernelPool
 
 
 @pytest.fixture(autouse=True)
@@ -91,8 +93,8 @@ def test_cache_hit_is_remeasured_and_slow_hit_triggers_search(monkeypatch):
     assert "cache hit" in run(args)
     assert "search" in run(args)
     assert "search" in run((torch.ones(3),))
-    assert calls == [6, 2, 2, 6, 6]
-    assert built.count(plan.default) == 3
+    assert calls == [6, 3, 3, 6, 6]
+    assert built.count(plan.default) == 4
     assert sum(s.width == 3 for s in built) == 4
 
 
@@ -136,37 +138,76 @@ def test_single_trace_keeps_two_stage_thresholds(intermediate, expected, base_ms
     assert stage.candidate is None
 
 
-def test_disk_hit_compiles_only_requested_schedule_and_profiles_once(monkeypatch, tmp_path):
+@pytest.mark.parametrize("default_ms,keep_cached", [(7.5, True), (7.1, False), (6., False)],
+                         ids=["cached-faster", "within-noise", "default-faster"])
+def test_disk_hit_compares_default_and_cached_in_one_trace(monkeypatch, tmp_path, default_ms, keep_cached):
     plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(6, 16, 128))
     cached = at.Schedule(3, 16, 128)
     args = (torch.ones(2),)
     path = tmp_path / "schedules.sqlite"
     monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(path))
-    at.schedule_cache.store(path, at._key(plan, args), (3, 16, 128, 0))
+    digest = at._key(plan, args)
+    at.schedule_cache.store(path, digest, astuple(cached))
     baseline = SimpleNamespace(kernel_count=6)
     intermediate = SimpleNamespace(kernel_count=4)
+    default = SimpleNamespace(kernel_count=2)
     trial = SimpleNamespace(kernel_count=3)
     stage = _comparison(baseline, intermediate)
     compiled, checked, traces = [], [], []
 
     def compile_variant(schedule):
         compiled.append(schedule)
+        if schedule == plan.default:
+            return default, ("group",)
         return trial, ("split",)
 
-    def profile(runners, *args, **kwargs):
+    def profile(runners, *args):
         traces.append(runners)
-        return [(10,)*3, (8,)*3, (7,)*3]
+        return [(10,)*3, (8,)*3, (default_ms,)*3, (7,)*3]
 
     monkeypatch.setattr(at, "measure_kernel_plans", profile)
     monkeypatch.setattr(at, "validate_runner", lambda runner, *args, **kw: checked.append(runner))
-    result, labels = at.tune(plan, stage, args, None, compile_variant)
-    assert compiled == [cached]
-    assert checked == [trial]
-    assert traces == [[baseline, intermediate, trial]]
-    assert labels == ("split",)
-    assert result.runner is trial
+    result, labels = at.tune(plan, stage, args, None, compile_variant, pool=KernelPool())
+    assert compiled == [plan.default, cached]
+    assert checked == [default, trial]
+    assert traces == [[baseline, intermediate, default, trial]]
+    assert labels == (("split",) if keep_cached else ("group",))
+    assert result.runner is (trial if keep_cached else default)
+    winner = cached if keep_cached else plan.default
+    assert at._cache[path, digest] == winner
+    assert at.schedule_cache.lookup(path, digest) == astuple(winner)
     assert stage.selected.runner is intermediate
     assert result.fusion_decision.baseline_device_ms == (8,)*3
+
+
+@pytest.mark.parametrize("failure", ["compile", "validation"])
+def test_cached_schedule_survives_unavailable_default(monkeypatch, failure):
+    plan = at.LoweredPlan(tvm.IRModule(), GraphConfig(), at.Schedule(6, 16, 128))
+    cached = at.Schedule(3, 16, 128)
+    args = (torch.ones(2),)
+    at._remember((None, at._key(plan, args)), cached)
+    compiled = []
+
+    def build(choice):
+        compiled.append(choice)
+        if choice == plan.default and failure == "compile":
+            raise ValueError("resource limit")
+        return SimpleNamespace(kernel_count=2, choice=choice), ("split",)
+
+    def validate(runner, *args):
+        if runner.choice == plan.default:
+            raise GraphValidationError("bad result")
+
+    def measure(runners, *args, accept_short):
+        assert len(runners) == 2 and runners[-1].choice == cached
+        assert accept_short is at._clear_win
+        return [(10,)*3, (7,)*3]
+
+    monkeypatch.setattr(at, "measure_kernel_plans", measure)
+    monkeypatch.setattr(at, "validate_runner", validate)
+    result, _ = at.tune(plan, _comparison("base"), args, None, build, pool=KernelPool())
+    assert result.runner.choice == cached
+    assert compiled == [plan.default, cached]
 
 
 @pytest.mark.parametrize("unavailable", [False, True], ids=["rejected", "unavailable"])

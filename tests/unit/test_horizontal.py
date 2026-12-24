@@ -9,7 +9,7 @@ import torch
 from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, autotune, candidates
 from torch_tilelang.fusion import FusionDecision, SelectedRunner
-from torch_tilelang.horizontal import HorizontalGroups, HorizontalRule, core_ranges, vector_core_budget
+from torch_tilelang.horizontal import HorizontalGroups, HorizontalRule, balanced_core_ranges, core_ranges, vector_core_budget
 
 
 @pytest.mark.parametrize("limit", [2, 3, 5, 8])
@@ -131,6 +131,47 @@ def test_core_ranges_assign_only_useful_cores(tiles, cores, widths):
     spans = core_ranges(tiles, cores)
     assert [len(span) for span in spans] == widths
     assert [core for span in spans for core in span] == list(range(min(cores, sum(tiles))))
+
+
+@pytest.mark.parametrize("cores,count", [(4, 4), (8, 13), (16, 6)])
+def test_dominant_group_can_use_cores_also_needed_by_small_groups(cores, count):
+    # Input order is fixed, even when the largest group is in the middle.
+    tiles = [1] * count
+    dominant = count // 2
+    tiles[dominant] = cores * 128
+    spans = balanced_core_ranges(tiles, cores, weights=[1] * len(tiles))
+    assert spans[dominant] == range(cores)
+    loads = [0] * cores
+    for size, span in zip(tiles, spans, strict=True):
+        assert 0 <= span.start < span.stop <= cores
+        for core in span:
+            loads[core] += (size + len(span) - 1) // len(span)
+    assert max(loads) == (sum(tiles) + cores - 1) // cores
+
+
+@pytest.mark.parametrize("tiles,cores", [
+    ([1, 1, 1], 8),       # Spare cores cannot help.
+    ([4, 4, 4, 4], 4),    # Already balanced.
+    ([10, 10, 10], 5),    # Sharing would tie the original peak.
+    ([3, 3, 3, 3], 6),    # Sharing would increase the peak.
+])
+def test_balanced_ranges_keep_original_without_strict_improvement(tiles, cores):
+    assert balanced_core_ranges(tiles, cores, weights=[1] * len(tiles)) == core_ranges(tiles, cores)
+
+
+def test_mixed_tile_weights_balance_transfer_volume_before_round_count():
+    # Four groups of two tiles each. Sharing the two widest copies would
+    # double the peak transfer volume with the same number of rounds.
+    spans = balanced_core_ranges([2] * 4, 3, weights=[4, 2, 2, 4])
+    assert spans[1] == spans[2]
+    assert len({spans[0], spans[1], spans[3]}) == 3
+
+
+def test_large_groups_leave_room_for_smaller_transfers():
+    # Giving three out of five cores to the last group leaves too little
+    # capacity for the first two. Two cores suffice for the last group.
+    spans = balanced_core_ranges([2, 2, 6], 5, weights=[4, 2, 2])
+    assert [len(span) for span in spans] == [2, 1, 2]
 
 
 @pytest.mark.parametrize("available,expected", [(56, 32), (6, 6), (0, 32), (None, 32)])

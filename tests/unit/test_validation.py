@@ -88,5 +88,6 @@ def test_cache_hit_revalidates_aliasing_before_measurement(monkeypatch):
     comparison = KernelComparison(SelectedRunner(torch.clone, FusionDecision(False, "baseline")))
     monkeypatch.setattr(autotune, "measure_kernel_plans", lambda *_: pytest.fail("Invalid trial reached measurement"))
     selected, _ = autotune.tune(plan, comparison, args, torch.clone, compile_variant)
-    assert tried[0] == cached and plan.default in tried and key not in autotune._cache
+    assert tried.count(cached) == tried.count(plan.default) == 1
+    assert key not in autotune._cache
     assert selected.runner is torch.clone and "aliasing" in selected.fusion_decision.reason
