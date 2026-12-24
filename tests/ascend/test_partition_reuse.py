@@ -80,8 +80,9 @@ def test_external_monitor_defers_selection_until_first_free_call():
     run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
     part, = run.graph_report.partitions
     with _external_kernel_names() as names:
-        if not hasattr(ctypes.CDLL("libmspti.so"), "msptiIsTracingSessionRunning"):
-            pytest.skip("MSPTI has no session status query")
+        lib = ctypes.CDLL("libmspti.so")
+        if not hasattr(lib, "msptiIsTracingSessionRunning") and not hasattr(lib, "msptiActivityIsEnabled"):
+            pytest.skip("MSPTI has no session or activity status query")
         outputs = [run(x)]
         deferred = part.backend_decision
         assert part.compiled and "another profiler is active" in deferred.reason
