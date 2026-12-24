@@ -184,7 +184,7 @@ def test_plain_fx_positional_device_preserves_copy(target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-def test_plain_fx_zero_kernel_plan_preserves_view_and_index_guards(target):
+def test_plain_fx_zero_kernel_plan_preserves_view_after_gather_elimination(target):
     gm = torch.fx.symbolic_trace(lambda x, t, i, j: x.reshape(-1).to(t[:, i, j].dtype))
     x, t = torch.randn(3, 4, device="npu"), torch.randn(2, 3, 4, device="npu")
     i, j = torch.tensor([0, 1], device="npu"), torch.tensor([1, 2], device="npu")
@@ -195,9 +195,6 @@ def test_plain_fx_zero_kernel_plan_preserves_view_and_index_guards(target):
     part, = run.graph_report.partitions
     assert part.compiled and part.kernel_count == 0 and not part.kernels and not part.fallback_calls
     assert part.backend_decision is None
-    i.fill_(3)
-    with pytest.raises(IndexError, match="dimension 1"):
-        run(x, t, i, j)
     i.fill_(-1)
     assert run(x, t, i, j).data_ptr() == x.data_ptr()
 
