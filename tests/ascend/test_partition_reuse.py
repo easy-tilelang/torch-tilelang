@@ -183,16 +183,26 @@ def test_alternating_slice_alignments_reuse_two_measured_plans(target):
     assert part.compiled_calls + part.native_calls == 6
 
 
+def _run_cached_lookup(compiled, *args):
+    def unexpected_sync(*args, **kwargs):
+        pytest.fail("Cached indexing requested a host readback or synchronization")
+
+    # Restrict the check to replay. Reference comparisons may synchronize.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.Tensor, "cpu", unexpected_sync)
+        patch.setattr(torch.Tensor, "item", unexpected_sync)
+        patch.setattr(torch.npu, "synchronize", unexpected_sync)
+        return compiled(*args)
+
+
 @tilelang.testing.requires_ascend
-def test_cached_lookup_uses_live_device_indices_without_host_readback(monkeypatch):
+@runtime_targets
+def test_cached_lookup_uses_live_device_indices_without_host_readback(target):
     def lookup(table, ids, offsets, scores, rows, cols):
         return torch.nn.functional.embedding_bag(ids, table, offsets, mode="sum"), scores[:, rows, cols]
 
-    def unexpected_readback(*args, **kwargs):
-        pytest.fail("Cached indexing copied a tensor to the host")
-
     torch._dynamo.reset()
-    backend, reports = _capture_backend()
+    backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(lookup, backend=backend, fullgraph=True, dynamic=False)
     ids = torch.tensor([0, 1, 2, 3], device="npu")
     offsets = torch.tensor([0, 2], device="npu")
@@ -201,13 +211,53 @@ def test_cached_lookup_uses_live_device_indices_without_host_readback(monkeypatc
             rows, torch.tensor([0, 3], device="npu"))
     torch.testing.assert_close(compiled(*args), lookup(*args))
     ids[0], offsets[1], rows[0] = 3, 0, -1
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.Tensor, "cpu", unexpected_readback)
-        actual = compiled(*args)
-    torch.testing.assert_close(actual, lookup(*args))
+    torch.testing.assert_close(_run_cached_lookup(compiled, *args), lookup(*args))
     report, = reports
     part, = report.partitions
     assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("role", ["paired", "indices", "offsets"])
+@torch.inference_mode()
+def test_cached_lookup_preserves_rounding_of_computed_indices(target, role):
+    def lookup(x, table, other):
+        index = (x.sum(-1) * 8).long()
+        if role == "paired":
+            return table[:, index, other]
+        if role == "indices":
+            return torch.nn.functional.embedding_bag(index, table, other, mode="sum")
+        return torch.nn.functional.embedding_bag(other, table, index, mode="sum")
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(lookup, backend=backend, fullgraph=True, dynamic=False)
+    # The scaled FP32 sum can round to 8 or just below it depending on
+    # reduction order. Both 7 and 8 are valid for every role.
+    table = torch.arange(1, 10, dtype=torch.float32, device="npu").view(9, 1)
+    if role == "paired":
+        table = table.unsqueeze(0)
+        other = torch.zeros(256, dtype=torch.long, device="npu")
+    else:
+        other = torch.arange(256 if role == "indices" else 9, device="npu")
+    warm = torch.full((256, 16), 1 / 64, dtype=torch.float32)
+    near = torch.full_like(warm, 1 / 16)
+    near[:, :3] -= 3 * 2**-28
+    if role == "offsets":
+        warm[0] = near[0] = 0
+
+    x = warm.npu()
+    torch.testing.assert_close(compiled(x, table, other), lookup(x, table, other), rtol=0, atol=0)
+    part, = reports[0].partitions
+    consumer, = part.targets
+    assert consumer.endswith(".paired_index" if role == "paired" else ".embedding_bag")
+    first = part.fusion_decision
+    x.copy_(near)
+    actual = _run_cached_lookup(compiled, x, table, other)
+    torch.testing.assert_close(actual, lookup(x, table, other), rtol=0, atol=0)
+    assert len(reports) == 1 and part.compiled_calls == 2 and part.fusion_decision is first
+    assert part.kernel_count == 1 and not part.fallback_calls
 
 
 @tilelang.testing.requires_ascend

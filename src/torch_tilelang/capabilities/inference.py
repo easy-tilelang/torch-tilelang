@@ -11,8 +11,8 @@ from torch._subclasses.fake_tensor import FakeTensor
 from ..errors import UnsupportedGraphError
 from ..fx_embedding_bag import BAG_NAMES, embedding_bag_args
 from ..fx_ops import (
-    ATEN_CASTS, CAST_METHODS, NATIVE_CAST_METHODS, NPU_CONTIGUOUS_RESULTS, autocast_dtype, cast_args,
-    example_value, is_plain_tensor, npu_autocast_policy, softmax_args, transpose_view_input,
+    ATEN_CASTS, NATIVE_CAST_METHODS, NPU_CONTIGUOUS_RESULTS, autocast_dtype, cast_args,
+    example_value, is_plain_tensor, is_tensor_cast, npu_autocast_policy, softmax_args, transpose_view_input,
 )
 from ..layout import is_dense_transpose
 from ..ops.matching import FLOAT_DTYPES
@@ -56,11 +56,6 @@ class PlanningTensor(NamedTuple):
         return torch._neg_view(result) if value.is_neg() else result
 
 
-def _is_cast(node):
-    return (node.op == "call_method" and node.target in (CAST_METHODS | NATIVE_CAST_METHODS)
-            or node.op == "call_function" and node.target in ATEN_CASTS)
-
-
 def _dtype_only(args, options):
     target = options.get(args.target, args.target)
     return options.get(args.device, args.device) is None and (
@@ -79,7 +74,7 @@ def discard_unreliable_cast_metadata(gm):
         # consumer would otherwise veto both planning and import before rebinding.
         if uncertain.isdisjoint(node.all_input_nodes):
             try:
-                if not _is_cast(node) or not _dtype_only(cast_args(node), {}):
+                if not is_tensor_cast(node) or not _dtype_only(cast_args(node), {}):
                     continue
             except UnsupportedGraphError:
                 continue
@@ -216,7 +211,7 @@ def _meta_result(call, operands, inferred, options, amp_dtype):
 
 
 def _infer_tensor(call, operands, inferred, options, amp_dtype):
-    if _is_cast(call.node):
+    if is_tensor_cast(call.node):
         return _conversion(call, operands, inferred, options)
     first = next(iter(operands.values()))
     device = next((t.spec.device for t in operands.values() if t.value.is_floating_point()), first.spec.device)

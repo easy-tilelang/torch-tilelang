@@ -561,6 +561,7 @@
         <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">partition_in_order</a>
         <a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">check_node</a>
         <a class="guide" href="03_compilation.md#partitioning">分区规则 →</a>
+        <a class="guide" href="03_compilation.md#index-producers">图内索引和偏移 →</a>
       </div>
     </article>
     <article id="flow-import" class="flow-panel">
@@ -1270,7 +1271,7 @@
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
     "symbol": "capture_kernel_plans",
-    "start": 251,
+    "start": 385,
     "lines": [
       "def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None, raw=False) -> KernelCapture:",
       "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
@@ -1303,12 +1304,14 @@
       "        batch_size = 8",
       "        if raw:",
       "            groups, batch_size = 1, CALLS_PER_ROUND",
+      "        session = getattr(_tuning, \"session\", None)",
+      "        measure = partial(session.measure, runners) if session is not None else _measure_mspti",
       "        try:",
       "            if accept_short is not None:",
-      "                pilot = collect(_measure_mspti, repeats, 16)",
+      "                pilot = collect(measure, repeats, 16)",
       "                if accept_short(pilot.samples):",
       "                    return pilot",
-      "            capture = collect(_measure_mspti, repeats * groups, batch_size)",
+      "            capture = collect(measure, repeats * groups, batch_size)",
       "        except (_MonitorBusy, _UnscorableTrace):",
       "            raise",
       "        except _AmbiguousLaunches:",
@@ -1336,7 +1339,7 @@
   "ordered": {
     "file": "../src/torch_tilelang/ordered.py",
     "symbol": "partition_in_order",
-    "start": 33,
+    "start": 34,
     "lines": [
       "def partition_in_order(gm, placeholders, validate_inputs, report, sources):",
       "    submodules = dict(gm.named_modules())",
@@ -1358,6 +1361,7 @@
       "        else:",
       "            # A get_attr may be a fresh read of live state. Never combine across it.",
       "            boundaries[node] = node.op",
+      "    preserve_index_producers(boundaries)",
       "    keep_views_local(boundaries)"
     ]
   },

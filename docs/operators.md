@@ -105,6 +105,8 @@ def step(cache, overlapping):
 
 与 NPU Eager 一样，后端直接使用当前批次的索引和偏移，不在主机端额外检查取值。调用方须保证每批输入满足上表的取值约束。非法输入可能产生错误结果或触发设备错误，框架不保证在内核启动前抛出异常。
 
+同一张 FX 图内生成索引或偏移时，分区器会让 PyTorch 执行决定取值的计算，避免浮点舍入差异改变读到的行或分段边界。详见[图内计算索引和偏移](03_compilation.md#index-producers)。
+
 单表分段求和默认每个偏移对应一段。设置 `include_last_offset=True` 时至少需要两个偏移，分段数等于偏移数减一。在当前昇腾实现中，即使最后一个偏移小于索引总数，最后一段也会读到索引向量末尾。
 
 [拼接约束](../src/torch_tilelang/capabilities/concat.py) · [成对索引](../src/torch_tilelang/ops/indexing.py) · [分段求和参数](../src/torch_tilelang/fx_embedding_bag.py) · [分段求和测试](../tests/ascend/test_embedding_bag_execution.py)

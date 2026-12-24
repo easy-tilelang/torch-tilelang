@@ -9,6 +9,7 @@ from torch import fx
 from torch.fx.passes.utils.fuser_utils import erase_nodes, fuse_as_graphmodule, insert_subgm
 
 from .capabilities.core import SupportStatus
+from .capabilities.indexing import preserve_index_producers
 from .capabilities.registry import check_node
 from .capabilities.views import keep_views_local, standalone_reason
 from .fx_ops import is_plain_tensor
@@ -50,6 +51,7 @@ def partition_in_order(gm, placeholders, validate_inputs, report, sources):
         else:
             # A get_attr may be a fresh read of live state. Never combine across it.
             boundaries[node] = node.op
+    preserve_index_producers(boundaries)
     keep_views_local(boundaries)
 
     regions = []

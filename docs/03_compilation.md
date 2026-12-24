@@ -36,6 +36,21 @@ flowchart TD
 
 [有序分区器](../src/torch_tilelang/ordered.py)只合并相邻且满足条件的节点，遇到原生调用、写入或属性读取就断开。在上篇的 `sin` 版本中，打开「分区后 FX」可以直接看到 `torch.sin` 留在两个分区调用之间。分区之间传递的仍是 PyTorch 张量。
 
+<a id="index-producers"></a>
+
+<details>
+<summary>图内计算索引和偏移时，为什么上游算子会留给 PyTorch？</summary>
+
+例如，`row = (x.sum(-1) * 8).long()` 决定了 `table[:, row, col]` 读取哪一行。如果两种归约顺序得到的浮点数分别略小于 8 和恰好等于 8，转成整数后就会分别读到下标 7 和 8 对应的两行。即使浮点误差在校验容差内，查表结果也可能完全不同。
+
+[索引分区规则](../src/torch_tilelang/capabilities/indexing.py)从成对索引的两个下标和 `EmbeddingBag` 求和的行号、分段偏移反向追踪同一张 FX 图中的取值来源。追踪会穿过 `.long()` 等原生调用，让 PyTorch 在原设备上执行决定取值的计算。只为类型转换提供目标类型或设备的张量不受影响。查表及后续融合仍按各自的条件编译，包括成对索引与矩阵乘形成的索引点积。
+
+这一步只分析图结构。直接传入的索引和偏移仍由执行计划读取，复用计划时无需为此回传数据或等待设备。若计算结果还供其他分支使用，共享的计算也会保留为原生调用。考虑到不同输入可能共享存储，分区器还会保守保留此前可识别的原位写入和 `out=` 写入所依赖的计算，可能减少融合机会。
+
+分析范围限于当前图中可见的依赖，无法追溯图外计算或不透明调用内部的隐式写入。调用方仍须保证每批数据满足[索引与偏移的取值约束](operators.md#indexing)。[分区测试](../tests/unit/test_index_producers.py) · [设备重放测试](../tests/ascend/test_partition_reuse.py)
+
+</details>
+
 <a id="planning-facts"></a>
 
 <details>
