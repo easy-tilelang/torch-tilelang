@@ -488,6 +488,25 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, target, monke
 
 @tilelang.testing.requires_ascend
 @runtime_targets
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_last_axis_amax_zero_sign_after_warmup(dtype, target, monkeypatch):
+    torch._dynamo.reset()
+    kernels = _capture_kernels(monkeypatch)
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(lambda x: x.amax(-1), backend=backend, fullgraph=True, dynamic=False)
+    # A +0 anywhere wins a tie with -0, even if the final lane holds -0.
+    x = torch.full((5, 8), -0.0, dtype=dtype)
+    x[1, 0], x[2, -1] = 0.0, 0.0
+    x[3, :-1] = -1
+    x[4, 0], x[4, -1] = 0.0, float("nan")
+    x = x.npu()
+    for values in (torch.ones_like(x), x):
+        _assert_exact_values(compiled(values), values.amax(-1))
+    _assert_graph_kernels(reports, kernels, target, {"last_axis_max"})
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
 @pytest.mark.parametrize(
     "rows,columns,dim,keepdim,dtype",
     [

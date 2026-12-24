@@ -16,10 +16,14 @@ def _cpu_kernel_compiler(func, _config):
     if name.startswith("fused_"):
         raise UnsupportedGraphError("This CPU test compiler implements individual operations")
     constants = [float(node.value) for node in nodes(func, tirx.FloatImm)]
+    stores = nodes(func, tirx.BufferStore)
+    is_copy = len(stores) == 1 and isinstance(stores[0].value, tirx.BufferLoad)
 
     def kernel(*args):
         inputs, output = args[:-1], args[-1]
-        if name.startswith("add"):
+        if is_copy and name.startswith(("multiply", "divide")):
+            value = inputs[0]
+        elif name.startswith("add"):
             value = inputs[0] + inputs[1] if len(inputs) > 1 else inputs[0] + constants[0]
         elif name.startswith("multiply"):
             value = inputs[0] * inputs[1] if len(inputs) > 1 else inputs[0] * (constants[0] if constants else inputs[0])
@@ -28,7 +32,12 @@ def _cpu_kernel_compiler(func, _config):
         elif name.startswith("subtract"):
             value = inputs[0] - inputs[1] if len(inputs) > 1 else inputs[0] - constants[0]
         elif name.startswith("divide"):
-            value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
+            if len(inputs) > 1:
+                value = inputs[0] / inputs[1]
+            else:
+                division, = nodes(func, tirx.Div)
+                lhs, rhs = (float(arg.value) if isinstance(arg, tirx.FloatImm) else inputs[0] for arg in (division.a, division.b))
+                value = torch.div(lhs, rhs)
         elif name.startswith("relu"):
             value = torch.relu(inputs[0])
         elif name.startswith("negative"):

@@ -18,7 +18,7 @@
 
 | 计算与第二次输入 | 观察结果与检查方法 |
 | --- | --- |
-| `y / torch.sqrt(x)`。两个独立的 `[7, 65]` 张量，`x` 全为次正规数 `1e-40`，`y` 全为 1。 | 编译结果全部为正无穷，eager 约为 `1e20`。用 `torch.isfinite` 检查有限性，再对照数值。 |
+| `y / torch.sqrt(x)`。两个独立的 `[7, 65]` 张量，`x` 全为次正规数 `1e-40`，`y` 全为 1。 | 编译结果全部为正无穷，eager 约为 `1e20`。请使用包含 [TileLang #5379](https://github.com/tile-ai/tilelang/pull/5379) 或等效修复的构建，用 `torch.isfinite` 检查有限性，再对照数值。 |
 | 同一函数返回 `x.sum(1)`、`x.mean(1)` 及两者的 `keepdim=True` 结果。`x` 形状为 `[2, 9, 3]`，全为 `-0.0`。 | 四个输出均为正零，eager 均为负零。普通数值比较无法区分正负零，需对照 `signbit()`。[现有归约测试](../tests/ascend/test_backend.py)对部分全负零列跳过了符号检查。 |
 
 <a id="fusion-proposals"></a>

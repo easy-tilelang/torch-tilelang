@@ -421,11 +421,10 @@ def try_schedule_reduction(func, config=None):
         )
 
     def restore_max(value, kind):
-        if axis != len(source_shape) - 1:
-            # A middle-axis maximum of zero is +0 if any input was +0.
-            zero_bits = T.if_then_else(kind == 2, T.uint32(0), T.uint32(0x80000000))
-            is_zero = (T.reinterpret(value, "uint32") & T.uint32(0x7FFFFFFF)) == 0
-            value = T.if_then_else(is_zero, T.reinterpret(zero_bits, "float32"), value)
+        # Eager prefers +0 to -0 on both axes, independent of lane order.
+        zero_bits = T.if_then_else(kind == 2, T.uint32(0), T.uint32(0x80000000))
+        is_zero = (T.reinterpret(value, "uint32") & T.uint32(0x7FFFFFFF)) == 0
+        value = T.if_then_else(is_zero, T.reinterpret(zero_bits, "float32"), value)
         return T.if_then_else(kind == 3, T.float32(math.nan), T.if_then_else(kind == 0, T.float32(-math.inf), value))
 
     @T.prim_func

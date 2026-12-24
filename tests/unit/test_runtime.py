@@ -316,6 +316,33 @@ def test_cpu_runner_rejects_ascend_scalar_rounding_before_launch(op, scalar_firs
             runner(x, scalar)
 
 
+def test_python_float_divisor_requires_ascend_rounding():
+    x = torch.full((8,), 21.0)
+    gm = torch.fx.symbolic_trace(lambda x: x / 7.0 - 3.0)
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+    with pytest.raises(UnsupportedGraphError, match="Ascend-specific rounding"):
+        runner(x)
+
+
+def test_reflected_division_preserves_intermediate_dtype():
+    x = torch.tensor([1e-5, 10.0, -10.0, -0.0], dtype=torch.float16)
+    gm = torch.fx.symbolic_trace(lambda x: (3.0 / x, torch.div(0.5, x)))
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+    actual, direct = runner(x)
+    torch.testing.assert_close(actual, 3.0 / x, rtol=0, atol=0)
+    torch.testing.assert_close(direct, torch.div(0.5, x), rtol=0, atol=0)
+
+
+def test_division_by_one_preserves_allocation_and_operand_order():
+    x = torch.arange(2.0, 10.0, dtype=torch.float16)
+    gm = torch.fx.symbolic_trace(lambda x: (1 / x, x / 1))
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+    reciprocal, copy = runner(x)
+    torch.testing.assert_close(reciprocal, x.reciprocal(), rtol=0, atol=0)
+    torch.testing.assert_close(copy, x, rtol=0, atol=0)
+    assert x.data_ptr() != copy.data_ptr()
+
+
 def test_transpose_importer_rejects_peer_with_unknown_intermediate_layout():
     base = torch.ones(5, 7)
     gm = torch.fx.symbolic_trace(lambda x, y: y.permute(1, 0) + x)

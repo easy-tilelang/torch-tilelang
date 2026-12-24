@@ -50,6 +50,46 @@ def test_fused_fp32_product_rounds_before_addition(fn, offset, target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_scalar_numerator_preserves_reciprocal_rounding_after_reuse(dtype, target):
+    def model(x):
+        return (3.0 / x).float() > 0.3, 1e-5 / x, 0.0 / x, torch.div(0.5, x)
+
+    tiny = 1e-5 if dtype == torch.float16 else 1e-39
+    x = torch.tensor([tiny, -tiny, 10, -10, 0.0, -0.0, float("inf"), -float("inf")], dtype=dtype).npu()
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        for batch in (torch.ones_like(x), x):
+            mask, *values = compiled(batch)
+            expected_mask, *expected = model(batch)
+            assert torch.equal(mask, expected_mask)
+            for got, ref in zip(values, expected, strict=True):
+                _assert_exact_values(got.cpu(), ref.cpu())
+    report, = reports
+    assert report.partitions
+    assert all(part.compiled_calls == 2 and not part.fallback_calls for part in report.partitions)
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_scalar_divisor_rounding_before_cancellation(target):
+    def model(x):
+        return torch.rsqrt(x / 7.0 - 3.0), x / 7, torch.div(x, 1.1), x / -0.0
+
+    x = torch.tensor([21, -21, 1, 3, 100, 0.0, -0.0, float("inf")], dtype=torch.float32, device="npu")
+    gm = torch.fx.symbolic_trace(model)
+    mod = fx_to_relax(gm, (x,))
+    for plan in (mod, make_fusion_candidate(mod)):
+        runner = build_runner(plan, GraphConfig(target=target))
+        validate_runner(runner, gm, (torch.full_like(x, 28),))
+        for got, ref in zip(runner(x), gm(x), strict=True):
+            _assert_exact_values(got.cpu(), ref.cpu())
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_zero_dimensional_tensor_keeps_eager_rounding(target, dtype):
     def model(x, scale):
