@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -49,8 +51,6 @@ def test_preflight_checks_the_codegen_used_by_tilelang(monkeypatch, device_compi
 
 @pytest.mark.parametrize("profile", [False, True])
 def test_preallocated_kernel_keeps_stream_setup_and_live_arguments(monkeypatch, profile):
-    from unittest.mock import Mock, call
-
     pytest.importorskip("tilelang.engine.host_mapped")
     from tilelang.engine.param import KernelParam
     from tilelang.jit.adapter import tvm_ffi
@@ -209,21 +209,31 @@ def fake_capture(monkeypatch):
 
 
 @pytest.fixture
-def tuning_capture(fake_capture, monkeypatch):
+def activity_api(monkeypatch):
+    # Synthetic monitors must never switch activity on a real subscription.
+    kinds = SimpleNamespace(MSPTI_ACTIVITY_KIND_KERNEL=SimpleNamespace(value=2))
+    monkeypatch.setitem(sys.modules, "mspti", SimpleNamespace(MsptiActivityKind=kinds))
+    api = SimpleNamespace(msptiActivityIsEnabled=Mock(return_value=False))
+    monkeypatch.setattr(profiler, "_loaded_mspti", lambda: api)
+    return api
+
+
+@pytest.fixture
+def tuning_capture(fake_capture, activity_api, monkeypatch):
     runners, _, device, _ = fake_capture
     runners[0].kernel_reports = (SimpleNamespace(name="op"),)
     caller = SimpleNamespace(device=device, stream_id=1)
     torch.npu.current_stream = lambda: caller
     torch.npu.Stream = lambda: SimpleNamespace(device=device, stream_id=3)
     torch.npu.stream = nullcontext
-    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: (0, 3))
+    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: (2, 3))
     monkeypatch.setattr(profiler, "_measure_trace", lambda *a: pytest.fail("unexpected trace export"))
     monitor = _Monitor()
     monkeypatch.setattr(profiler, "_monitor", lambda: (monitor, _Monitor))
 
     def deliver(name="op", stream=3, duration=1000):
         for i in reversed(range(2 * 3 * 4 * 8)):
-            monitor.callback(SimpleNamespace(name=name, type="KERNEL_AIVEC", device_id=0, stream_id=stream,
+            monitor.callback(SimpleNamespace(name=name, type="KERNEL_AIVEC", device_id=2, stream_id=stream,
                                              start=i * 5000, end=i * 5000 + duration))
         return monitor.MSPTI_SUCCESS
 
@@ -252,6 +262,54 @@ def test_tuning_scope_polls_each_window_and_releases_subscription(fake_capture, 
             with pytest.raises(MeasurementUnavailableError, match="another profiler"):
                 pool.submit(profiler.measure_kernel_plans, *fake_capture).result()
     assert flushes == 4 and monitor.stopped == 1
+
+
+@pytest.mark.parametrize("status", [None, 0, -1], ids=["missing", "success", "failure"])
+def test_legacy_flush_requests_delivery_once_per_window(fake_capture, tuning_capture, activity_api, monkeypatch, status):
+    monitor, deliver = tuning_capture
+    del activity_api.msptiActivityIsEnabled
+    driver = SimpleNamespace()
+    if status is not None:
+        driver.halProfDataFlush = Mock(return_value=status)
+    monkeypatch.setattr(profiler.ctypes, "CDLL", Mock(return_value=driver))
+    with tuning_session():
+        for _ in range(2):
+            ready = iter((False, False, True))
+            monitor.flush_all = lambda: deliver() if next(ready) else monitor.MSPTI_SUCCESS
+            assert profiler.measure_kernel_plans(*fake_capture) == ((0.001,) * 3,) * 2
+    if status is not None:
+        assert [c.args[:2] for c in driver.halProfDataFlush.call_args_list] == [(2, 50), (2, 50)]
+    assert monitor.stopped == 1
+
+
+@pytest.mark.parametrize("failure", [None, "flush", "enable"])
+def test_tuning_drains_pending_kernels_and_restores_activity(fake_capture, tuning_capture, activity_api, monkeypatch, failure):
+    monitor, deliver = tuning_capture
+    monkeypatch.setattr(profiler, "_flush_legacy_kernel_channel", lambda _: pytest.fail("unexpected driver flush"))
+    activity_api.msptiActivityIsEnabled = Mock(side_effect=lambda kind: hasattr(monitor, "callback"))
+    activity_api.msptiActivityDisable = Mock(return_value=0)
+    activity_api.msptiActivityEnable = Mock(return_value=int(failure == "enable"))
+    retry = Mock(side_effect=lambda run, counts, repeats, batches: _capture_times(((2.,) * repeats,) * 2))
+    monkeypatch.setattr(profiler, "_measure_mspti", retry)
+    with tuning_session():
+        monitor.flush_all = deliver
+        profiler.measure_kernel_plans(*fake_capture)
+        activity_api.msptiActivityDisable.assert_not_called()
+
+        def flush():
+            if not activity_api.msptiActivityDisable.called:
+                return monitor.MSPTI_SUCCESS
+            activity_api.msptiActivityEnable.assert_not_called()
+            return 1 if failure == "flush" else deliver()
+
+        monitor.flush_all = flush
+        samples = profiler.measure_kernel_plans(*fake_capture)
+        activity_api.msptiActivityDisable.assert_called_once_with(2)
+        activity_api.msptiActivityEnable.assert_called_once_with(2)
+        assert retry.called == bool(failure)
+        expected = 2. if failure else 0.001
+        assert samples == ((expected,) * 3,) * 2
+    assert monitor.stopped == 1
 
 
 def test_slow_first_flush_still_polls_for_delayed_records(fake_capture, tuning_capture, monkeypatch):

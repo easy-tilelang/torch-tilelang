@@ -21,6 +21,8 @@ _capture_lock = Lock()
 _tuning = local()
 _subscriber = None
 _FLUSH_TIMEOUT = 0.100
+# ascend_hal_base.h, also named PROF_CHANNEL_STARS_SOC_LOG by MSPTI.
+_CHANNEL_STARS_SOC_LOG_BUFFER = 50
 
 
 class _MonitorBusy(MeasurementUnavailableError):
@@ -37,6 +39,27 @@ class _UnscorableTrace(MeasurementUnavailableError):
     retryable = False
 
 
+def _loaded_mspti():
+    try:
+        return ctypes.CDLL("libmspti.so", mode=os.RTLD_NOLOAD)
+    except (AttributeError, OSError):
+        return None
+
+
+def _active_kernel_kind(lib):
+    enabled = getattr(lib, "msptiActivityIsEnabled", None)
+    if enabled is None:
+        return None
+    try:
+        from mspti import MsptiActivityKind
+
+        kind = MsptiActivityKind.MSPTI_ACTIVITY_KIND_KERNEL.value
+    except (ImportError, OSError, AttributeError):
+        return None
+    enabled.restype = ctypes.c_bool
+    return kind if enabled(kind) else None
+
+
 def profiling_active() -> bool:
     """Check for competing profilers without registering a callback or loading MSPTI."""
     import torch
@@ -46,13 +69,12 @@ def profiling_active() -> bool:
     owner = _subscriber
     if owner is not None:
         return owner is not getattr(_tuning, "session", None)
-    try:
-        # KernelMonitor.start can succeed and replace an existing callback.
-        # CANN exposes the read-only session query only through its C API.
-        running = ctypes.CDLL("libmspti.so", mode=os.RTLD_NOLOAD).msptiIsTracingSessionRunning
-    except (AttributeError, OSError):
-        # No library loaded, or an older CANN with only start-time status.
-        return False
+    # KernelMonitor.start can succeed and replace an existing callback.
+    # Some releases expose a per-activity query before the session query.
+    lib = _loaded_mspti()
+    running = getattr(lib, "msptiIsTracingSessionRunning", None)
+    if running is None:
+        return _active_kernel_kind(lib) is not None
     active = ctypes.c_uint8()
     return running(ctypes.byref(active)) == 0 and bool(active.value)
 
@@ -224,6 +246,48 @@ def _mspti_samples(records, counts, repeats, batches):
         raise MeasurementUnavailableError(f"invalid MSPTI kernel records: {error}") from error
 
 
+def _flush_legacy_kernel_channel(device_id):
+    """Request device delivery on older MSPTI without an activity state query."""
+    try:
+        flush = ctypes.CDLL("libascend_hal.so", mode=os.RTLD_NOLOAD).halProfDataFlush
+    except (AttributeError, OSError):
+        return
+    flush.argtypes = (ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint))
+    flush.restype = ctypes.c_int
+    # The byte count can already be zero while callbacks are still pending.
+    size = ctypes.c_uint()
+    status = flush(device_id, _CHANNEL_STARS_SOC_LOG_BUFFER, ctypes.byref(size))
+    if status:
+        logger.debug("Kernel channel flush unavailable on device %s (status %s), polling MSPTI", device_id, status)
+
+
+def _drain_kernel_activity(device_id, flush):
+    """Drain a synchronized window while keeping the subscription and callback installed."""
+    lib = _loaded_mspti()
+    if lib is None:
+        return
+    if not hasattr(lib, "msptiActivityIsEnabled"):
+        # In these releases disabling activity stops parsing without draining it.
+        _flush_legacy_kernel_channel(device_id)
+        return
+    kind = _active_kernel_kind(lib)
+    disable = getattr(lib, "msptiActivityDisable", None)
+    enable = getattr(lib, "msptiActivityEnable", None)
+    if kind is None or disable is None or enable is None:
+        return
+    # Only the owning session calls this under _capture_lock. Ending kernel
+    # activity lets MSPTI drain both device and parser buffers before delivery.
+    status = disable(kind)
+    if status:
+        raise MeasurementUnavailableError(f"MSPTI kernel activity disable failed: {status}")
+    try:
+        flush()
+    finally:
+        status = enable(kind)
+        if status:
+            raise MeasurementUnavailableError(f"MSPTI kernel activity enable failed: {status}")
+
+
 class _TuningSession:
     """Reserve one stream for measured launches. Warmups and user work stay on the caller stream."""
 
@@ -259,6 +323,7 @@ class _TuningSession:
 
         _start_monitor(monitor, result, receive)
         self.success = result.MSPTI_SUCCESS
+        self.device_id = stream[0]
         self.monitor = monitor
         _subscriber = self
         return True
@@ -273,6 +338,9 @@ class _TuningSession:
         # Give the asynchronous tail its own bounded polling interval.
         expected = sum(counts) * repeats * batches
         flush()
+        if len(self.records) < expected:
+            # flush_all alone only delivers records already parsed on the host.
+            _drain_kernel_activity(self.device_id, flush)
         deadline = time.monotonic() + _FLUSH_TIMEOUT
         while len(self.records) < expected:
             if time.monotonic() >= deadline:
