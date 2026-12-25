@@ -5,15 +5,17 @@ import torch
 
 import tilelang.testing
 from tests.ascend._targets import runtime_targets
-from torch_tilelang import GraphConfig
-from tests.ascend._helpers import _assert_graph_kernels, _capture_backend, _capture_kernels, reduction_program
-from torch_tilelang.schedules.ascend.operators import try_schedule_reduction
+from torch_tilelang import GraphConfig, UnsupportedGraphError
+from tests.ascend._helpers import _assert_graph_kernels, _capture_backend, _capture_kernels
+from tests.ascend._programs import single
 
 
 @pytest.mark.parametrize("op", ["max", "mean"])
 def test_higher_rank_penultimate_schedule_only_accepts_sum(op):
-    func = reduction_program(op, shape=(3, 2, 7, 4), dim=-2)
-    assert try_schedule_reduction(func) is None
+    x = torch.empty((3, 2, 7, 4), device="meta")
+    reduce = torch.amax if op == "max" else torch.mean
+    with pytest.raises(UnsupportedGraphError):
+        single(lambda x: reduce(x, dim=-2), (x,))
 
 
 @tilelang.testing.requires_ascend
@@ -35,18 +37,21 @@ def test_short_penultimate_sum_order_after_warmup(monkeypatch, target, extent, c
     warmup = torch.ones_like(x)
     torch.testing.assert_close(compiled(warmup), model(warmup), rtol=0, atol=0)
     torch.testing.assert_close(compiled(x), model(x), rtol=0, atol=0)
-    _assert_graph_kernels(reports, kernels, target, {"middle_axis_sum"})
+    _assert_graph_kernels(reports, kernels, target, {"column_reduce"})
 
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("shape,dim,keepdim,dtype", [
-    ((2, 3, 5, 7), -2, True, torch.float32),
-    ((1, 2, 3, 8, 35), 3, False, torch.bfloat16),
-    ((2, 3, 16385, 2), 2, False, torch.float16),
-    ((2, 3, 1, 7), 2, True, torch.float32),
-    ((1, 2, 3, 1, 7), -2, False, torch.float32),
-])
+@pytest.mark.parametrize(
+    "shape,dim,keepdim,dtype",
+    [
+        ((2, 3, 5, 7), -2, True, torch.float32),
+        ((1, 2, 3, 8, 35), 3, False, torch.bfloat16),
+        ((2, 3, 16385, 2), 2, False, torch.float16),
+        ((2, 3, 1, 7), 2, True, torch.float32),
+        ((1, 2, 3, 1, 7), -2, False, torch.float32),
+    ],
+)
 def test_penultimate_sum_execution(monkeypatch, target, shape, dim, keepdim, dtype):
     def model(x):
         return x.sum(dim=dim, keepdim=keepdim)
@@ -68,4 +73,4 @@ def test_penultimate_sum_execution(monkeypatch, target, shape, dim, keepdim, dty
         expected = model(value)
         torch.testing.assert_close(result, expected, rtol=0, atol=0, check_stride=True)
         assert torch.equal(result.cpu().signbit(), expected.cpu().signbit())
-    _assert_graph_kernels(reports, kernels, target, {"middle_axis_sum"})
+    _assert_graph_kernels(reports, kernels, target, {"column_reduce"})

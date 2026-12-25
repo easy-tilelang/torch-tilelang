@@ -53,7 +53,8 @@ def test_operator_probe_receives_actual_intermediates_for_both_inputs(name):
             assert torch.equal(first, second)
 
     for inputs, (probe_arg,) in (
-        (workload.inputs, workload.probe_inputs), (workload.second_inputs, workload.second_probe_inputs),
+        (workload.inputs, workload.probe_inputs),
+        (workload.second_inputs, workload.second_probe_inputs),
     ):
         if name == "ffn":
             x, w1, b1, w2, b2 = inputs
@@ -97,9 +98,15 @@ def test_graph_report_snapshots_checked_calls_before_timing():
     assert snapshot["graphs"][0]["partitions"][0]["compiled_calls"] == 2
 
 
-@pytest.mark.parametrize(("field", "value"), [
-    ("fallback_calls", 1), ("target_backend", "ascend"), ("kernel_count", 0), ("targets", ("_operator.add",)),
-])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("fallback_calls", 1),
+        ("target_backend", "ascend"),
+        ("kernel_count", 0),
+        ("targets", ("_operator.add",)),
+    ],
+)
 def test_graph_report_rejects_partial_matrix_multiply_execution(field, value):
     report = _native_gelu_ffn_report()
     setattr(report.partitions[1], field, value)
@@ -125,10 +132,18 @@ def test_ffn_requires_both_projections_and_gelu_compiled_together():
 
 @pytest.mark.parametrize("kernel_count", [8, 14], ids=["single-kernel-softmax", "decomposed-softmax"])
 def test_attention_accepts_both_softmax_schedules(kernel_count):
-    report = GraphReport(partitions=[PartitionReport(
-        "attention", compiled=True, compiled_calls=2, target_backend="pto", kernel_count=kernel_count,
-        targets=("torch.bmm", "_operator.mul", "torch.softmax", "torch.bmm"),
-    )])
+    report = GraphReport(
+        partitions=[
+            PartitionReport(
+                "attention",
+                compiled=True,
+                compiled_calls=2,
+                target_backend="pto",
+                kernel_count=kernel_count,
+                targets=("torch.bmm", "_operator.mul", "torch.softmax", "torch.bmm"),
+            )
+        ]
+    )
     result = workloads._snapshot_reports("attention", [report], "pto")
     assert result["kernel_count"] == kernel_count and result["native_node_count"] == 0
 
@@ -234,9 +249,12 @@ def test_schedule_benchmark_separates_retiling_and_fusion(isolated):
     result = {
         "performance_attribution": {"fusion_isolated": isolated},
         "variants": {
-            name: {"event_ms": [ms] * 3, "wall_ms": [ms] * 3} for name, ms in (
-                ("A_default_unfused", 3.0), ("B_candidate_tile_unfused", 1.5),
-                ("C_candidate_tile_fused", 0.5), ("Torch_NPU_eager", 0.25),
+            name: {"event_ms": [ms] * 3, "wall_ms": [ms] * 3}
+            for name, ms in (
+                ("A_default_unfused", 3.0),
+                ("B_candidate_tile_unfused", 1.5),
+                ("C_candidate_tile_fused", 0.5),
+                ("Torch_NPU_eager", 0.25),
             )
         },
     }
@@ -258,13 +276,20 @@ def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch)
     samples = ((0.1, 0.2, 0.3, 0.4), (0.08, 0.16, 0.24, 0.32))
 
     def prepare(index, model, batches):
-        part = SimpleNamespace(kernels=[SimpleNamespace(name=n) for n in names[index]], target_backend="ascend",
-                               fusion_decision=SimpleNamespace(reason="selected"))
+        part = SimpleNamespace(
+            kernels=[SimpleNamespace(name=n) for n in names[index]],
+            target_backend="ascend",
+            fusion_decision=SimpleNamespace(reason="selected"),
+        )
         return model, part
 
     def capture(runners, args, device, rounds, *, raw):
         assert args is inputs and rounds == 4 and raw
-        return profiler.KernelCapture(observed, samples)
+        calls = (
+            tuple((s, s, s) for s in samples[0]),
+            tuple((s / 2, s / 2, s * 2) for s in samples[1]),
+        )
+        return profiler.KernelCapture(observed, samples, calls=calls)
 
     monkeypatch.setattr(compare_device, "prepare", prepare)
     monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
@@ -275,9 +300,34 @@ def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch)
     assert row["verified_tasks"] == tasks
     assert row["current"]["median_us"] == pytest.approx(200)
     assert row["paired_change_pct"] == pytest.approx(-20)
+    assert row["paired_call_median_change_pct"] == pytest.approx(-60)
+    assert row["current"]["calls_us"][0] == pytest.approx([40, 40, 160])
     tasks.insert(2, "copy")
     with pytest.raises(RuntimeError, match="Unexpected device tasks"):
         compare_device.compare((0, 1), torch.relu, (inputs,), 4, verify_tasks=True)
     observed = (names[0], ("unexpected",))
     with pytest.raises(RuntimeError, match="differ from current plan"):
         compare_device.compare((0, 1), torch.relu, (inputs,), 4)
+
+
+def test_task_export_keeps_case_boundaries_and_repeated_launches(monkeypatch):
+    from scripts import compare_device
+
+    sequence = []
+    cases = []
+    for name in ("first", "second"):
+        row = {"baseline": {"launches": ("a", "a")}, "current": {"launches": (name,)}}
+        cases.append(((lambda arg: sequence.extend(("a", "a")), sequence.append), (name,), row))
+
+    def capture(fn, calls):
+        assert calls == 3
+        fn()
+        return {"names_in_launch_order": sequence}
+
+    monkeypatch.setattr(compare_device, "profile_device", capture)
+    compare_device._verify_launches(cases)
+    assert cases[0][-1]["verified_tasks"] == ["a", "a", "first"]
+    assert cases[1][-1]["verified_tasks"] == ["a", "a", "second"]
+    sequence[:] = ["copy"]
+    with pytest.raises(RuntimeError, match="Unexpected device tasks"):
+        compare_device._verify_launches(cases)

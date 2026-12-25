@@ -14,16 +14,20 @@ from torch_tilelang.compat import profiler
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("fn,shape", [
-    (lambda x: x.relu(), (256, 1024)),
-    (lambda x: (x + x).relu(), (7, 65)),
-], ids=["single", "fusion"])
+@pytest.mark.parametrize(
+    "fn,shape",
+    [
+        (lambda x: x.relu(), (256, 1024)),
+        (lambda x: (x + x).relu(), (7, 65)),
+    ],
+    ids=["single", "fusion"],
+)
 def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, monkeypatch):
     native_sequences = []
     capture = profiler.capture_kernel_plans
 
     def observe(plans, *args, **kwargs):
-        native = plans[-1].kernel_count is None
+        native = getattr(plans[-1], "kernel_count", None) is None
         result = capture(plans, *args, **kwargs)
         if native:
             native_sequences.append(result.names[-1])
@@ -34,21 +38,21 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
     config = GraphConfig(target=target, debug=str(tmp_path), compare_native=True)
     run = make_backend(config)(torch.fx.symbolic_trace(fn), (x,))
     torch.testing.assert_close(run(x), fn(x), check_stride=True)
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     decision = part.backend_decision
     assert decision is not None and part.fusion_decision is not None
     assert not part.fallback_calls and not part.fallback_reason
     assert part.compiled_calls + part.native_calls == 1
-    report, = tmp_path.glob("graph-*/report.json")
-    region, = json.loads(report.read_text())["partitions"].values()
-    version, = region["versions"]
+    (report,) = tmp_path.glob("graph-*/report.json")
+    (region,) = json.loads(report.read_text())["partitions"].values()
+    (version,) = region["versions"]
     assert not version["warnings"]
-    comparison, = [event for event in version["events"] if event["stage"] == "Torch vs TileLang"]
+    (comparison,) = [event for event in version["events"] if event["stage"] == "Torch vs TileLang"]
     if not decision.candidate_device_ms:
         assert "measurement unavailable" in decision.reason and part.compiled
         return
     assert len(decision.baseline_device_ms) == len(decision.candidate_device_ms) == 3
-    sequence, = native_sequences
+    (sequence,) = native_sequences
     assert comparison["native_kernels"] == len(sequence) > 0
     assert part.kernel_count == version["device"]["selected_kernels"]
     assert part.compiled == decision.accepted
@@ -75,20 +79,21 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
 def test_native_winner_reuses_only_matching_signature(monkeypatch):
     calls = []
 
-    def sample(plans, args, device, repeats, *, accept_short):
+    def sample(plans, args, device, repeats, **kwargs):
+        assert kwargs == {"calls": 64}
         size = args[0].numel()
         calls.append(size)
         assert plans[0].kernel_count == 1 and plans[1].kernel_count is None
         torch.testing.assert_close(plans[0](*args), plans[1](*args))
-        return profiler.KernelCapture((("compiled",), ("native",)), ((2.,) * repeats, (1. if size == 8 else 3.,) * repeats))
+        return profiler.KernelCapture((("compiled",), ("native",)), ((2.0,) * repeats, (1.0 if size == 8 else 3.0,) * repeats))
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", sample)
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     for arg in (x, -x, x[:4], -x[:4]):
         torch.testing.assert_close(run(arg), gm(arg))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     assert calls == [8, 4]
     assert part.native_calls == part.compiled_calls == 2 and part.fallback_calls == 0
     assert part.compiled and part.backend_decision.accepted and len(part.kernels) == 1
@@ -125,15 +130,15 @@ def test_dynamo_profile_does_not_repeat_neighboring_mutation(compare_native):
     torch._dynamo.reset()
     backend, reports = _capture_backend()
 
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     expected = x.clone()
     options = None if compare_native is None else {"compare_native": compare_native}
     run = torch.compile(activate, backend=backend, fullgraph=True, dynamic=False, options=options)
     for _ in range(2):
         torch.testing.assert_close(run(x), activate(expected))
         torch.testing.assert_close(x, expected)
-    report, = reports
-    part, = report.partitions
+    (report,) = reports
+    (part,) = report.partitions
     assert part.targets == ("relu",) and not part.fallback_calls
     if compare_native:
         assert part.backend_decision is not None and part.compiled_calls + part.native_calls == 2

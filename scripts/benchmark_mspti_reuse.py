@@ -18,16 +18,19 @@ from time import perf_counter, sleep
 import torch
 from mspti import KernelMonitor, MsptiResult
 
-from torch_tilelang import GraphConfig, build_runner, fx_to_relax
+from torch_tilelang import GraphConfig
 from torch_tilelang.compat import profiler
-from torch_tilelang.fusion import MEASUREMENT_ROUNDS, _kernel_decision, make_fusion_candidate, validate_runner
+from torch_tilelang.selection import decide
 
 if __package__:
     from .benchmarks.environment import benchmark_metadata
+    from .benchmarks.experiments import build, validate_runner
 else:
     from benchmarks.environment import benchmark_metadata
+    from benchmarks.experiments import build, validate_runner
 
 
+MEASUREMENT_ROUNDS = 3
 MODES = ("restart", "flush", "poll")
 GROUPS = 4  # Regular search uses four interleaved batches per scored round.
 
@@ -49,8 +52,8 @@ def prepare(device, batch_size):
         (1024, lambda x, b: torch.relu(x + b) * b),
     ):
         inputs = (torch.randn(rows, 256, device=device), torch.randn(256, device=device))
-        mod = fx_to_relax(torch.fx.symbolic_trace(fn), inputs)
-        runners = (build_runner(mod, GraphConfig()), build_runner(make_fusion_candidate(mod), GraphConfig()))
+        gm = torch.fx.symbolic_trace(fn)
+        runners = tuple(build(gm, inputs, GraphConfig(), fused=fused) for fused in (False, True))
         if runners[0].kernel_count <= runners[1].kernel_count:
             raise RuntimeError("Expected distinct unfused and fused plans")
         for runner in runners:
@@ -58,8 +61,7 @@ def prepare(device, batch_size):
         names = tuple(tuple(k.name for k in runner.kernel_reports) for runner in runners)
         if tuple(map(len, names)) != tuple(r.kernel_count for r in runners):
             raise RuntimeError("Incomplete compiled kernel metadata")
-        order = tuple(i for r in range(MEASUREMENT_ROUNDS * GROUPS) for i in profiler._round_order(2, r)
-                      for _ in range(batch_size))
+        order = tuple(i for r in range(MEASUREMENT_ROUNDS * GROUPS) for i in profiler._round_order(2, r) for _ in range(batch_size))
         partitions.append(Partition(inputs, runners, names, order, tuple(n for i in order for n in names[i])))
     return partitions
 
@@ -99,16 +101,14 @@ def capture(partitions, mode, timeout_ms):
     end = perf_counter()
     if mode == "restart":
         boundaries.append((None, len(records), 0.0))
-    return records, boundaries, dict(wall_ms=(end - start) * 1000, start_ms=(started - start) * 1000,
-                                     stop_ms=(end - stopping) * 1000)
+    return records, boundaries, dict(wall_ms=(end - start) * 1000, start_ms=(started - start) * 1000, stop_ms=(end - stopping) * 1000)
 
 
 def verify(partitions, records, boundaries, stream, batch_size):
     # A correct final total alone cannot rule out records leaking into the next window.
-    kernels = [profiler._Kernel((r.device_id, r.stream_id), r.name, r.start, r.end - r.start) for r in records]
+    kernels = records
     expected = tuple(name for part in partitions for name in part.expected)
-    valid = all(r.type.startswith("KERNEL") and (r.device_id, r.stream_id) == stream
-                and 0 < r.start < r.end for r in records)
+    valid = all(r.type.startswith("KERNEL") and (r.device_id, r.stream_id) == stream and 0 < r.start < r.end for r in records)
     final_ok = valid and tuple(k.name for k in sorted(kernels, key=lambda k: k.start)) == expected
     windows = []
     offset = target = 0
@@ -116,12 +116,18 @@ def verify(partitions, records, boundaries, stream, batch_size):
         target += len(part.expected)
         window = sorted(kernels[offset:cutoff], key=lambda k: k.start)
         ok = valid and cutoff == target and tuple(k.name for k in window) == part.expected
-        row = dict(expected=len(part.expected), received=cutoff - offset, immediate_total=immediate,
-                   expected_total=target, ready=ok, flush_ms=wait_ms)
+        row = dict(
+            expected=len(part.expected),
+            received=cutoff - offset,
+            immediate_total=immediate,
+            expected_total=target,
+            ready=ok,
+            flush_ms=wait_ms,
+        )
         if ok:
-            capture = profiler._stream_samples(window, tuple(map(len, part.names)), MEASUREMENT_ROUNDS * GROUPS, batch_size)
-            samples = profiler._median_rounds(capture, GROUPS).samples
-            row.update(plan_us=[median(s) * 1000 for s in samples], fused=_kernel_decision(*samples).accepted)
+            capture = profiler._summarize(window, part.names, MEASUREMENT_ROUNDS, GROUPS, batch_size)
+            samples = capture.samples
+            row.update(plan_us=[median(s) * 1000 for s in samples], fused=decide(*samples).accepted)
         windows.append(row)
         offset = cutoff
     return windows, final_ok, len(records) - offset
@@ -167,8 +173,15 @@ def main():
     stream = profiler._current_mspti_stream()
     if stream is None:
         raise RuntimeError("Cannot identify the current MSPTI device and stream")
-    result = dict(**benchmark_metadata(), device=torch.npu.get_device_name(device), stream=stream, cycles=args.cycles,
-                  launches=[p.names for p in parts], batch_size=args.batch_size, timeout_ms=args.timeout_ms)
+    result = dict(
+        **benchmark_metadata(),
+        device=torch.npu.get_device_name(device),
+        stream=stream,
+        cycles=args.cycles,
+        launches=[p.names for p in parts],
+        batch_size=args.batch_size,
+        timeout_ms=args.timeout_ms,
+    )
     runs = {mode: [] for mode in MODES}
     orders = list(permutations(MODES))
     for i in range(args.repeats):
@@ -178,10 +191,13 @@ def main():
     for mode, trials in runs.items():
         windows = [w for t in trials for w in t["windows"]]
         summary[mode] = dict(
-            ready=sum(w["ready"] for w in windows), windows=len(windows),
-            complete_runs=sum(t["final_ok"] for t in trials), runs=len(trials),
+            ready=sum(w["ready"] for w in windows),
+            windows=len(windows),
+            complete_runs=sum(t["final_ok"] for t in trials),
+            runs=len(trials),
             median_ms=median(t["wall_ms"] for t in trials),
-            median_start_ms=median(t["start_ms"] for t in trials), median_stop_ms=median(t["stop_ms"] for t in trials),
+            median_start_ms=median(t["start_ms"] for t in trials),
+            median_stop_ms=median(t["stop_ms"] for t in trials),
             median_flush_ms=median(w["flush_ms"] for w in windows),
         )
         summary[mode]["usable"] = all(t["final_ok"] for t in trials) and all(w["ready"] for w in windows)

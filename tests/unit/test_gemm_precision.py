@@ -7,21 +7,23 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests.unit._helpers import _cpu_backend, _trace
-from torch_tilelang import UnsupportedGraphError, fx_to_relax
-from torch_tilelang.frontend import FP32_MATMUL_ATTR
-from torch_tilelang.fusion import kernel_count, make_fusion_candidate
-from torch_tilelang.fx_ops import npu_matmul_mode
-from torch_tilelang.fx_views import rewrite_bmm_transposes
+from tests.unit._helpers import _cpu_backend, _trace, kernel_count
+from torch_tilelang import UnsupportedGraphError, fx_to_relax, semantics
+from torch_tilelang.exchange import read
+from torch_tilelang.guards import precision
+from torch_tilelang.planning import Policy, plan
 
 
-@pytest.mark.parametrize("op,shape", [
-    pytest.param(lambda x, w: x @ w, (4, 4), id="matmul"),
-    pytest.param(lambda x, w: x.mm(w), (4, 4), id="mm"),
-    pytest.param(lambda x, w: torch.addmm(x, x, w), (4, 4), id="addmm"),
-    pytest.param(lambda x, w: torch.nn.functional.linear(x, w), (4, 4), id="linear"),
-    pytest.param(lambda x, w: torch.bmm(x, w.transpose(1, 2)), (2, 4, 4), id="bmm-nt"),
-])
+@pytest.mark.parametrize(
+    "op,shape",
+    [
+        pytest.param(lambda x, w: x @ w, (4, 4), id="matmul"),
+        pytest.param(lambda x, w: x.mm(w), (4, 4), id="mm"),
+        pytest.param(lambda x, w: torch.addmm(x, x, w), (4, 4), id="addmm"),
+        pytest.param(lambda x, w: torch.nn.functional.linear(x, w), (4, 4), id="linear"),
+        pytest.param(lambda x, w: torch.bmm(x, w.transpose(1, 2)), (2, 4, 4), id="bmm-nt"),
+    ],
+)
 def test_implicit_matrix_cast_stays_native(monkeypatch, op, shape):
     # A captured graph can be partitioned outside its original autocast context.
     args = (torch.ones(shape), torch.ones(shape))
@@ -70,34 +72,39 @@ def test_explicit_cube_mode_takes_precedence_over_hf32(monkeypatch):
 
     options = SimpleNamespace(allow_hf32=True)
     device = SimpleNamespace(type="npu")
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(matmul=options, CubeMathType=Mode), raising=False)
-    assert npu_matmul_mode(torch.device("cpu")) == "FP32"
-    assert npu_matmul_mode(device) == "HF32"
+    import torch_npu
+
+    monkeypatch.setattr(torch_npu, "npu", SimpleNamespace(matmul=options, CubeMathType=Mode))
+    assert not precision(torch.device("cpu"))[0]
+    assert precision(device)[0]
     options.cube_math_type = Mode.KEEP_DTYPE
-    assert npu_matmul_mode(device) == "FP32"
+    assert not precision(device)[0]
     options.allow_hf32 = False
     options.cube_math_type = Mode.USE_HF32
-    assert "HF32" in npu_matmul_mode(device)
+    assert precision(device)[0]
 
 
-@pytest.mark.parametrize("op,shape,dtype,requires_fp32", [
-    pytest.param(lambda x, w: (x.float() @ w.float()).half(), (4, 4), torch.float16, True, id="internal-fp32"),
-    pytest.param(lambda x, w: torch.addmm(x, x, w), (4, 4), torch.float32, True, id="addmm"),
-    pytest.param(lambda x, w: torch.nn.functional.linear(x, w).relu(), (4, 4), torch.float32, True, id="linear-relu"),
-    pytest.param(lambda x, w: torch.bmm(x, w), (2, 1, 1), torch.float32, True, id="single-product"),
-    pytest.param(lambda x, w: x.mm(w).float(), (4, 4), torch.bfloat16, False, id="fp32-accumulation"),
-    pytest.param(lambda x, w: (x * w).sum(-1), (4, 4), torch.float32, False, id="elementwise-reduction"),
-])
+@pytest.mark.parametrize(
+    "op,shape,dtype,requires_fp32",
+    [
+        pytest.param(lambda x, w: (x.float() @ w.float()).half(), (4, 4), torch.float16, True, id="internal-fp32"),
+        pytest.param(lambda x, w: torch.addmm(x, x, w), (4, 4), torch.float32, True, id="addmm"),
+        pytest.param(lambda x, w: torch.nn.functional.linear(x, w).relu(), (4, 4), torch.float32, True, id="linear-relu"),
+        pytest.param(lambda x, w: torch.bmm(x, w), (2, 1, 1), torch.float32, True, id="single-product"),
+        pytest.param(lambda x, w: x.mm(w).float(), (4, 4), torch.bfloat16, False, id="fp32-accumulation"),
+        pytest.param(lambda x, w: (x * w).sum(-1), (4, 4), torch.float32, False, id="elementwise-reduction"),
+    ],
+)
 def test_offline_matmul_precision_survives_lowering_and_fusion(op, shape, dtype, requires_fp32):
     args = tuple(torch.ones(shape, dtype=dtype) for _ in range(2))
     mod = fx_to_relax(torch.fx.symbolic_trace(op), args)
-    for plan in (mod, make_fusion_candidate(mod)):
-        assert bool(plan["main"].attrs.get(FP32_MATMUL_ATTR)) == requires_fp32
+    assert ("float32" in read(mod).matrix_types) == requires_fp32
+    _, groups = plan(semantics.trace(torch.fx.symbolic_trace(op), args), Policy(inline=True))
+    assert any(v.op in {"mm", "bmm"} and v.spec.dtype == "float32" for g in groups for v in g.nodes) == requires_fp32
 
 
 def test_indexed_dot_retains_source_matmul_precision():
     args = (torch.ones(2, 3, 8), torch.ones(2, 5, 8), torch.arange(2), torch.arange(2))
     gm = _trace(lambda x, y, i, j: torch.bmm(x, y.transpose(1, 2))[:, i, j], *args)
-    rewrite_bmm_transposes(gm, {})
     mod = fx_to_relax(gm, args, fuse_gather=True)
-    assert kernel_count(mod) == 1 and mod["main"].attrs[FP32_MATMUL_ATTR]
+    assert kernel_count(mod) == 1 and "float32" in read(mod).matrix_types

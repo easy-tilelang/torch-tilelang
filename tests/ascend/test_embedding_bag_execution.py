@@ -4,8 +4,7 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang.config import _ScheduleConfig
-from torch_tilelang import GraphConfig
+from torch_tilelang import GraphConfig, build_runner, fx_to_relax
 from tests.ascend._targets import runtime_targets
 from tests.ascend._helpers import _capture_backend
 
@@ -56,11 +55,15 @@ def test_aten_primary_with_keyword_last_offset_uses_one_kernel():
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("model", [
-    lambda w, i, o: torch.ops.aten.embedding_bag.default(w, i, o, mode=1)[0],
-    lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", padding_idx=-1),
-    lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", max_norm=1.0),
-], ids=["aten-mean", "last-row-padding", "renorm"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        lambda w, i, o: torch.ops.aten.embedding_bag.default(w, i, o, mode=1)[0],
+        lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", padding_idx=-1),
+        lambda w, i, o: torch.nn.functional.embedding_bag(i, w, o, mode="sum", max_norm=1.0),
+    ],
+    ids=["aten-mean", "last-row-padding", "renorm"],
+)
 def test_native_embedding_bag_preserves_values_and_weights(model):
     torch._dynamo.reset()
     backend, reports = _capture_backend(GraphConfig())
@@ -82,8 +85,6 @@ def test_native_embedding_bag_preserves_values_and_weights(model):
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype,length", [(torch.float16, 4096), (torch.bfloat16, 512)])
 def test_embedding_bag_rounds_only_after_accumulation(dtype, length):
-    from torch_tilelang import build_runner, fx_to_relax
-
     def model(ids, weight, offsets):
         return torch.nn.functional.embedding_bag(ids, weight, offsets, mode="sum")
 
@@ -99,10 +100,27 @@ def test_embedding_bag_rounds_only_after_accumulation(dtype, length):
 
 
 @tilelang.testing.requires_ascend
+@runtime_targets
+def test_bag_live_lengths_preserve_accumulation_order(target):
+    def model(ids, offsets, table):
+        return torch.nn.functional.embedding_bag(ids, table, offsets, mode="sum")
+
+    # Summing even and odd positions separately would lose the final unit.
+    rows = torch.tensor([2**25, -(2**25), 1, 2, -2], dtype=torch.float32, device="npu")
+    table = rows[:, None].repeat(1, 7)
+    ids = torch.tensor([0, 1, 2, 3, 4, 2, 2], dtype=torch.int32, device="npu")
+    offsets = torch.tensor([0, 0, 3, 5], dtype=torch.int32, device="npu")
+    args = (ids, offsets, table)
+    runner = build_runner(fx_to_relax(torch.fx.symbolic_trace(model), args), GraphConfig(target=target))
+    assert runner.kernel_count == 1
+    for starts in ([0, 0, 3, 5], [0, 2, 2, 6], [0, 3, 4, 7]):
+        offsets.copy_(torch.tensor(starts, dtype=offsets.dtype, device=offsets.device))
+        torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
-    from torch_tilelang import build_runner, fx_to_relax
-
     def model(ids, offsets, a, b):
         return tuple(torch.nn.functional.embedding_bag(ids, w, offsets, mode="sum") for w in (a, b))
 
@@ -113,10 +131,10 @@ def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
     tables = [torch.randint(-4, 5, (8, dim), device="npu").to(dtype) for dim in (12, 7)]
     args = (ids, offsets, *tables)
     mod = fx_to_relax(gm, args, fuse_bags=True)
-    runner = build_runner(mod, _ScheduleConfig(target="ascend", vector_width=4))
-    # Only FP32 is eligible for grouping in the FX importer. Low precision
-    # must still execute both original calls when vector width is requested.
-    assert runner.kernel_count == (1 if dtype == torch.float32 else 2)
+    runner = build_runner(mod, GraphConfig(target="ascend"))
+    assert runner.kernel_count == 1
+    (kernel,) = runner.kernels.values()
+    assert tuple(map(int, kernel.prim_func.attrs["tl.graph_vector_widths"])) == (4, 1)
     torch.testing.assert_close(runner(*args), model(*args), rtol=0, atol=0)
     offsets.copy_(torch.tensor([0, 1, 4, 4, 4], dtype=offsets.dtype, device="npu"))
     ids.fill_(2)
@@ -124,16 +142,22 @@ def test_bag_vectorization_respects_grouping_dtype_and_live_indices(dtype):
 
 
 @tilelang.testing.requires_ascend
-def test_debug_report_tracks_grouped_launch(tmp_path):
+def test_debug_report_tracks_grouped_launch(tmp_path, kernel_count_timer):
     import json
 
     def model(idx, off, a, b):
         return tuple(torch.nn.functional.embedding_bag(idx, w, off, mode="sum") for w in (a, b))
 
     torch._dynamo.reset()
-    compiled = torch.compile(model, backend="tilelang", fullgraph=True, dynamic=False, options={
-        "debug": str(tmp_path),
-    })
+    compiled = torch.compile(
+        model,
+        backend="tilelang",
+        fullgraph=True,
+        dynamic=False,
+        options={
+            "debug": str(tmp_path),
+        },
+    )
     ids = torch.arange(1280, device="npu")
     smaller = torch.randn(1300, 16, device="npu")
     args = (ids, torch.arange(256, device="npu") * 5, smaller, torch.randn(1400, 16, device="npu"))
@@ -142,21 +166,24 @@ def test_debug_report_tracks_grouped_launch(tmp_path):
         # Profiling must leave subsequent calls reading the live shared indices.
         ids[0] = smaller.size(0) - 1
         torch.testing.assert_close(compiled(*args), model(*args), rtol=1e-4, atol=1e-5)
-    path, = tmp_path.glob("graph-*/report.json")
+    (path,) = tmp_path.glob("graph-*/report.json")
     report = json.loads(path.read_text())
-    part, = report["partitions"].values()
-    version, = part["versions"]
-    assert not version["warnings"] and not version["unmapped"]
-    # Selection depends on load. Check the grouped candidate even if the baseline wins.
-    assert any(len(op["fx"]) == 2 and op["primitive"] == "grouped_embedding_bag"
-               for plan in version["plans"] for op in plan["operations"])
-    for launch in version["launches"]:
-        assert launch["kernel"]["kernel_id"] in (path.parent / launch["tir"]).read_text()
-    run = report["run"]
-    assert "timing_error" not in run, run.get("timing_error")
-    for backend in ("Eager", "TileLang"):
-        timing = run["timings"][backend]
-        assert timing["kernels"] and timing["median_us"] > 0
-    assert [k["name"] for k in run["timings"]["TileLang"]["kernels"]] == [
-        launch["kernel"]["name"] for launch in version["launches"]
-    ]
+    (part,) = report["partitions"].values()
+    (version,) = part["versions"]
+    assert not version["warnings"]
+    assert version["device"]["baseline_kernels"] == 2
+    assert version["device"]["selected_kernels"] == 1
+    (launch,) = version["launches"]
+    assert set(launch["fx"]) == set(version["fx"]) and len(launch["fx"]) == 2
+    tir = (path.parent / launch["tir"]).read_text()
+    assert "grouped_embedding_bag" in tir
+    assert launch["kernel"].removesuffix("_kernel") in tir
+    assert (path.parent / launch["source"]).read_text()
+    # Grouping is selected deterministically. The final comparison still
+    # captures both Eager and TileLang launches on the device.
+    timings = report["run"]["timings"]
+    eager, selected = timings["names"]
+    assert eager and selected == [launch["kernel"]]
+    for names, samples, launches in zip(timings["names"], timings["samples"], timings["launches"], strict=True):
+        assert len(samples) == len(launches) == 7 and min(samples) > 0
+        assert all(len(row) == len(names) and sum(row) == pytest.approx(t) for row, t in zip(launches, samples, strict=True))

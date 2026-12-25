@@ -3,11 +3,8 @@
 import pytest
 import torch
 
-from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.fx_views import materialize_views
-from torch_tilelang.fx_ops import reshape_contiguous
-from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
-
+from tests.unit._helpers import _cpu_backend, _trace
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax, semantics
 
 aten = torch.ops.aten
 
@@ -55,23 +52,25 @@ def test_copy_write_does_not_mutate_original_input(monkeypatch):
     assert run.graph_report.partitions[0].compiled_calls == 1
 
 
-@pytest.mark.parametrize("fn", [
-    lambda x: x.view(2, -1),
-    lambda x: x.view(size=[2, -1]),
-    lambda x: x.reshape(2, 3),
-    lambda x: x.reshape(shape=(2, 3)),
-    lambda x: torch.reshape(x, (2, -1)),
-    lambda x: torch.reshape(input=x, shape=(2, -1)),
-    lambda x: aten.view.default(x, (2, -1)),
-    lambda x: aten.reshape.default(x, (2, -1)),
-    lambda x: aten.view.default(self=x, size=[2, 3]),
-    lambda x: aten.reshape.default(self=x, shape=[2, -1]),
-])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.view(2, -1),
+        lambda x: x.view(size=[2, -1]),
+        lambda x: x.reshape(2, 3),
+        lambda x: x.reshape(shape=(2, 3)),
+        lambda x: torch.reshape(x, (2, -1)),
+        lambda x: torch.reshape(input=x, shape=(2, -1)),
+        lambda x: aten.view.default(x, (2, -1)),
+        lambda x: aten.reshape.default(x, (2, -1)),
+        lambda x: aten.view.default(self=x, size=[2, 3]),
+        lambda x: aten.reshape.default(self=x, shape=[2, -1]),
+    ],
+)
 def test_dense_reshape_aliases_in_both_entry_points(fn):
     x = _data()
     gm = _trace(fn, x)
-    materialize_views(gm)
-    assert any(n.target is reshape_contiguous for n in gm.graph.nodes)
+    assert semantics.trace(gm, (x,)).outputs.op == "view"
     raw = torch.fx.symbolic_trace(fn)
     original = str(raw.graph)
     for graph in (raw, gm):
@@ -85,38 +84,44 @@ def test_dense_reshape_aliases_in_both_entry_points(fn):
     assert str(raw.graph) == original
 
 
-@pytest.mark.parametrize("fn", [
-    lambda x: aten.view_copy.default(x, [2, 3]),
-    lambda x: aten.view_copy.dtype(x, torch.float32),
-    lambda x: aten.view.dtype(x, torch.float32),
-    lambda x: x.view(dtype=torch.float32),
-    lambda x: x.view(torch.float32),
-    lambda x: aten._unsafe_view.default(x, [2, 3]),
-    lambda x: aten.view_as.default(x, x),
-    lambda x: aten.reshape_as.default(x, x),
-])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: aten.view_copy.default(x, [2, 3]),
+        lambda x: aten.view_copy.dtype(x, torch.float32),
+        lambda x: aten.view.dtype(x, torch.float32),
+        lambda x: x.view(dtype=torch.float32),
+        lambda x: x.view(torch.float32),
+        lambda x: aten._unsafe_view.default(x, [2, 3]),
+        lambda x: aten.view_as.default(x, x),
+        lambda x: aten.reshape_as.default(x, x),
+    ],
+)
 def test_other_storage_contracts_stay_native(fn):
     x = _data()
     gm = _trace(fn, x)
     original = str(gm.graph)
-    materialize_views(gm)
+    assert all(semantics.partition(gm, (x,)).values())
     assert str(gm.graph) == original
     with pytest.raises(UnsupportedGraphError):
         fx_to_relax(gm, (x,))
 
 
-@pytest.mark.parametrize("fn", [
-    pytest.param(lambda x: x.clone(), id="method-copy"),
-    pytest.param(lambda x: torch.clone(x), id="function-copy"),
-    pytest.param(lambda x: x.flatten(), id="method-flatten"),
-    pytest.param(lambda x: torch.flatten(x), id="function-flatten"),
-    pytest.param(torch.nn.Sequential(torch.nn.Flatten(0)), id="module-flatten"),
-    pytest.param(lambda x: x.permute(1, 0), id="method-permute"),
-    pytest.param(lambda x: torch.permute(x, (1, 0)), id="function-permute"),
-    pytest.param(lambda x: x.unsqueeze(0), id="unsqueeze"),
-    pytest.param(lambda x: x.transpose(0, 0), id="identity-transpose"),
-    pytest.param(lambda x: x.fill_(4), id="method-write"),
-])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x: x.clone(), id="method-copy"),
+        pytest.param(lambda x: torch.clone(x), id="function-copy"),
+        pytest.param(lambda x: x.flatten(), id="method-flatten"),
+        pytest.param(lambda x: torch.flatten(x), id="function-flatten"),
+        pytest.param(torch.nn.Sequential(torch.nn.Flatten(0)), id="module-flatten"),
+        pytest.param(lambda x: x.permute(1, 0), id="method-permute"),
+        pytest.param(lambda x: torch.permute(x, (1, 0)), id="function-permute"),
+        pytest.param(lambda x: x.unsqueeze(0), id="unsqueeze"),
+        pytest.param(lambda x: x.transpose(0, 0), id="identity-transpose"),
+        pytest.param(lambda x: x.fill_(4), id="method-write"),
+    ],
+)
 def test_direct_import_declines_unmodeled_storage_effects(fn):
     x = _data()
     with pytest.raises(UnsupportedGraphError):
@@ -164,7 +169,7 @@ def test_reprepare_keeps_inferred_shape_and_native_layout_rules(monkeypatch, req
         actual = run(current)
         torch.testing.assert_close(actual, model(current))
         assert actual[0].data_ptr() == current.data_ptr()
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     assert part.compiled_calls == 2 and part.kernel_count == 1
     noncontiguous = torch.arange(6.0).view(2, 3).t()
     if require_view:
@@ -197,18 +202,22 @@ def test_default_policy_keeps_view_writes_native(monkeypatch):
     assert any("add_" in node.target for node in run.graph_report.native_nodes)
 
 
-@pytest.mark.parametrize("args, kwargs", [
-    (([2, 3],), {"out": None}),
-    (([2, 3],), {"size": [2, 3]}),
-    (([3, 2],), {}),
-    (([2, -1, -1],), {}),
-    (([True, 6],), {}),
-])
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        (([2, 3],), {"out": None}),
+        (([2, 3],), {"size": [2, 3]}),
+        (([3, 2],), {}),
+        (([2, -1, -1],), {}),
+        (([True, 6],), {}),
+    ],
+)
 def test_view_rejects_unproven_call_even_with_dense_metadata(args, kwargs):
     gm = _trace(lambda x: aten.view.default(x, [2, 3]), _data())
     src, view, _ = gm.graph.nodes
     view.args, view.kwargs = (src, *args), kwargs
-    materialize_views(gm)
+    with pytest.raises(UnsupportedGraphError):
+        semantics.trace(gm, (_data(),))
     assert view.target is aten.view.default
 
 
@@ -217,8 +226,7 @@ def test_reshape_uses_example_value_without_requiring_metadata_storage_identity(
     source, output, _ = gm.graph.nodes
     source.meta["example_value"] = torch.empty(2, 3, 4)
     output.meta["example_value"] = torch.empty(2, 12)
-    materialize_views(gm)
-    assert output.target is reshape_contiguous
+    assert semantics.trace(gm, (source.meta["example_value"],)).outputs.op == "view"
     x = torch.arange(24.0).view(2, 3, 4)
     assert gm(x).data_ptr() == x.data_ptr()
 
@@ -230,7 +238,7 @@ def test_public_import_preserves_views_of_dense_intermediates_without_metadata()
 
     x = _data()
     mod = fx_to_relax(torch.fx.symbolic_trace(model), (x,))
-    runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda x, out: out.copy_(x.relu()))
     owner, flat = runner(x)
     assert runner.kernel_count == 1 and flat.data_ptr() == owner.data_ptr()
     torch.testing.assert_close((owner, flat), model(x), check_stride=True)
@@ -244,7 +252,7 @@ def test_public_import_rejects_view_of_frozen_module_storage():
     view = graph.call_method("view", (source, 2, -1))
     graph.output((view, graph.call_function(torch.relu, (x,))))
     gm = torch.fx.GraphModule({"buf": _data()}, graph)
-    with pytest.raises(UnsupportedGraphError, match="reshape source as an input"):
+    with pytest.raises(UnsupportedGraphError, match="attribute"):
         fx_to_relax(gm, (_data(),))
 
 
@@ -254,7 +262,7 @@ def test_cached_input_view_rejects_changed_tensor_dispatch():
     runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=lambda *_: pytest.fail("Unexpected copy"))
     assert runner(x).data_ptr() == x.data_ptr()
     x.view = lambda *args: pytest.fail("A cached plan must not dispatch to a replacement view")
-    with pytest.raises(ValueError, match="standard tensor dispatch"):
+    with pytest.raises(ValueError, match="dispatch|overridden"):
         runner(x)
 
 
@@ -266,8 +274,8 @@ def test_input_view_rejects_tensor_subclass_before_reading_metadata():
 
     x = _data()
     gm = torch.fx.symbolic_trace(lambda x: x.view(2, -1))
-    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
-    with pytest.raises(UnsupportedGraphError, match="standard tensor dispatch"):
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=lambda *_: lambda x, out: out.copy_(x.relu()))
+    with pytest.raises(UnsupportedGraphError, match="dispatch|overridden"):
         runner(x.as_subclass(CustomTensor))
 
 
@@ -280,7 +288,7 @@ def test_out_overloads_keep_explicit_destination(target):
     graph.output(result)
     gm = torch.fx.GraphModule({}, graph)
     x.meta["val"], result.meta["val"] = _data(), _data()
-    materialize_views(gm)
+    assert all(semantics.partition(gm, (_data(), _data())).values())
     assert result.target is target and result.kwargs["out"] is out
     with pytest.raises(UnsupportedGraphError, match="output buffer"):
         fx_to_relax(gm, (_data(), _data()))

@@ -40,9 +40,9 @@
 | 有哪些可直接运行的示例 | [首次编译](examples/ascend/operators/quickstart.py) · [混合分区](examples/ascend/operators/partition.py) · [整网分类](examples/ascend/end_to_end/classification.py) · [推荐推理](examples/ascend/end_to_end/recommendation_dlrm.py) · [DeepSeek-V4.1-Flash 微缩图文生成](docs/02_usage.md#multimodal) · [Draft 整网测速](docs/02_usage.md#draft) |
 | 哪些输入和算子可以编译 | [输入范围](docs/02_usage.md#scope) · [算子支持表](docs/operators.md#operators) |
 | 如何从内核追到 PyTorch 代码 | [读调试报告](docs/02_usage.md#debug) · [用 Python 读取分区信息](docs/02_usage.md#partition-report) |
-| 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [历史实验结论](docs/benchmarks.md#findings) |
-| 哪个模块负责哪一步 | [交互式编译流程](docs/architecture.html#pipeline) · [模块依赖图](docs/architecture.html#modules) |
+| 如何判断融合是否有效 | [性能验证与复现](docs/benchmarks.md) · [结果解读](docs/benchmarks.md#findings) |
+| 哪个模块负责哪一步 | [设计与扩展](docs/design.md) · [交互式编译流程](docs/architecture.html#pipeline) · [模块依赖图](docs/architecture.html#modules) |
 | 如何扩展算子 | [准入规则](docs/operators.md#operator-registry) · [新增算子](docs/operators.md#add-operator) · [验证命令](docs/01_install.md#verification) |
 | 哪些边界需要特别验证 | [已知限制与复验方法](docs/04_roadmap.md#known-limits) · [真机用例](tests/ascend/) |
 
-用浏览器打开本地的[架构图解](docs/architecture.html)，可以切换编译阶段、查看模块依赖和预览源码。保留仓库目录结构，方便从图中跳转到相关文档和测试。
+用浏览器打开本地的[架构图解](docs/architecture.html)，可以切换编译阶段、查看模块依赖和跳转到对应源码。保留仓库目录结构，方便从图中跳转到相关文档和测试。

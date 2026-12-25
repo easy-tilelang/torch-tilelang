@@ -5,13 +5,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.fx_embedding_bag import materialize_embedding_bag_outputs
-from torch_tilelang.fusion import kernel_count
-from torch_tilelang.fx_ops import embedding_bag_sum
-
-from tests.unit._helpers import _cpu_backend, _trace
-
+from tests.unit._helpers import _cpu_backend, _trace, kernel_count
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax, semantics
 
 aten = torch.ops.aten
 
@@ -22,18 +17,21 @@ def _inputs(*, last=False):
 
 def _assert_native(gm, args):
     original = str(gm.graph)
-    materialize_embedding_bag_outputs(gm)
+    assert all(semantics.partition(gm, args).values())
     assert str(gm.graph) == original
     for grouped in (False, True):
         with pytest.raises(UnsupportedGraphError):
             fx_to_relax(gm, args, fuse_bags=grouped)
 
 
-@pytest.mark.parametrize(("options", "expected"), [
-    ({}, 3.0),
-    ({"mode": "sum", "padding_idx": -1}, 2.0),
-    ({"mode": "sum", "max_norm": 1.0}, 2.0),
-])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, 3.0),
+        ({"mode": "sum", "padding_idx": -1}, 2.0),
+        ({"mode": "sum", "max_norm": 1.0}, 2.0),
+    ],
+)
 def test_functional_options_cannot_be_reinterpreted_as_sum(options, expected):
     # symbolic_trace expands Functional defaults, so explicitly omit mode in FX.
     graph = torch.fx.Graph()
@@ -47,12 +45,15 @@ def test_functional_options_cannot_be_reinterpreted_as_sum(options, expected):
     torch.testing.assert_close(gm(*args), torch.tensor([[expected]]))
 
 
-@pytest.mark.parametrize(("model", "expected"), [
-    (lambda w, i, o: aten.embedding_bag.default(w, i, o, mode=1)[0], 3.0),
-    (lambda w, i, o: aten._embedding_bag.default(w, i, o, False, 2)[0], 4.0),
-    (lambda w, i, o: aten._embedding_bag.default(w, i, o, padding_idx=0)[0], 4.0),
-    (lambda w, i, o: aten.embedding_bag.padding_idx(w, i, o, False, 0, False, None, False, -1)[0], 2.0),
-])
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (lambda w, i, o: aten.embedding_bag.default(w, i, o, mode=1)[0], 3.0),
+        (lambda w, i, o: aten._embedding_bag.default(w, i, o, False, 2)[0], 4.0),
+        (lambda w, i, o: aten._embedding_bag.default(w, i, o, padding_idx=0)[0], 4.0),
+        (lambda w, i, o: aten.embedding_bag.padding_idx(w, i, o, False, 0, False, None, False, -1)[0], 2.0),
+    ],
+)
 def test_aten_non_sum_or_real_padding_keeps_eager_semantics(model, expected):
     args = _inputs()
     gm = _trace(model, *args)
@@ -67,12 +68,15 @@ def test_per_sample_weights_cannot_be_dropped():
     torch.testing.assert_close(gm(*args), torch.tensor([[26.0]]))
 
 
-@pytest.mark.parametrize("model", [
-    lambda w, i, o: aten.embedding_bag.default(w, i, o)[0],
-    lambda w, i, o: aten._embedding_bag.default(weight=w, indices=i, offsets=o, padding_idx=-1)[0],
-    lambda w, i, o: aten._embedding_bag_forward_only.default(w, i, o)[0],
-    lambda w, i, o: aten.embedding_bag.padding_idx(w, i, o, False, 0, False, None, False, None)[0],
-])
+@pytest.mark.parametrize(
+    "model",
+    [
+        lambda w, i, o: aten.embedding_bag.default(w, i, o)[0],
+        lambda w, i, o: aten._embedding_bag.default(weight=w, indices=i, offsets=o, padding_idx=-1)[0],
+        lambda w, i, o: aten._embedding_bag_forward_only.default(w, i, o)[0],
+        lambda w, i, o: aten.embedding_bag.padding_idx(w, i, o, False, 0, False, None, False, None)[0],
+    ],
+)
 def test_safe_aten_primary_lowers_by_overload(model):
     args = _inputs()
     gm = _trace(model, *args)
@@ -80,9 +84,7 @@ def test_safe_aten_primary_lowers_by_overload(model):
     mod = fx_to_relax(gm, args)
     assert str(gm.graph) == original
     assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (1, 1)
-    materialize_embedding_bag_outputs(gm)
-    (call,) = [n for n in gm.graph.nodes if n.op == "call_function"]
-    assert call.target is embedding_bag_sum
+    assert semantics.trace(gm, args).outputs.op == "bag"
     torch.testing.assert_close(gm(*args), torch.tensor([[6.0]]))
 
 
@@ -96,7 +98,8 @@ def test_repeated_primary_projections_share_a_single_bag():
     mod = fx_to_relax(gm, args)
     assert kernel_count(mod) == 1
     assert [tuple(map(int, f.shape.values)) for f in mod["main"].ret_struct_info.fields] == [(1, 1), (1, 1)]
-    materialize_embedding_bag_outputs(gm)
+    graph = semantics.trace(gm, args)
+    assert graph.outputs[0] is graph.outputs[1]
     a, b = gm(*args)
     assert a is b
     torch.testing.assert_close(a, torch.tensor([[6.0]]))
@@ -158,7 +161,7 @@ def test_native_bag_mean_conveys_output_rank_to_plain_fx(monkeypatch, flat):
     run = _cpu_backend(monkeypatch)(gm, args)
     torch.testing.assert_close(run(*args), gm(*args))
     assert [n.target.rsplit(".", 1)[-1] for n in run.graph_report.native_nodes] == ["embedding_bag", "sum"]
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     assert part.targets == ("relu",) and part.compiled_calls == 1 and not part.fallback_calls
 
 
@@ -182,12 +185,15 @@ def test_backend_renormalizes_weights_once_per_call(monkeypatch):
         args[0].mul_(3)
 
 
-@pytest.mark.parametrize("options", [
-    {"include_last_offset": 1},
-    {"padding_idx": -1},
-    {"mode": False},
-    {"unknown": True},
-])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"include_last_offset": 1},
+        {"padding_idx": -1},
+        {"mode": False},
+        {"unknown": True},
+    ],
+)
 def test_noncanonical_aten_arguments_are_not_silently_dropped(options):
     gm = torch.fx.symbolic_trace(lambda w, i, o: aten.embedding_bag.default(w, i, o, **options)[0])
     _assert_native(gm, _inputs())
@@ -215,7 +221,7 @@ def test_functional_keywords_and_aten_primary_can_share_a_group():
     args = _inputs()
     gm = _trace(model, *args)
     assert kernel_count(fx_to_relax(gm, args, fuse_bags=True)) == 1
-    materialize_embedding_bag_outputs(gm)
+    assert all(v.op == "bag" for v in semantics.trace(gm, args).outputs)
     torch.testing.assert_close(gm(*args), model(*args))
 
 
@@ -235,7 +241,7 @@ def test_unknown_table_does_not_hide_index_length_limit(monkeypatch, length):
         torch.empty(1, dtype=torch.int64, device="meta"),
     )
     report = _cpu_backend(monkeypatch)(gm, args).graph_report
-    part, = report.partitions
+    (part,) = report.partitions
     if length < 2**31:
         assert part.node_names == ("embedding_bag", "relu")
     else:
@@ -260,11 +266,10 @@ def test_bag_reuse_observes_changed_indices_and_empty_bags(grouped, last, dtype)
     args = (ids, offsets, torch.randn(8, 4), torch.randn(4, 5))
     gm = torch.fx.symbolic_trace(model)
 
-    def kernel(*buffers):
-        count = len(buffers) // 4
-        for j, out in enumerate(buffers[-count:]):
-            index, off, table = buffers[j * 3:j * 3 + 3]
-            out.copy_(torch.nn.functional.embedding_bag(index, table, off, mode="sum", include_last_offset=last))
+    def kernel(index, table, off, *rest):
+        tables = (table, rest[0]) if grouped else (table,)
+        for t, out in zip(tables, rest[-len(tables) :], strict=True):
+            out.copy_(torch.nn.functional.embedding_bag(index, t, off, mode="sum", include_last_offset=last))
 
     runner = build_runner(fx_to_relax(gm, args, fuse_bags=grouped), kernel_compiler=lambda *_: kernel)
     assert runner.kernel_count == 1
@@ -277,8 +282,7 @@ def test_bag_reuse_observes_changed_indices_and_empty_bags(grouped, last, dtype)
 
 def test_grouped_bag_passes_device_indices_and_offsets_without_host_readback():
     def model(i, j, offsets, a, b):
-        return (torch.nn.functional.embedding_bag(i, a, offsets, mode="sum"),
-                torch.nn.functional.embedding_bag(j, b, offsets, mode="sum"))
+        return (torch.nn.functional.embedding_bag(i, a, offsets, mode="sum"), torch.nn.functional.embedding_bag(j, b, offsets, mode="sum"))
 
     tensors = (torch.arange(6), torch.arange(4), torch.tensor([0, 4]), torch.randn(6, 4), torch.randn(4, 8))
     args = tuple(t.to("meta") for t in tensors)
@@ -287,6 +291,6 @@ def test_grouped_bag_passes_device_indices_and_offsets_without_host_readback():
     runner = build_runner(mod, kernel_compiler=lambda *_: lambda *xs: launches.append(xs))
     assert runner.kernel_count == 1
     runner(*args)
-    buffers, = launches
+    (buffers,) = launches
     assert buffers[0] is args[0] and buffers[3] is args[1]
-    assert buffers[1] is buffers[4] is args[2]
+    assert buffers[2] is args[2] and len(buffers) == 7

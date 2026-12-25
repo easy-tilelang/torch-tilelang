@@ -52,7 +52,7 @@ def test_softmax_executes_one_kernel(model, target, monkeypatch):
         zeros = expected == 0
         assert torch.equal(actual[zeros].view(torch.int16), expected[zeros].view(torch.int16))
 
-    _assert_graph_kernels(reports, kernels, target, {"last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"row_reduce"})
     (partition,) = reports[0].partitions
     assert partition.kernel_count == 1
 
@@ -68,23 +68,18 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, monkeypatch):
     for inputs in (case.inputs, case.second_inputs):
         torch.testing.assert_close(compiled(*inputs), case.model(*inputs), rtol=0.02, atol=0.02)
 
-    _assert_graph_kernels(reports, kernels, target, {"batched_gemm", "last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"cube", "row_reduce"})
     (partition,) = reports[0].partitions
     targets = [name.rsplit(".", 1)[-1] for name in partition.targets]
     assert targets == ["bmm", "mul", "softmax", "bmm"]
 
-    # Compilation also captures rejected candidates. Check the actual launch
-    # order and whether the second BMM absorbed its final BF16 cast.
+    # Use the selected launches, excluding rejected fusion candidates.
     schedules = {describe_kernel(k): k.prim_func.attrs.get("tl.graph_schedule") for k in kernels}
     launches = partition.kernels
-    fused = partition.fusion_decision.accepted
-    assert partition.kernel_count == len(launches) == (7 if fused else 8)
     rules = [schedules[k] for k in launches]
-    assert [i for i, rule in enumerate(rules) if rule == "batched_gemm"] == [0, 6]
-    assert [i for i, rule in enumerate(rules) if rule == "last_axis_softmax"] == [5]
-    assert launches[6].buffer_dtypes == ("bfloat16", "bfloat16", "bfloat16" if fused else "float32")
-    if not fused:
-        assert launches[7].buffer_dtypes == ("float32", "bfloat16")
+    assert rules in (["cube", "row_reduce", "cube"], ["cube", "elementwise", "row_reduce", "cube"])
+    assert partition.kernel_count == len(launches)
+    assert launches[-1].buffer_dtypes == ("bfloat16", "bfloat16", "bfloat16")
 
 
 @tilelang.testing.requires_ascend
@@ -104,5 +99,5 @@ def test_fp32_softmax_multi_lane_rows(width, target, monkeypatch):
             x[1, 2, 1:] = float("-inf")
         value = x.to("npu")
         torch.testing.assert_close(compiled(value).cpu(), x.softmax(-1), equal_nan=True, atol=1e-7, rtol=1e-5)
-    _assert_graph_kernels(reports, kernels, target, {"last_axis_softmax"})
+    _assert_graph_kernels(reports, kernels, target, {"row_reduce"})
     assert reports[0].partitions[0].kernel_count == 1

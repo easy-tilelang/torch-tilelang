@@ -7,8 +7,7 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import GraphConfig, build_runner, fx_to_relax, layout
-from torch_tilelang.frontend import UnsupportedGraphError
+from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
 
 from tests.ascend._targets import runtime_targets
 from tests.ascend._helpers import _capture_backend, _capture_kernels
@@ -113,8 +112,10 @@ def test_mm_importer_and_direct_runner_check_physical_storage(matrix_inputs, tar
 @tilelang.testing.requires_ascend
 @runtime_targets
 def test_cache_hit_queries_physical_format_once_per_tensor(target, kernel_count_timer, monkeypatch):
-    query = Mock(wraps=layout._npu_format_query())
-    monkeypatch.setattr(layout, "_npu_format_query", lambda: query)
+    import torch_npu
+
+    query = Mock(wraps=torch_npu.get_npu_format)
+    monkeypatch.setattr(torch_npu, "get_npu_format", query)
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x = torch.randn(128, device="npu")
     y = torch.randn_like(x)
@@ -183,10 +184,10 @@ def test_npu_format_guard_falls_back_before_subclass_dispatch():
     (part,) = reports[0].partitions
     assert part.compiled_calls == 2 and part.fallback_calls == 1
 
-    with pytest.raises(UnsupportedGraphError, match="linear NPU storage"):
+    with pytest.raises(UnsupportedGraphError, match="ordinary tensor|custom dispatch"):
         fx_to_relax(graph, (custom,))
     runner = build_runner(fx_to_relax(graph, (weight,)), config)
-    with pytest.raises(ValueError, match="layout"):
+    with pytest.raises(UnsupportedGraphError, match="custom dispatch"):
         runner(custom)
 
 
@@ -200,7 +201,7 @@ def test_slices_reuse_runner_within_alignment_class(target, monkeypatch):
     base = torch.arange(160, dtype=torch.float16, device="npu")
     bias = torch.ones(128, dtype=base.dtype, device=base.device)
     for offset in (4, 8, 12, 1, 5, 9, 0):
-        x = base[offset:offset + 128]
+        x = base[offset : offset + 128]
         torch.testing.assert_close(compiled(x, bias), x + bias)
 
     (report,) = reports

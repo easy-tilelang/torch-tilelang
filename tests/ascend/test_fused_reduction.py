@@ -3,14 +3,10 @@
 import pytest
 import tilelang.testing
 import torch
-from torch_tilelang import GraphConfig, fx_to_relax
-from torch_tilelang.compat.tilelang import lower_for_source
-from torch_tilelang.fusion import kernel_count, make_fusion_candidate
-from torch_tilelang.runtime import build_runner
-from torch_tilelang.schedules.ascend.schedule import UnsupportedScheduleError, schedule_primfunc
-from tvm import te, tirx
-
-from tests._ir import nodes
+from dataclasses import replace
+from torch_tilelang import UnsupportedGraphError
+from torch_tilelang.device import Schedule, emit
+from tests.ascend._programs import lower, source, executable
 from tests.ascend._targets import TARGETS, assert_kernel_backends, compile_kernel, runtime_targets
 
 
@@ -44,22 +40,25 @@ _MIDDLE = ((2, 2, 64), _FP)
 _CASES = pytest.mark.parametrize(
     "model,spec,rule",
     [
-        pytest.param(lambda x, w: (w * x.float()).sum(1), [((2, 3, 193), _BF), ((2, 3, 1), _FP)],
-                     "fused_middle_axis_weighted_sum", id="broadcast-weight-first"),
-        pytest.param(lambda x, w: (x.float() * w).sum(1), [((3, 4, 259), _BF), ((3, 4, 1), _FP)],
-                     "fused_middle_axis_weighted_sum", id="broadcast-weight"),
-        pytest.param(lambda x, w: (x * w).sum(1, keepdim=True), [((2, 5, 64), _FP), ((2, 5, 1), _FP)],
-                     "fused_middle_axis_weighted_sum", id="broadcast-weight-keepdim"),
-        pytest.param(row_scale, [((2, 7, 256), _FP)], "fused_last_axis_rsqrt", id="row-scale"),
-        pytest.param(normalize, [_ROW, _ROW, ((64,), _BF)], "fused_last_axis_rmsnorm", id="bfloat16-weight"),
-        pytest.param(normalize, [((9, 32), _FP), ((9, 32), _FP), ((32,), _FP)], "fused_last_axis_rmsnorm", id="float-weight"),
-        pytest.param(normalize, [((1, 65), _FP), ((1, 65), _FP), ((65,), _BF)], "fused_last_axis_rmsnorm", id="single-row-odd-width"),
-        pytest.param(scaled_row, [_HEAD, _STAT, _STAT], "fused_last_axis_scaled_rsqrt", id="scaled-row"),
-        pytest.param(product_sum, [_HEAD_WEIGHT, _HEAD_WEIGHT, _HEAD, _HEAD], "fused_last_axis_product_sum", id="product-sum"),
-        pytest.param(weighted_sum, [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE], "fused_middle_axis_weighted_sum", id="weighted-sum"),
         pytest.param(
-            weighted_sum, [((1, 3, 5), _FP), ((1, 1, 5), _FP), ((1, 3, 5), _FP)],
-            "fused_middle_axis_weighted_sum", id="weighted-sum-odd-axis",
+            lambda x, w: (w * x.float()).sum(1), [((2, 3, 193), _BF), ((2, 3, 1), _FP)], "column_reduce", id="broadcast-weight-first"
+        ),
+        pytest.param(lambda x, w: (x.float() * w).sum(1), [((3, 4, 259), _BF), ((3, 4, 1), _FP)], "column_reduce", id="broadcast-weight"),
+        pytest.param(
+            lambda x, w: (x * w).sum(1, keepdim=True), [((2, 5, 64), _FP), ((2, 5, 1), _FP)], "column_reduce", id="broadcast-weight-keepdim"
+        ),
+        pytest.param(row_scale, [((2, 7, 256), _FP)], "row_reduce", id="row-scale"),
+        pytest.param(normalize, [_ROW, _ROW, ((64,), _BF)], "row_reduce", id="bfloat16-weight"),
+        pytest.param(normalize, [((9, 32), _FP), ((9, 32), _FP), ((32,), _FP)], "row_reduce", id="float-weight"),
+        pytest.param(normalize, [((1, 65), _FP), ((1, 65), _FP), ((65,), _BF)], "row_reduce", id="single-row-odd-width"),
+        pytest.param(scaled_row, [_HEAD, _STAT, _STAT], "row_reduce", id="scaled-row"),
+        pytest.param(product_sum, [_HEAD_WEIGHT, _HEAD_WEIGHT, _HEAD, _HEAD], "row_reduce", id="product-sum"),
+        pytest.param(weighted_sum, [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE], "column_reduce", id="weighted-sum"),
+        pytest.param(
+            weighted_sum,
+            [((1, 3, 5), _FP), ((1, 1, 5), _FP), ((1, 3, 5), _FP)],
+            "column_reduce",
+            id="weighted-sum-odd-axis",
         ),
     ],
 )
@@ -67,112 +66,41 @@ _CASES = pytest.mark.parametrize(
 
 def _candidate(model, spec):
     inputs = tuple(torch.empty(shape, dtype=dtype, device="meta") for shape, dtype in spec)
-    mod = make_fusion_candidate(fx_to_relax(torch.fx.symbolic_trace(model), inputs))
-    assert kernel_count(mod) == 1
-    (func,) = (f for f in mod.functions.values() if isinstance(f, tirx.PrimFunc))
-    return mod, func
+    program = lower(model, inputs)
+    (func,) = program.functions
+    return program, func
 
 
 @_CASES
 @pytest.mark.parametrize("target", TARGETS)
 def test_fused_reduction_codegen(model, spec, rule, target):
-    _, func = _candidate(model, spec)
-    config = GraphConfig(target=target)
-    scheduled = schedule_primfunc(func.with_attr("global_symbol", "reduction"), config)
-    assert scheduled.attrs["tl.graph_schedule"] == rule
-    assert scheduled.attrs["global_symbol"] == "reduction"
-    assert len(scheduled.params) == len(func.params)
-    source = lower_for_source(scheduled, config).kernel_source
-    assert ("with pto.simt(" if target == "pto" else "asc_vf_call<") in source
-
-
-def _misindexed_weight():
-    squares = te.placeholder((7, 64), dtype="float32")
-    x = te.placeholder(squares.shape, dtype="float32")
-    weight = te.placeholder((64,), dtype="bfloat16")
-    k = te.reduce_axis((0, 64), "k")
-    total = te.compute((7, 1), lambda row, _: te.sum(squares[row, k], axis=k))
-
-    def epilogue(row, col):
-        scale = tirx.rsqrt(total[row, 0] / 64 + tirx.const(1e-20, "float32"))
-        return (weight[0].astype("float32") * (x[row, col] * scale)).astype("bfloat16")
-
-    out = te.compute(squares.shape, epilogue)
-    return te.create_prim_func([squares, x, weight, out])
-
-
-def _misindexed_denominator():
-    numerator = te.placeholder((2, 2, 64), dtype="float32")
-    denom = te.placeholder((2, 1, 64), dtype="float32")
-    values = te.placeholder(numerator.shape, dtype="float32")
-    head = te.reduce_axis((0, 2), name="head")
-    out = te.compute(
-        (2, 1, 64),
-        lambda b, _, j: te.sum(values[b, head, j] * (numerator[b, head, j] / denom[0, 0, j]), axis=head),
-    )
-    return te.create_prim_func([numerator, denom, values, out])
-
-
-def _misindexed_row_weight():
-    values = te.placeholder((3, 5, 64), dtype="float32")
-    weights = te.placeholder((3, 5, 1), dtype="float32")
-    k = te.reduce_axis((0, 5), name="k")
-    out = te.compute((3, 64), lambda b, j: te.sum(values[b, k, j] * weights[0, k, 0], axis=k))
-    return te.create_prim_func([values, weights, out])
-
-
-def _misindexed_product():
-    x = te.placeholder((2, 7, 4, 64), dtype="float32")
-    y = te.placeholder(x.shape, dtype="float32")
-    w1 = te.placeholder((4, 64), dtype="bfloat16")
-    w2 = te.placeholder(w1.shape, dtype="bfloat16")
-    k = te.reduce_axis((0, 64), name="k")
-
-    def reduce(b, s, h):
-        weights = w1[0, k].astype("float32") * w2[h, k].astype("float32")
-        return te.sum((x[b, s, h, k] * weights) * y[b, s, h, k], axis=k)
-
-    out = te.compute((2, 7, 4), reduce)
-    return te.create_prim_func([w1, w2, x, y, out])
-
-
-@pytest.mark.parametrize("make_program", [_misindexed_weight, _misindexed_denominator, _misindexed_product, _misindexed_row_weight])
-def test_fused_reduction_rejects_wrong_broadcast_indices(make_program):
-    with pytest.raises(UnsupportedScheduleError):
-        schedule_primfunc(make_program())
+    program, func = _candidate(model, spec)
+    assert func.attrs["tl.graph_schedule"] == rule
+    assert len(func.params) == len(spec) + 1
+    assert set(program.groups[0].inputs) == set(program.graph.inputs)
+    code = source(func, target)
+    assert code.count("with pto.simt(" if target == "pto" else "asc_vf_call<") == 1
 
 
 @pytest.mark.parametrize(
-    "model,spec",
-    [(product_sum, [_HEAD_WEIGHT, _HEAD_WEIGHT, _HEAD, _HEAD]), (weighted_sum, [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE])],
+    "fn",
+    [
+        lambda x, y: (x * y.permute(1, 0, 2)).sum(1),
+        lambda x, y: (x[:, 1:] * y[:, :-1]).sum(-1),
+        lambda x, y: torch.where(x > 0, x * y, x).sum(-1),
+    ],
 )
-def test_fused_reduction_rejects_predicated_intermediate(model, spec):
-    _, func = _candidate(model, spec)
-    external = set(func.buffer_map.values())
-    producer = next(store for store in nodes(func, tirx.BufferStore) if store.buffer not in external)
-
-    # An inlined producer can lose its store predicate. Verify it before
-    # relying on the normalized reduction expression for graph dispatch.
-    def predicate_store(node):
-        if node.same_as(producer):
-            return tirx.BufferStore(node.buffer, node.value, node.indices, tirx.const(False, "bool"))
-
-    body = tirx.stmt_functor.ir_transform(func.body, None, predicate_store, ["tirx.BufferStore"])
-    with pytest.raises(UnsupportedScheduleError):
-        schedule_primfunc(func.with_body(body))
+def test_fused_reduction_does_not_assume_identity_indexing(fn):
+    x = torch.empty((4, 4, 64), device="meta")
+    with pytest.raises(UnsupportedGraphError):
+        lower(fn, (x, x))
 
 
-def test_row_scale_rejects_negative_zero_initializer():
-    _, func = _candidate(row_scale, [_ROW])
-    initial = next(block.init for block in nodes(func, tirx.SBlock) if block.init is not None)
-
-    def negative_zero(node):
-        if node.same_as(initial):
-            return tirx.BufferStore(node.buffer, tirx.FloatImm("float32", -0.0), node.indices)
-
-    body = tirx.stmt_functor.ir_transform(func.body, None, negative_zero, ["tirx.BufferStore"])
-    with pytest.raises(UnsupportedScheduleError):
-        schedule_primfunc(func.with_body(body))
+def test_mean_does_not_broadcast_back_over_an_unrelated_axis():
+    x = torch.empty((5, 5), device="meta")
+    # Without keepdim this expression normalizes columns, not original rows.
+    program = lower(lambda x: x * torch.rsqrt(x.mean(-1)), (x,))
+    assert len(program.groups) == 2
 
 
 @tilelang.testing.requires_ascend
@@ -180,7 +108,7 @@ def test_row_scale_rejects_negative_zero_initializer():
 @runtime_targets
 def test_fused_reduction_executes_on_ascend(model, spec, rule, target):
     mod, _ = _candidate(model, spec)
-    runner = build_runner(mod, GraphConfig(target=target))
+    runner = executable(mod, target)
     (kernel,) = runner.kernels.values()
     assert kernel.prim_func.attrs["tl.graph_schedule"] == rule
     assert_kernel_backends((kernel,), target)
@@ -222,7 +150,7 @@ def test_broadcast_weighted_sum_rounds_products_before_cancellation(target):
         return (x * w).sum(1)
 
     mod, _ = _candidate(weighted, [_MIDDLE, ((2, 2, 1), _FP)])
-    runner = build_runner(mod, GraphConfig(target=target))
+    runner = executable(mod, target)
     x = torch.zeros(2, 2, 64, device="npu")
     w = torch.full((2, 2, 1), 127.984375, device="npu")
     torch.testing.assert_close(runner(x, w), weighted(x, w))
@@ -236,23 +164,13 @@ def test_broadcast_weighted_sum_rounds_products_before_cancellation(target):
 @runtime_targets
 def test_weighted_sum_preserves_reordered_input_abi(target):
     spec = [_MIDDLE, ((2, 1, 64), _FP), _MIDDLE]
-    mod, func = _candidate(weighted_sum, spec)
-    main = mod["main"]
-    (binding,) = main.body.blocks[0].bindings
-    graph_inputs = {param: i for i, param in enumerate(main.params)}
-    call_order = [graph_inputs[var] for var in binding.value.args[1].fields]
-
-    # Change only the function's argument order. The denominator and the two
-    # tensors of identical shape must retain their original meaning.
+    mod, _ = _candidate(weighted_sum, spec)
+    (group,) = mod.groups
     order = [2, 0, 1]
-    reordered = tirx.PrimFunc(
-        [*(func.params[i] for i in order), func.params[-1]], func.body, func.ret_type, func.buffer_map, func.attrs
-    )
-    scheduled = schedule_primfunc(reordered, GraphConfig(target=target))
-    assert scheduled.attrs["tl.graph_schedule"] == "fused_middle_axis_weighted_sum"
-    kernel = compile_kernel(scheduled, target)
+    reordered = replace(group, inputs=tuple(mod.graph.inputs[i] for i in order))
+    kernel = compile_kernel(emit(reordered, Schedule()), target)
     generator = torch.Generator().manual_seed(108)
     inputs = [torch.randn(shape, generator=generator).to("npu") for shape, _ in spec]
     inputs[1].abs_().add_(0.25)
-    actual = kernel(*(inputs[call_order[i]] for i in order))
+    actual = kernel(*(inputs[i] for i in order))
     torch.testing.assert_close(actual.cpu(), weighted_sum(*inputs).cpu(), rtol=1e-4, atol=1e-5)

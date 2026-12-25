@@ -56,7 +56,7 @@ def test_ffn_keeps_gelu_and_both_gemms_in_one_partition(target, monkeypatch):
     for inputs in (case.inputs, case.second_inputs):
         torch.testing.assert_close(compiled(*inputs), case.model(*inputs), rtol=0.02, atol=0.02)
 
-    _assert_graph_kernels(reports, kernels, target, {"gemm"})
+    _assert_graph_kernels(reports, kernels, target, {"cube"})
     (partition,) = reports[0].partitions
     ops = [target.removesuffix(".default").rsplit(".", 1)[-1] for target in partition.targets]
     assert ops.count("gelu") == 1

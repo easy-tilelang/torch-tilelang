@@ -4,10 +4,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
+from tests.unit._helpers import _cpu_backend, _trace, kernel_count
 from torch_tilelang import fx_to_relax
 from torch_tilelang.frontend import UnsupportedGraphError
-from torch_tilelang.fusion import kernel_count
 
 
 def _model(entry, mode):
@@ -37,35 +36,35 @@ def test_gelu_binds_supported_entry_points(entry):
         fx_to_relax(_model(entry, "tanh"), (x,))
 
 
-@pytest.mark.parametrize("shape,dtype,reason", [
-    ((5,), torch.float32, "bfloat16"),
-    ((5,), torch.float16, "bfloat16"),
-    ((), torch.bfloat16, "non-scalar"),
-    ((2**16, 2**15), torch.bfloat16, "32-bit"),
-])
+@pytest.mark.parametrize(
+    "shape,dtype,reason",
+    [
+        ((5,), torch.float32, "bfloat16"),
+        ((5,), torch.float16, "bfloat16"),
+        ((), torch.bfloat16, "non-scalar"),
+        ((2**16, 2**15), torch.bfloat16, "32-bit"),
+    ],
+)
 def test_gelu_accepts_only_its_supported_tensor_domain(shape, dtype, reason):
     x = torch.empty(shape, device="meta", dtype=dtype)
     with pytest.raises(UnsupportedGraphError, match=reason):
         fx_to_relax(torch.fx.symbolic_trace(lambda x: F.gelu(x)), (x,))
 
 
-@pytest.mark.parametrize("mode,dtype,compile_gelu", [
-    ("none", torch.bfloat16, True), ("none", torch.float32, False), ("tanh", torch.bfloat16, False),
-])
+@pytest.mark.parametrize(
+    "mode,dtype,compile_gelu",
+    [
+        ("none", torch.bfloat16, True),
+        ("none", torch.float32, False),
+        ("tanh", torch.bfloat16, False),
+    ],
+)
 def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, mode, dtype, compile_gelu):
     x = torch.linspace(-3, 3, 15, dtype=torch.float32 if dtype == torch.bfloat16 else torch.bfloat16)
     graph = _trace(lambda x: torch.relu(F.gelu(x.to(dtype), approximate=mode)), x)
-    compiled = []
-
-    def compiler(func, config):
-        name = str(func.attrs["global_symbol"])
-        compiled.append(name)
-        if name == "gelu":
-            return lambda arg, out: out.copy_(F.gelu(arg))
-        return _cpu_kernel_compiler(func, config)
-
-    run = _cpu_backend(monkeypatch, compiler=compiler)(graph, (x,))
+    run = _cpu_backend(monkeypatch)(graph, (x,))
     torch.testing.assert_close(run(x), graph(x), atol=0, rtol=0)
+    compiled = [n for part in run.graph_report.partitions for n in part.node_names]
     assert ("gelu" in compiled) == compile_gelu
     assert any(name.startswith("relu") for name in compiled)
     assert all(part.fallback_calls == 0 for part in run.graph_report.partitions)
@@ -75,5 +74,5 @@ def test_gelu_partition_uses_intermediate_dtype_and_mode(monkeypatch, mode, dtyp
 def test_gelu_module_with_replaced_forward_is_opaque():
     gm = _model("module", "none")
     gm.activation.forward = lambda input: -input
-    with pytest.raises(UnsupportedGraphError, match="standard GELU forward"):
+    with pytest.raises(UnsupportedGraphError, match="overridden"):
         fx_to_relax(gm, (torch.zeros(5, dtype=torch.bfloat16),))

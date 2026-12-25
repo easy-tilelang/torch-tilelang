@@ -145,7 +145,7 @@ python -m pip install --no-deps "$wheel_dir"/torch_tilelang-*.whl
 python -m pip install 'pytest>=8' ruff
 
 # 无需执行 NPU 内核
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/unit -q -ra
+python -m pytest tests/unit -q -ra -m "not ascend"
 python -m pytest tests/ascend -q -ra -m "not ascend and not pto"
 python -m pytest tests/ascend -q -ra -m "pto and not ascend"
 
@@ -157,7 +157,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/operators/quickstart.py
 python -m pytest -q -ra tests/ascend/test_backend.py::test_torch_compile_uses_ascend_kernels
 ```
 
-直接运行 `python -m pytest tests` 会包含 PTO 用例。可先用以下命令分别验证[工具链检查](#toolchain)中列出的两项修复。第二条命令禁用 TileLang 编译缓存，确保重新编译内核。若真机用例被跳过，仍需在可用的 NPU 上验证第二项修复。
+直接运行 `python -m pytest tests` 会包含 PTO 用例。下面的命令检查矩阵乘写回和非有限值计算。第二条命令禁用 TileLang 编译缓存，确保重新编译内核。这两条命令只覆盖当前生成的内核。确认嵌套常量条件的处理还需核对[工具链版本](#toolchain)。
 
 ```bash
 # 检查矩形 GEMM 源码生成，无需执行 NPU 内核

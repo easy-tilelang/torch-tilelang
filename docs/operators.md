@@ -4,7 +4,7 @@
 
 本页列出 `torch.compile(backend="tilelang")` 和 `make_backend` 在当前昇腾 NPU 实现下的支持范围。查一个调用能否编译时，先看参数写法，再核对类型、形状和布局。实际分区以[调试报告](02_usage.md#debug)为准。
 
-开发参考 · [框架能力与限制](#features) · [准入规则](#operator-registry) · [新增算子](#add-operator) · [验证方法](#verification)
+开发参考 · [离线导出](#offline-export) · [框架能力与限制](#features) · [准入规则](#operator-registry) · [新增算子](#add-operator) · [验证方法](#verification)
 
 <a id="operators"></a>
 
@@ -26,9 +26,7 @@
 | `F.silu(x)`、`aten.silu.default` | 非原位调用，内核用 FP32 计算并转回输入类型 | `F.silu(x, inplace=True)`、`aten.silu.out` |
 | `F.gelu(x)`、`nn.GELU()`、`aten.gelu.default` | `approximate="none"`。分区时能确认输入为 BF16，至少一维且最多 2³¹−1 个元素。用 FP32 计算后写回 BF16 | FP16、FP32、`approximate="tanh"` 或无法确认输入规格 |
 
-四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 遇到极小正数时，请核对[次正规数的结果差异](04_roadmap.md#known-limits)。
-
-[参数约束](../src/torch_tilelang/capabilities/elementwise.py) · [逐元素调度](../src/torch_tilelang/schedules/ascend/elementwise.py) · [调度测试](../tests/ascend/test_schedule.py) · [GELU 测试](../tests/ascend/test_gelu_backend.py)
+四则运算也可写成 `add`、`sub` / `subtract`、`mul` / `multiply`、`div` / `divide` / `true_divide`。`sin`、`cos` 和 `tanh` 留给 PyTorch，前后的算子仍可分别编译。FP32 的 `sqrt` 对正次正规数使用尾数缩放，见[数值复验范围](04_roadmap.md#known-limits)。
 
 <a id="casts"></a>
 
@@ -37,8 +35,6 @@
 - `x.float()`、`x.half()`、`x.bfloat16()` 和 `x.to(dtype)` 支持三种浮点类型之间的转换。用同设备的张量指定目标类型时，也可写成 `x.to(y)`、`x.to(tensor=y)`、`x.type_as(y)` 或 `x.type_as(other=y)`。
 - `y.dtype` 可用于同一分区内的 `x.to(y.dtype)` 和 `x.softmax(-1, dtype=y.dtype)`。若图直接返回查询结果，或任一使用它的调用跨出分区，查询和所有使用者都留给 PyTorch。
 - 显式指定设备、跨设备、转整数、要求复制或改变布局的调用由 PyTorch 执行。分区时已知的同类型转换和独立的纯转换片段也留给 PyTorch。`x.to(x.dtype)` 保留输入别名。导入后才消去的计算可能产生[零内核计划](03_compilation.md#zero-kernel-plan)。
-
-[类型转换与查询](../src/torch_tilelang/capabilities/views.py) · [类型转换实现](../src/torch_tilelang/lowering/elementwise.py)
 
 <a id="views"></a>
 
@@ -50,7 +46,7 @@
 | 非零偏移的连续切片 | 四则运算、非原位 ReLU 和 SiLU、BF16 精确 GELU、`exp`、`sqrt`、`rsqrt` 和平方可直接读取。每个直接读取切片的算子都要满足条件 |
 | 二维 `t()`、`transpose` | 非原位 ReLU 和加法可以直接读取形状 `[M,N]`、步幅 `[1,M]`、偏移为零的转置视图，两维均须大于 1 |
 
-使用切片或转置的分区要求其他连续输入也采用标准步幅，包括长度为 1 的维度。只读输入可以共享存储，计算结果使用独立存储。返回转置视图时，向视图写入仍会更新原张量。逐元素调度按输出规模、计算量和可用向量核数分配任务，满足对齐等条件时可用四路向量访存，否则用标量访存。
+使用切片或转置的分区要求其他连续输入也采用标准步幅，包括长度为 1 的维度。只读输入可以共享存储，计算结果使用独立存储。返回转置视图时，向视图写入仍会更新原张量。逐元素调度按输出规模、线程数和可用向量核数分配任务，满足对齐等条件时可用四路向量访存，否则用标量访存。
 
 例如，给下面的函数传入 `cache` 和 `cache[1:]`。原位更新前的两个结果保持原值，最后一次加法会读到更新后的数据。
 
@@ -66,8 +62,6 @@ def step(cache, overlapping):
     return before, after, view, old_window
 ```
 
-[共享存储真机测试](../tests/ascend/test_backend.py)用长度为 65 的 FP32 向量验证这三个分区。[切片对齐](03_compilation.md#readonly-slice-inputs) · [转置读写](03_compilation.md#readonly-matrix-transpose) · [布局检查](../src/torch_tilelang/fx_ops.py) · [视图改写](../src/torch_tilelang/fx_views.py) · [别名测试](../tests/unit/test_reshape_views.py)
-
 <a id="reductions"></a>
 
 ### 归约、Softmax 与 RMSNorm
@@ -81,15 +75,13 @@ def step(cache, overlapping):
 | 三维 `[B,M,N]` | 上述四种运算还支持中间轴 `1` 或 `-2` | 带索引输出的 `x.max(dim=1)` |
 | 四维及以上 | 还支持倒数第二轴的浮点求和 | `x.mean(-2)`、`x.sum(-1, dtype=torch.int32)` |
 
-**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。M 为 1 时，`sum` 和 `mean` 会写入独立输出并保留负零。M 大于 1 时请复验[全负零列的符号](04_roadmap.md#known-limits)。
+**中间轴归约**　沿 M 求和、求均值或取最大值时，输出为 `[B,N]` 或 `[B,1,N]`。尾块只读有效元素，均值按完整的 M 缩放。`amax` 传递 NaN，全为负无穷时返回负无穷。M 为 1 时，`sum` 和 `mean` 会写入独立输出并保留负零。FP32 短跨列归约保留全负零列的符号，更长归约仍需[按形状复验](04_roadmap.md#known-limits)。
 
-**单内核 Softmax**　对三维输入沿末轴计算且输入输出类型相同时，以下末轴长度可使用[专用调度](../src/torch_tilelang/schedules/ascend/softmax.py)。BF16 支持 128，FP32 支持 128、256、512 和 1024。最大值、指数、总和及归一化均用 FP32 计算。其他受支持的形状或类型走分解计算。
+**Softmax**　支持的行和列归约均可在单次启动内计算最大值、指数、总和与归一化。显式类型转换可能产生独立启动。行内缩放可参加融合选优。
 
-**RMSNorm**　`nn.RMSNorm(width)` 要求 `width` 等于末轴长度，整个输入最多 2³¹−1 个元素。输入和可选权重支持 FP16、BF16、FP32。平方、末轴均值、平方根倒数和权重乘法使用 FP32，最终转回输入类型。`eps` 可指定数值常量，默认 `None` 使用 FP32 的机器精度。通用归约每块最多处理 16384 个元素，宽度 32769 时分三块求和，分母仍为 32769。
+**RMSNorm**　`nn.RMSNorm(width)` 要求 `width` 等于末轴长度，整个输入最多 2³¹−1 个元素。输入和可选权重支持 FP16、BF16、FP32。平方、末轴均值、平方根倒数和权重乘法使用 FP32，最终转回输入类型。`eps` 可指定数值常量，默认 `None` 使用 FP32 的机器精度。对长行按分块累加，分母使用完整行宽。
 
-**可融合的归约**　对于三维及以上紧凑输入 `[..., R, C]`，当 R 为 2 至 8、C 至少为 32，且 FP32 权重形状为 `[..., R, 1]`、前导维完全匹配时，[加权求和](../tests/ascend/test_penultimate_weighted_sum.py) `(values.float() * weights).sum(-2)` 可融合为一个内核。沿末两轴交替归一化也有[专用实现](../src/torch_tilelang/schedules/ascend/normalization.py)。
-
-[归约约束](../src/torch_tilelang/capabilities/reduction.py) · [归约调度](../src/torch_tilelang/schedules/ascend/operators.py) · [Softmax 定义](../src/torch_tilelang/softmax.py) · [Softmax 测试](../tests/ascend/test_softmax_backend.py) · [RMSNorm 与归约测试](../tests/ascend/test_backend.py) · [边界测试](../tests/ascend/test_operators.py)
+**可融合的归约**　对于三维及以上紧凑输入 `[..., R, C]`，当 R 为 2 至 8、C 至少为 32，且 FP32 权重形状为 `[..., R, 1]`、前导维完全匹配时，[加权求和](../tests/ascend/test_penultimate_weighted_sum.py) `(values.float() * weights).sum(-2)` 可融合为一个内核。沿末两轴交替归一化也有[专用实现](../src/torch_tilelang/device/normalize.py)。
 
 <a id="indexing"></a>
 
@@ -109,25 +101,15 @@ def step(cache, overlapping):
 
 单表分段求和默认每个偏移对应一段。设置 `include_last_offset=True` 时至少需要两个偏移，分段数等于偏移数减一。在当前昇腾实现中，即使最后一个偏移小于索引总数，最后一段也会读到索引向量末尾。
 
+每段先成对读取相邻行号，使两次查表有机会并行。浮点加法仍按索引顺序逐项累加，奇数长度单独处理最后一项，空段输出零。段长由本次调用的偏移决定。多个独立的求和可以共用一次启动，单表与多表使用同一套段内计算。
+
 <a id="concat-schedule"></a>
 
 #### 拼接如何分配复制宽度和计算核
 
-对匹配标准拼接语义的紧凑张量，[拼接调度](../src/torch_tilelang/schedules/ascend/concat.py)在一次启动中将各输入直接写入互不重叠的输出区间。调度只使用编译时已知的形状和资源参数，复用计划时无需读取设备上的数据来决定分工。
+对匹配标准拼接语义的紧凑张量，[拼接调度](../src/torch_tilelang/device/segments.py)在一次启动中将各输入直接写入互不重叠的输出区间。调度只使用编译时已知的形状和资源参数，复用计划时无需读取设备上的数据来决定分工。
 
-**每段复制多少个元素。** 普通拼接为每个输入分别选择满足对齐要求的最大宽度，候选为 4、2、1。宽度须整除输入末维长度。沿末维拼接时，还须整除该段在输出行内的起始偏移。如果有多行，还须整除输出行长。沿其他维度拼接时会整行搬运。融合转 FP32 或调度明确指定标量复制时，所有段都逐元素处理。普通拼接的标量段按每核轮数与 4 的最大公约数展开循环。即使一次展开 2 或 4 轮，内核仍逐元素读写，尾块保留越界保护。
-
-例如，按末维拼接长度为 8 和 1 的两段时，只有一行就可以分别按 4 和 1 复制。若有多行，输出行长为 9，第二行起点无法保持对齐，两段都用标量。调度后的 TIR 用 `tl.graph_vector_width` 记录各段的最小宽度，宽度不同时再用 `tl.graph_vector_widths` 按输入顺序列出每段的宽度。
-
-**每段分给哪些核。** 调度器将每段的元素数除以复制宽度和线程数，向上取整得到工作块数。[基础分配](../src/torch_tilelang/horizontal.py)优先给每段分配独立的核，段数超过核数时轮流分配。若负载不均，还会尝试共享计算核。这样即使输入数等于核数，大段也可以用多个核，小段在这些核上依次执行。
-
-共享方案按预计搬运量从大到小为各段选择负载较轻的连续核区间。调度器按每段占总搬运量的比例估算所需核数，分别尝试向上取整和就近取整，避免多个大段占用过多核。
-
-一个核执行某段的轮数等于该段工作块数除以分配核数后向上取整。每轮按满块估算搬运量，即线程数乘以该段的复制宽度。调度器累加每个核的搬运量和轮数，优先降低单核最大搬运量，其次降低单核最大轮数。两项都持平时保留基础分配。估算值用于编译时分配资源，实际收益需在设备上测量。
-
-[复制宽度测试](../tests/unit/test_concat_schedule.py) · [分核测试](../tests/unit/test_horizontal.py) · [拼接与融合转换真机测试](../tests/ascend/test_concat_cast.py)
-
-[拼接约束](../src/torch_tilelang/capabilities/concat.py) · [成对索引](../src/torch_tilelang/ops/indexing.py) · [分段求和参数](../src/torch_tilelang/fx_embedding_bag.py) · [分段求和测试](../tests/ascend/test_embedding_bag_execution.py)
+段内按源地址对齐、连续复制长度、目标起始偏移和多行输出跨度选择 1、2 或 4 个元素的访存宽度。拼接和转换可以同时采用向量读写。各段依据工作量占比分配连续的核区间，边界上的计算核可以负责相邻的两段。具体实现见[分段内核](../src/torch_tilelang/device/segments.py)。
 
 <a id="matrix"></a>
 
@@ -144,9 +126,21 @@ def step(cache, overlapping):
 
 - `mm`、`matmul` 和 `bmm` 要求新分配输出并使用默认输出类型。传入非空 `out` 或 `out_dtype` 时留给 PyTorch。autocast 需要隐式转换、FP32 乘法使用 HF32 等情况见[矩阵精度约束](03_compilation.md#input-contract)。
 - Cube 路径用 FP32 累加，输出转回输入类型。输入的物理行跨度最多为 2³¹−1 字节。尾块依赖 TileLang 的 `AscendInsertOOBPadding`，沿 K 补零并只写回有效位置。匹配的二维矩阵乘可以融合偏置和 ReLU。
-- 在 `torch.bmm(a, b.transpose(1, 2))` 中，若 `b` 连续、转置只供紧随其后的矩阵乘读取且 K 大于 1，后端可[折叠转置](../src/torch_tilelang/fx_views.py)。二维 FP32 线性投影的快速路径及 K 大于 1 的无偏置 FP16、BF16 投影也能直接读取 `[N,K]` 权重。
+- 若矩阵乘或批量矩阵乘的输出仅供一条浮点转换链读取，调度器可以把转换合入结果写回。先按乘积的输出类型舍入，再逐级执行后续转换。乘积或中间转换结果同时需要返回时，保留相应的写回。[多次舍入和共享结果测试](../tests/ascend/test_matrix_cast.py)
+- 在 `torch.bmm(a, b.transpose(1, 2))` 中，若 `b` 连续、转置只供紧随其后的矩阵乘读取且 K 大于 1，后端可[折叠转置](../src/torch_tilelang/semantics/elementwise.py)。二维线性投影也能直接读取 `[N,K]` 权重。
 
-[矩阵运算约束](../src/torch_tilelang/capabilities/matrix.py) · [GEMM 调度](../src/torch_tilelang/schedules/ascend/operators.py) · [矩阵乘与融合测试](../tests/ascend/test_backend.py)
+<a id="offline-export"></a>
+
+## 离线导出
+
+以上各节描述在线分区。`fx_to_relax` 还可以把一些静态纯计算交给指定的内核编译器。需要区分以下两类。
+
+| 调用方式 | 额外覆盖的计算 | 主要限制 |
+| --- | --- | --- |
+| `build_runner(mod)` 可直接调度 | 绝对值、倒数、符号、两个张量的逐元素 `torch.max` 和 `torch.min`、标量 `clamp`、Hardtanh、ReLU6、LeakyReLU、HardSigmoid、HardSwish、ELU、SELU、`repeat` 和多维张量的全量求和与均值 | 输入为受支持的紧凑浮点张量。激活为非原位调用，重复因子为静态正整数。见[设备执行测试](../tests/ascend/test_offline_math.py) |
+| `build_runner(mod, kernel_compiler=...)` 可传给外部编译器 | 三角函数与双曲函数及对应反函数、对数、erf、取整、Softplus、fmod、极值索引、乘积归约、二范数、方差、标准差、末轴 LogSoftmax、stack、常量填充与 LayerNorm | [导出规则](../src/torch_tilelang/offline.py)生成静态 Relax 计算。元素类型、形状、归约轴和常量参数须能在导出时确定。含未调度计算时，默认执行器在启动前抛出 `UnsupportedGraphError` 的子类。见[独立导出测试](../tests/unit/test_relax_export.py) |
+
+同一个图内可以同时存在两类计算。外部编译器会收到全部待执行的 TIR 函数，需要处理每个函数的参数和输出缓冲区。导出成功只表明静态计算可表示，实际支持的设备和性能取决于编译器。在线遇到只支持离线导出的调用时，仍由 PyTorch 执行。
 
 <a id="features"></a>
 
@@ -155,51 +149,22 @@ def step(cache, overlapping):
 | 要核对的能力 | 当前行为 | 相关实现与测试 |
 | --- | --- | --- |
 | 编译入口与目标 | [后端选项](02_usage.md#options)可选择 AscendC 或 PTO。CPU 可做离线转换和测试，当前没有 CPU 或 CUDA 原生图执行路径 | [入口注册](../pyproject.toml) · [目标检查](../src/torch_tilelang/compat/tilelang.py) · [目标测试](../tests/unit/test_packaging.py) |
-| 分区与回退 | [有序分区](../src/torch_tilelang/ordered.py)保留原生调用和写入的顺序。原位更新和 `out=` 写入交给 PyTorch，符合条件的[视图](#views)可进入分区 | [分区报告](02_usage.md#partition-report) · [分区测试](../tests/ascend/test_capability_execution.py) |
+| 分区与回退 | [有序分区](../src/torch_tilelang/regions.py)保留原生调用和写入的顺序。原位更新和 `out=` 写入交给 PyTorch，符合条件的[视图](#views)可进入分区 | [分区报告](02_usage.md#partition-report) · [分区测试](../tests/ascend/test_capability_execution.py) |
 | 推理与执行 | 当前编译静态前向图。支持嵌套元组输出和跨调用保留结果。尚未生成反向图，也不支持动态 `relax.If`、`MatchCast` 绑定或直接传给内核的标量参数 | [执行器](../src/torch_tilelang/runtime.py) · [执行测试](../tests/unit/test_runtime.py) |
-| 校验与选优 | 先校验，再按设备实测选择融合与[调度方案](03_compilation.md#scheduling)。可选的[原生比较](03_compilation.md#native-comparison)仅适用于能安全重放的分区 | [选优规则](../src/torch_tilelang/scoring.py) · [融合测试](../tests/unit/test_fusion.py) · [原生比较测试](../tests/ascend/test_native_selection.py) |
-| 计划与内核缓存 | 分区可按不同静态规格复用多份[执行计划](03_compilation.md#partition-plans)。单个内核尚不支持任意动态形状 | [计划选择](../src/torch_tilelang/partition.py) · [PTO 缓存测试](../tests/ascend/test_pto_cache.py) |
-| 调试报告 | 列出原始 FX、分区、内核和[设备计时](03_compilation.md#selection-timing) | [调试会话](../src/torch_tilelang/debug/session.py) · [会话测试](../tests/unit/test_debug_session.py) · [报告渲染测试](../tests/unit/test_debug_html.py) |
+| 校验与选优 | 先校验，再按设备实测选择融合与[调度方案](03_compilation.md#scheduling)。可选的[原生比较](03_compilation.md#native-comparison)仅适用于能安全重放的分区 | [选优规则](../src/torch_tilelang/selection.py) · [融合测试](../tests/unit/test_fusion.py) · [原生比较测试](../tests/ascend/test_native_selection.py) |
+| 计划与内核缓存 | 分区可按不同静态规格复用多份[执行计划](03_compilation.md#partition-plans)。单个内核尚不支持任意动态形状 | [计划选择](../src/torch_tilelang/regions.py) · [PTO 缓存测试](../tests/ascend/test_pto_cache.py) |
+| 调试报告 | 列出原始 FX、分区、内核和[设备计时](03_compilation.md#selection-timing) | [调试会话](../src/torch_tilelang/debug/__init__.py) · [会话测试](../tests/unit/test_debug_session.py) · [报告渲染测试](../tests/unit/test_debug_html.py) |
 
 <a id="operator-registry"></a>
 
-## 后端如何判断一个调用能否编译
+## 准入与扩展
 
-分区时，[`check_node`](../src/torch_tilelang/capabilities/registry.py) 先识别调用及重载，再用已知的类型、形状和布局检查对应的 `RULES` 规则。导入分区时，`require_supported` 用实际输入和刚转换的中间值复核同一套规则。两个阶段共用 [`TensorSpec` 和 `Call`](../src/torch_tilelang/capabilities/core.py) 描述操作数与调用。
-
-| 分区检查结果 | 处理方式 |
-| --- | --- |
-| `SUPPORTED` | 已知条件满足，可进入分区。后续调度仍须匹配生成的 TIR |
-| `UNKNOWN` | 部分信息未知，暂时允许进入分区。若导入时仍无法确定静态规格，整个分区回退到 PyTorch |
-| `UNSUPPORTED` | 由 PyTorch 在原位置执行，并记录原因。相邻调用可以分别编译 |
-
-矩阵运算、归约、拼接、GELU 和类型转换共用[参数绑定规则](../src/torch_tilelang/fx_args.py)。支持关键字的 PyTorch 内置接口按参数角色绑定别名，如 `torch.matmul(x1=a, x2=b)`、`torch.mm(x=a, mat2=b)` 和 `torch.softmax(a=x, axis=-1)`。显式 ATen 重载按自身签名绑定。缺失操作数、参数重复或重载不支持时，分区器将调用留给 PyTorch。
-
-缺少中间规格时，后端可在图副本上[推导类型、形状和布局](../src/torch_tilelang/capabilities/inference.py)，保留调用方的 FX 元数据。例如 `t[:, i.to(torch.int64) + 1, j]` 中，整数转换和加法由 PyTorch 执行，后面的成对索引仍可编译。[推导范围与限制](03_compilation.md#planning-facts)
-
-独立调用 `fx_to_relax` 时，示例输入数量须与 FX 形参一致。启用 `fuse_gather=True` 时，可直接传入包含右侧转置、批量矩阵乘和成对索引的原始 FX 图。启用 `fuse_bags=True` 时，形参和计算交错出现的纯分区也能参与水平分组。两者均按[候选约束](03_compilation.md#fusion-candidates)改写，不匹配时保留普通转换。离线生成的中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
+按算子族登记[解析规则](../src/torch_tilelang/semantics/rules.py)。同一规则负责调用识别、参数合法性和输出规格，分区时使用已有元数据，准备计划时使用真实输入。未知元数据只能暂时延后检查，运行时仍无法证明合法的分区交给 Torch。
 
 <a id="add-operator"></a>
 
-## 新增算子
-
-1. **识别调用并登记约束。** 先看 `gm.graph` 中的实际调用。函数和 ATen 重载见 [`FUNCTION_NAMES` 和 `_ATEN_OVERLOADS`](../src/torch_tilelang/fx_ops.py)，方法和模块见 [`_METHODS` 和 `MODULES`](../src/torch_tilelang/capabilities/registry.py)。在对应算子族内检查操作数、形状、类型和参数，登记到 `RULES`，只推迟依赖未知信息的检查。
-2. **表达计算语义。** 检查 [`_Importer._converter`](../src/torch_tilelang/frontend.py) 选用的 TVM 转换是否保留 PyTorch 的类型和舍入规则。需要自定义转换时，在对应[算子族](../src/torch_tilelang/lowering/)的 `CONVERTERS` 中登记，例如 [square_power](../src/torch_tilelang/lowering/elementwise.py) 将 `pow(x, 2)` 转成 `relax.multiply`。只对特定依赖关系有效的优化应单独登记为[候选改写](../src/torch_tilelang/candidates.py)，未命中时仍使用普通转换。
-3. **检查调度是否适用。** 新逐元素指令先核对 [`_SCALAR_INTRINSICS` 和 `_validate_scalar`](../src/torch_tilelang/schedules/ascend/elementwise.py)，归约与矩阵乘后处理看 [`try_schedule_reduction` 和 `try_schedule_gemm`](../src/torch_tilelang/schedules/ascend/operators.py)。引入新调度族时再到 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py) 登记。沿用 `call_tir` 张量接口可复用执行器。
-4. **验证支持边界并更新[算子支持表](#operators)。** 对新算子分别验证允许编译的调用、保留给 PyTorch 的调用和导入时才触发的回退。
-
-以三维中间轴归约为例，前端把 `dim` 传给 Relax，准入规则按输入秩检查轴，调度器从 `x[b,m,n]` 的下标识别归约变量。即使 M 和 N 相等，也要用不对称数据验证沿 M 和沿 N 的结果。
+新增算子时，在对应的[语义模块](../src/torch_tilelang/semantics/)内定义规则，并在[设备层](../src/torch_tilelang/device/)实现基础调度。需要合并时在[分组规则](../src/torch_tilelang/planning.py)中说明依赖、类型和布局约束。不要在入口按模型、节点名或单个样例选择路径。
 
 <a id="verification"></a>
 
-### 如何验证
-
-按[开发验证命令](01_install.md#verification)运行测试。先确认收集数和跳过原因，再检查以下三项。
-
-| 验证层次 | 需要确认的结果 |
-| --- | --- |
-| [单元测试](../tests/unit/) | [准入与复核](../tests/unit/test_capabilities.py)覆盖有无 FX 元数据、输入规格变化和独立导入。部分测试需要启用 Ascend 的 TileLang |
-| 目标源码 | [调度测试](../tests/ascend/test_schedule.py)和[归约与矩阵乘测试](../tests/ascend/test_operators.py)检查 AscendC 和 PTO 的代码生成及拒绝条件 |
-| 真机执行 | 参考[首次编译示例](../examples/ascend/operators/quickstart.py)与 PyTorch eager 对照，核对编译目标、内核数和回退次数。混合图还要在 `graph_report.partitions` 中检查对应分区的 `targets` 是否包含新算子，避免把其他节点启动的内核计入 |
-
-[真机验收脚本](../scripts/verify_npu.py) · [编译流程](architecture.html#pipeline) · [模块依赖图](architecture.html#modules) · [项目路线图](04_roadmap.md) · [回到算子支持表](#operators)
+用[语义测试](../tests/unit/test_semantics.py)、[硬件测试](../tests/ascend/)和[新旧版本配对测量](benchmarks.md)分别确认推导、执行和收益。测试应覆盖相邻形状、精度、失配回退及同一执行计划读取第二批数据的行为。

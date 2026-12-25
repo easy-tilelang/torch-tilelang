@@ -1,15 +1,10 @@
 """Check live paired indices across actual Ascend launches."""
 
-import operator
-
 import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import build_runner, fx_to_relax
-from torch_tilelang.fx_ops import bmm_nt
-
-from torch_tilelang import GraphConfig
+from torch_tilelang import GraphConfig, build_runner, fx_to_relax
 from tests.ascend._helpers import _capture_backend
 
 
@@ -61,15 +56,12 @@ def test_cached_gather_wraps_negative_indices():
 @pytest.mark.parametrize("dot", [False, True])
 @pytest.mark.parametrize("row_dtype,col_dtype", [(torch.int32, torch.int64), (torch.int64, torch.int32)])
 def test_live_index_boundaries(dot, row_dtype, col_dtype):
-    graph = torch.fx.Graph()
-    x = graph.placeholder("x")
-    data = [torch.randn(2, 3, 8 if dot else 5, device="npu")]
     if dot:
-        x = graph.call_function(bmm_nt, (x, graph.placeholder("y")))
-        data.append(torch.randn(2, 5, 8, device="npu"))
-    i, j = graph.placeholder("i"), graph.placeholder("j")
-    graph.output(graph.call_function(operator.getitem, (x, (slice(None), i, j))))
-    gm = torch.fx.GraphModule({}, graph)
+        gm = torch.fx.symbolic_trace(lambda x, y, i, j: torch.bmm(x, y.transpose(1, 2))[:, i, j])
+        data = [torch.randn(2, 3, 8, device="npu"), torch.randn(2, 5, 8, device="npu")]
+    else:
+        gm = torch.fx.symbolic_trace(lambda x, i, j: x[:, i, j])
+        data = [torch.randn(2, 3, 5, device="npu")]
     i = torch.tensor([-3, 1, -1, 1], device="npu", dtype=row_dtype)
     j = torch.tensor([-5, -1, 4, -1], device="npu", dtype=col_dtype)
     args = (*data, i, j)
@@ -92,8 +84,13 @@ def test_cached_zero_beta_eliminates_unused_gather():
     torch._dynamo.reset()
     backend, reports = _capture_backend(GraphConfig(target="ascend"))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-    args = (torch.ones(3, 4, 5, device="npu"), torch.tensor([1, 2, 3], device="npu"),
-            torch.tensor([1, 2, 3], device="npu"), torch.eye(3, device="npu"), torch.eye(3, device="npu"))
+    args = (
+        torch.ones(3, 4, 5, device="npu"),
+        torch.tensor([1, 2, 3], device="npu"),
+        torch.tensor([1, 2, 3], device="npu"),
+        torch.eye(3, device="npu"),
+        torch.eye(3, device="npu"),
+    )
     with torch.inference_mode():
         torch.testing.assert_close(compiled(*args), model(*args))
         (report,) = reports

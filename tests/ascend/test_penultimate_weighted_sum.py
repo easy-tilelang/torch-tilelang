@@ -4,13 +4,8 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang import GraphConfig, fx_to_relax
-from torch_tilelang.fusion import kernel_count, make_fusion_candidate
-from torch_tilelang.runtime import build_runner
-from torch_tilelang.schedules.ascend.reduction_prologue import try_schedule_reduction_prologue
-from torch_tilelang.schedules.ascend.schedule import schedule_primfunc
-from tvm import te, tirx
-
+from torch_tilelang import UnsupportedGraphError
+from tests.ascend._programs import executable, lower
 from tests.ascend._targets import runtime_targets
 
 
@@ -22,43 +17,42 @@ def _keep_output(x, w):
     return (x.float() * w).sum(dim=-2, keepdim=True)
 
 
-_CASES = pytest.mark.parametrize("model,shape,dtype,launches", [
-    (_cast_output, (2, 3, 4, 64), torch.bfloat16, 2),
-    (_keep_output, (3, 2, 7, 65), torch.float16, 1),
-    (_keep_output, (2, 1, 3, 5, 73), torch.float32, 1),
-])
+_CASES = pytest.mark.parametrize(
+    "model,shape,dtype,launches",
+    [
+        (_cast_output, (2, 3, 4, 64), torch.bfloat16, 1),
+        (_keep_output, (3, 2, 7, 65), torch.float16, 1),
+        (_keep_output, (2, 1, 3, 5, 73), torch.float32, 1),
+    ],
+)
 
 
 def _candidate(model, shape, dtype):
     inputs = torch.empty(shape, dtype=dtype, device="meta"), torch.empty((*shape[:-1], 1), device="meta")
-    mod = fx_to_relax(torch.fx.symbolic_trace(model), inputs)
-    return make_fusion_candidate(mod)
+    return lower(model, inputs)
 
 
 @_CASES
 def test_penultimate_weighted_sum_fuses(model, shape, dtype, launches):
-    mod = _candidate(model, shape, dtype)
-    assert kernel_count(mod) == launches
-    reductions = [f for f in mod.functions.values() if isinstance(f, tirx.PrimFunc) and len(f.params) == 3]
-    reduction, = reductions
-    scheduled = schedule_primfunc(reduction)
-    assert scheduled.attrs["tl.graph_schedule"] == "fused_middle_axis_weighted_sum"
+    program = _candidate(model, shape, dtype)
+    assert len(program.functions) == launches
+    (scheduled,) = program.functions
+    assert len(scheduled.params) == 3
+    assert scheduled.attrs["tl.graph_schedule"] == "column_reduce"
 
 
 def test_penultimate_weighted_sum_rejects_permuted_batch_axes():
-    x = te.placeholder((3, 3, 4, 64), dtype="float32")
-    w = te.placeholder((3, 3, 4, 1), dtype="float32")
-    k = te.reduce_axis((0, 4), "k")
-    out = te.compute((3, 3, 64), lambda a, b, j: te.sum(x[a, b, k, j] * w[b, a, k, 0], axis=k))
-    assert try_schedule_reduction_prologue(te.create_prim_func([x, w, out])) is None
+    x = torch.empty((3, 3, 4, 64), device="meta")
+    w = torch.empty((3, 3, 4, 1), device="meta")
+    with pytest.raises(UnsupportedGraphError):
+        lower(lambda x, w: (x * w.transpose(0, 1)).sum(-2), (x, w))
 
 
 @tilelang.testing.requires_ascend
 @_CASES
 @runtime_targets
 def test_penultimate_weighted_sum_executes(model, shape, dtype, launches, target):
-    config = GraphConfig(target=target)
-    runner = build_runner(_candidate(model, shape, dtype), config)
+    runner = executable(_candidate(model, shape, dtype), target)
     assert runner.kernel_count == launches
     generator = torch.Generator().manual_seed(17)
     x = torch.randn(shape, generator=generator).to(device="npu", dtype=dtype)

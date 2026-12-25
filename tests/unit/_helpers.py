@@ -1,94 +1,90 @@
-"""Shared FX graphs and CPU kernels for hardware-free backend tests."""
+"""CPU validation of FX partitioning, group bindings and execution without an NPU."""
 
-import pytest
+import operator
+
 import torch
+import torch.nn.functional as F
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-from tests._ir import nodes
-from torch_tilelang import GraphConfig, backend, build_runner, frontend, make_backend, optimizer
-from torch_tilelang.compat.tilelang import resolve_graph_context
-from torch_tilelang.frontend import UnsupportedGraphError, validate_inputs
-from tvm import tirx
+from torch_tilelang import make_backend, optimizer, regions, semantics
+from torch_tilelang.device import Schedule
+from torch_tilelang.exchange import read
+from torch_tilelang.guards import validate_inputs
+from torch_tilelang.ir import Value
+from torch_tilelang.planning import plan
+from torch_tilelang.runtime import TorchGraphRunner
+from torch_tilelang.selection import FusionDecision, validate
 
 
-def _cpu_kernel_compiler(func, _config):
-    name = str(func.attrs["global_symbol"]).removeprefix("tir_")
-    if name.startswith("fused_"):
-        raise UnsupportedGraphError("This CPU test compiler implements individual operations")
-    constants = [float(node.value) for node in nodes(func, tirx.FloatImm)]
-
-    def kernel(*args):
-        inputs, output = args[:-1], args[-1]
-        if name.startswith("add"):
-            value = inputs[0] + inputs[1] if len(inputs) > 1 else inputs[0] + constants[0]
-        elif name.startswith("multiply"):
-            value = inputs[0] * inputs[1] if len(inputs) > 1 else inputs[0] * (constants[0] if constants else inputs[0])
-        elif name.startswith("square"):
-            value = inputs[0].square()
-        elif name.startswith("subtract"):
-            value = inputs[0] - inputs[1] if len(inputs) > 1 else inputs[0] - constants[0]
-        elif name.startswith("divide"):
-            value = inputs[0] / inputs[1] if len(inputs) > 1 else inputs[0] / constants[0]
-        elif name.startswith("relu"):
-            value = torch.relu(inputs[0])
-        elif name.startswith("negative"):
-            value = torch.neg(inputs[0])
-        elif name.startswith("concatenate"):
-            dim = next((i for i, size in enumerate(output.shape) if size != inputs[0].shape[i]), 0)
-            value = torch.cat(inputs, dim=dim)
-        elif name.startswith(("astype", "cast")):
-            value = inputs[0].to(output.dtype)
-        elif name.startswith("matmul"):
-            value = inputs[0].float() @ inputs[1].float()
-        elif name.startswith("sum"):
-            value = inputs[0].sum(-1).reshape(output.shape)
-        elif name.startswith("mean"):
-            value = inputs[0].mean(-1).reshape(output.shape)
-        elif name.startswith("max"):
-            value = inputs[0].amax(-1).reshape(output.shape)
-        elif name.startswith("exp"):
-            value = inputs[0].exp()
-        elif name.startswith("rsqrt"):
-            value = inputs[0].rsqrt()
-        else:
-            raise AssertionError(f"CPU test compiler has no implementation for {name}")
-        output.copy_(value)
-
-    return kernel
+def _evaluate(value, args):
+    op = value.op
+    if op in ("add", "sub", "mul", "div"):
+        return getattr(operator, "truediv" if op == "div" else op)(*args)
+    x, *rest = args
+    if op == "broadcast":
+        return x.expand(value.spec.shape)
+    if op == "cast":
+        return x.to(dtype=value.spec.torch_dtype)
+    if op in ("mm", "bmm"):
+        b = rest[0].transpose(-1, -2) if value.attrs[0] else rest[0]
+        return torch.addmm(rest[1], x, b) if len(rest) > 1 else x @ b
+    if op == "cat":
+        return torch.cat(args, dim=value.attrs[0])
+    if op == "gather":
+        return x[:, rest[0], rest[1]]
+    if op == "bag":
+        return F.embedding_bag(x, *rest, mode="sum", include_last_offset=value.attrs[0])
+    if op == "rms_norm":
+        return F.rms_norm(x, x.shape[-1:], *rest, eps=value.attrs[0])
+    if op in ("mean", "sum", "amax"):
+        return getattr(x, op)(*value.attrs)
+    if op == "softmax":
+        return x.softmax(value.attrs[0])
+    if op in ("gelu", "silu"):
+        return getattr(F, op)(x)
+    return getattr(torch, op)(x)
 
 
-def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
-    _require_native_ascend(config)
+def _kernel(group):
+    def run(*args):
+        tensors = {v: x.t() if v.spec.transpose else x for v, x in zip(group.inputs, args)}
+        for v in group.nodes:
+            tensors[v] = _evaluate(v, [tensors[x] if isinstance(x, Value) else x for x in v.args])
+        for v, out in zip(group.outputs, args[len(group.inputs) :], strict=True):
+            out.copy_(tensors[v])
 
-    def validate_cpu(inputs, **options):
-        options["require_npu"] = False
-        return validate_inputs(inputs, **options)
+    return run
 
-    monkeypatch.setattr(backend, "validate_inputs", validate_cpu)
-    monkeypatch.setattr(frontend, "validate_inputs", validate_cpu)
-    monkeypatch.setattr(optimizer, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
+
+def _cpu_backend(monkeypatch, *, config=None, compiler=None):
+    """Use real region isolation and runtime, replacing device execution and profiling."""
+
+    def prepare(reference, inputs, device, cfg, pool):
+        graph, groups = plan(semantics.trace(reference, inputs, matrix_matmul_only=True))
+        program = pool.lower(graph, groups, Schedule())
+        implementations = {f: _kernel(g) for f, g in zip(program.functions, groups, strict=True) if f is not None}
+        runner = TorchGraphRunner(program, cfg, pool, compiler or (lambda f, _: implementations[f]))
+        # NPU ReLU/add produce compact outputs even for transposed operands.
+        expected = tuple(
+            x.contiguous() if ref.op in ("relu", "add") and not ref.spec.transpose else x
+            for x, ref in zip(reference(*inputs), graph.outputs, strict=True)
+        )
+        validate(runner(*inputs), expected, inputs)
+        return optimizer.Result(runner, FusionDecision(False, "CPU validation"))
+
+    monkeypatch.setattr(regions, "validate_inputs", lambda xs: validate_inputs(xs, require_npu=False))
+    monkeypatch.setattr(optimizer, "prepare", prepare)
     return make_backend(config)
 
 
-def _require_native_ascend(config=None):
-    try:
-        resolve_graph_context(config or GraphConfig())
-    except UnsupportedGraphError:
-        pytest.skip("This backend test needs an Ascend-enabled TileLang build, but does not need an NPU")
+def kernel_count(mod):
+    return sum(fn is not None for fn in read(mod).functions)
 
 
 def _trace(fn, *args):
-    """Preserve Python operator targets and populate FX tensor metadata."""
     gm = torch.fx.symbolic_trace(fn)
     FakeTensorProp(gm).propagate(*args)
     return gm
-
-
-def _trace_ordered(fn, *args):
-    from torch.fx.experimental.proxy_tensor import make_fx
-
-    # Propagate shape, stride and storage offset without touching the actual cache.
-    return make_fx(fn, tracing_mode="fake")(*args)
 
 
 def _plan_from_shapes(monkeypatch, fn, shapes, dtype):
@@ -96,3 +92,47 @@ def _plan_from_shapes(monkeypatch, fn, shapes, dtype):
     gm = _trace(fn, *inputs)
     run = _cpu_backend(monkeypatch)(gm, inputs)
     return gm, inputs, run.graph_report
+
+
+def _trace_ordered(fn, *args):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    return make_fx(fn, tracing_mode="fake")(*args)
+
+
+def _cpu_runner(gm, args):
+    """Bind independent CPU implementations to a round trip through Relax."""
+    from torch_tilelang import build_runner, fx_to_relax
+
+    graph, groups = plan(semantics.trace(gm, args))
+    mod = fx_to_relax(gm, args)
+    program = read(mod)
+    host = {}
+    for group, fn in zip(groups, program.functions, strict=True):
+        if fn is not None:
+            assert fn.attrs["tl.operation"] == group.root.op
+            host[str(fn.attrs["global_symbol"])] = _kernel(group)
+    return build_runner(mod, kernel_compiler=lambda fn, _: host[str(fn.attrs["global_symbol"])])
+
+
+def _cpu_kernel_compiler(func, _config):
+    """Standalone kernels used by tests with an explicit launch contract."""
+    op = str(func.attrs["global_symbol"]).split("_")[0]
+
+    def run(*args):
+        x, *rest, out = args
+        if op == "relu":
+            result = x.relu()
+        elif op == "add":
+            result = x + (rest[0] if rest else x)
+        elif op == "multiply":
+            result = x * (rest[0] if rest else x)
+        elif op == "subtract":
+            result = x - (rest[0] if rest else x)
+        elif op == "sum":
+            result = x.sum(-1)
+        else:
+            raise AssertionError("unknown standalone CPU kernel " + op)
+        out.copy_(result)
+
+    return run

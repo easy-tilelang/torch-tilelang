@@ -12,11 +12,14 @@ from tests.ascend._helpers import _capture_backend
 @tilelang.testing.requires_ascend
 @runtime_targets
 @pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
-@pytest.mark.parametrize("dtype, shape, n", [
-    (torch.bfloat16, (1, 5, 64), 32),
-    (torch.float16, (2, 3, 5, 17), 19),
-    (torch.float32, (2, 7, 33), 1),
-])
+@pytest.mark.parametrize(
+    "dtype, shape, n",
+    [
+        (torch.bfloat16, (1, 5, 64), 32),
+        (torch.float16, (2, 3, 5, 17), 19),
+        (torch.float32, (2, 7, 33), 1),
+    ],
+)
 def test_batched_linear_reuses_weights(target, mode, dtype, shape, n):
     torch._dynamo.reset()
     backend, reports = _capture_backend(GraphConfig(target=target))
@@ -58,3 +61,26 @@ def test_batched_linear_rechecks_precision(matmul_settings):
     (part,) = report.partitions
     assert part.compiled_calls == part.fallback_calls == 1
     assert "HF32" in part.fallback_reason
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+def test_batched_bias_and_activation_observe_rounded_product(target, kernel_count_timer):
+    def model(a, b, bias):
+        return (torch.bmm(a, b) + bias).relu()
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        a = torch.ones((3, 7, 5), dtype=torch.float16, device="npu")
+        b = torch.zeros((3, 5, 9), dtype=a.dtype, device="npu")
+        b[:, 0, :] = 1.0
+        b[:, 1, :] = torch.finfo(a.dtype).eps / 4
+        bias = torch.tensor([-1.0, -2.0, 0.5], dtype=a.dtype, device="npu").reshape(3, 1, 1)
+        for inputs in ((a, b, bias), (-a, b, -bias)):
+            torch.testing.assert_close(compiled(*inputs), model(*inputs), rtol=0, atol=0)
+    (report,) = reports
+    (part,) = report.partitions
+    assert part.compiled_calls == 2 and not part.fallback_calls
+    assert part.kernel_count == 1 and part.fusion_decision.accepted

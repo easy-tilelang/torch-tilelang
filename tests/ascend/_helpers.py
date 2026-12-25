@@ -23,7 +23,7 @@ def _capture_kernels(monkeypatch):
     import torch_tilelang.runtime as runtime
 
     # Both synchronous and parallel compilation pass through this entry point.
-    compile_scheduled = runtime._compile_scheduled
+    compile_scheduled = runtime.compile_kernel
     kernels = []
 
     def capture(scheduled, config):
@@ -31,7 +31,7 @@ def _capture_kernels(monkeypatch):
         kernels.append(kernel)
         return kernel
 
-    monkeypatch.setattr(runtime, "_compile_scheduled", capture)
+    monkeypatch.setattr(runtime, "compile_kernel", capture)
     return kernels
 
 
@@ -54,10 +54,10 @@ def reduction_program(op="sum", shape=(7, 128), dtype="float16", keepdims=False,
     source = te.placeholder(shape, dtype=dtype, name="input")
     dim %= len(shape)
     axis = te.reduce_axis((0, shape[dim]), name="k")
-    out_shape = shape[:dim] + ((1,) if keepdims else ()) + shape[dim + 1:]
+    out_shape = shape[:dim] + ((1,) if keepdims else ()) + shape[dim + 1 :]
 
     def expression(*indices):
-        index = (*indices[:dim], axis, *indices[dim + int(keepdims):])
+        index = (*indices[:dim], axis, *indices[dim + int(keepdims) :])
         return (te.max if op == "max" else te.sum)(source[index], axis=axis)
 
     reduced = te.compute(out_shape, expression, name="reduced")

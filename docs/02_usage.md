@@ -10,20 +10,20 @@
 
 | 在报告里找 | 如何判断 |
 | --- | --- |
-| 分区融合 | 看 `tilelang_partition_0` 这一行。基线启动 3 次，「最终启动数」为 1 表示融合成功，仍为 3 表示分开执行。 |
-| 执行计划 | 点击融合组或查看「规格 1」下的「算子融合」。融合时，`add`、`relu` 和 `mul` 都列在第 1 次启动的「FX 来源 / 算子 / 模块」中。可在同一行查看调度后 TIR 和设备源码。 |
-| 候选与调优记录 | 如果没有融合，查看「结果与原因」，区分构建失败、校验未通过、计时不可用或收益不足。 |
+| 分区融合 | 看 `tilelang_partition_0` 这一行。「启动 3 → 1」表示融合成功，仍为 3 表示分开执行。 |
+| 执行计划 | 查看「规格 1」下的「算子融合」。融合时，`add`、`relu` 和 `mul` 都列在第 1 次启动的「FX 来源」中。可在同一行查看调度后 TIR 和设备源码。 |
+| 候选与调优记录 | 如果没有融合，查看「算子融合」和警告，区分构建失败、校验未通过、计时不可用或收益不足。 |
 
-**两处加速比的基线不同。** 两者都比较 NPU 计算内核的累计耗时，排除编译时间和主机提交间隙。加速比大于 1 表示最终方案更快。
+**整图和分区采用不同的对照。** 两者都比较 NPU 计算内核的累计耗时，排除编译时间和主机提交间隙。加速比大于 1 表示最终方案更快。
 
-- **FX 图实测**用原生 PyTorch（Eager）的耗时中位数除以最终 TileLang 方案的耗时中位数。两种实现使用同一批输入，各预热 10 次，交替测量 7 轮，每轮各执行 64 次，取每轮单次平均耗时的中位数。「算子耗时」按启动顺序列出内核，同名内核分别统计，融合内核只计一次。
+- **FX 图实测**用原生 PyTorch（Eager）的耗时中位数除以最终 TileLang 方案的耗时中位数。两种实现使用同一批输入，各预热 10 次，交替测量 7 轮，每轮各执行 64 次，取每轮单次平均耗时的中位数。报告数据中的 launches 按启动顺序记录内核，同名内核分别统计，融合内核只计一次。
 - **编译阶段设备计算耗时**用融合前的 TileLang 基线与该分区的最终方案比较。开启 [`compare_native`](#options) 后，最终方案也可能是原生 Torch。若显示「未测量」，仍可从启动列表确认是否融合。
 
 只有一个通过校验且可安全重放的 TileLang 分区覆盖整张 FX 图时，才进行整图对比。Eager 和 TileLang 使用相同的输入。请确保[索引和偏移](operators.md#indexing)取值合法，并在重放期间保持输入不变。
 
-遇到分区外调用、多个分区、回退、选中原生 Torch、零内核计划或自定义分派时，报告会说明跳过原因。采集不可用或内核序列无法核对时，也会保留已生成的编译产物。
+遇到分区外调用、多个分区、回退、选中原生 Torch、零内核计划或自定义分派时，报告跳过整图重放。可在 `report.json` 中查看原生边界、分区状态及 `run.timing_error`。采集不可用或内核序列无法核对时，也会保留已生成的编译产物。
 
-点击「运行日志」可搜索编译事件、选优原因和计时摘要，文本保存在同目录的 `run.log`。`report.json` 的 `run.timings` 保存整图及逐次启动的样本，`device_summary` 汇总分区耗时，各分区的原始样本保存在 `versions[].device` 中。
+点击「运行日志」可搜索决策事件和警告，文本保存在同目录的 `run.log`。`report.json` 的 `run.timings` 保存整图及逐次启动的样本，`device_summary` 汇总分区耗时，各分区的原始样本保存在 `versions[].device` 中。
 
 <a id="model-report"></a>
 
@@ -48,7 +48,7 @@ with model_report("推理") as metrics:
 <details>
 <summary>从性能分析工具里的内核名反查 FX 节点和代码</summary>
 
-打开调试报告根目录下的 `graphs.html`，搜索内核名或 TileLang 内核名中 `_kernel` 前的 8 位 ID。点击匹配项可跳到对应分区和启动位置。也可按 FX 节点名、模块路径或图的哈希查找。短 ID 可能重复，请结合图、分区和启动顺序核对。
+打开调试报告根目录下的 `graphs.html`，搜索内核名或 TileLang 内核名中 `_kernel` 前的 8 位 ID。点击匹配项可跳到对应分区。也可按 FX 节点名或图的哈希查找。短 ID 可能重复，请结合图、分区和启动顺序核对。
 
 在运行示例的目录执行以下命令。第一条列出报告，第二条搜索包含 `relu` 的记录。使用自定义目录时，将 `--root` 改为该目录。
 
@@ -69,7 +69,7 @@ python -m torch_tilelang.lookup relu --root ./torch_tilelang_debug
 python examples/ascend/operators/partition.py
 ```
 
-打开新报告的「FX 与断点」，查看「分区 / 原生边界」一列。
+打开新报告的「FX 与断点」，对照原生调用和各分区的「FX 来源」。
 
 | 调用 | 所属位置 |
 | --- | --- |
@@ -81,7 +81,7 @@ python examples/ascend/operators/partition.py
 
 终端显示两个分区各执行了 2 次编译计划，回退次数都是 0。`sin` 在划分时就留给了 PyTorch。如果已划入分区的计算在运行时遇到不支持的输入或精度模式，整个分区会改用原始 PyTorch 计算，这才计为一次**分区回退**。
 
-**两份报告的「合计」不能直接比较。** 它只对各分区最新规格的耗时中位数求和，第二份报告里的 `sin` 在分区外，没有计入。要评估编译收益，请用同一个函数和相同输入对照原生 PyTorch，先核对输出，再分别预热并[测量全图的内核累计耗时](benchmarks.md)。
+**两份报告中 `device_summary` 的合计不能直接比较。** 它只对各分区最新规格的耗时中位数求和，第二份报告里的 `sin` 在分区外，没有计入。要评估编译收益，请用同一个函数和相同输入对照原生 PyTorch，先核对输出，再分别预热并[测量全图的内核累计耗时](benchmarks.md)。
 
 <a id="partition-report"></a>
 
@@ -121,7 +121,7 @@ with torch.inference_mode():
     torch.testing.assert_close(actual, expected)
 ```
 
-再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请额外检查[两类已知数值差异](04_roadmap.md#known-limits)。
+再用一组形状和类型相同、数值不同的输入调用同一个 `compiled`，重复对照。复用计划时后端通常跳过数值校验。如果计算依赖极小值或零的符号，请额外检查[极值和零符号的复验范围](04_roadmap.md#known-limits)。
 
 <a id="end-to-end"></a>
 
@@ -158,7 +158,7 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 
 汇总行显示所有批次合计的输出形状 `(总样本数, 1)` 和分数的全局最小值、最大值。权重随机初始化，分数仅用于验证推理。
 
-在调试报告中查看四次查表是否合并为 `grouped_embedding_bag`，以及矩阵乘和下三角索引是否合并为 `indexed_dot`。后续批次用新的查表索引验证输出。
+在调试报告中查看四次查表是否合并为 `fused_bag_*`，可在 TIR 中确认 `tl.graph_schedule` 为 `grouped_embedding_bag`。再检查矩阵乘和下三角索引是否合并为 `indexed_dot`。后续批次用新的查表索引验证输出。
 
 <a id="multimodal"></a>
 
@@ -197,7 +197,7 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft
 
 Eager 保留整数位置路径。两种实现使用相同的权重和主模型输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
 
-TileLang 默认在一次多分区 FX 图执行中复用 MSPTI。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
+TileLang 在一次多分区 FX 图执行中尽量复用 MSPTI。若设备只在停止订阅后交付记录，下一分区会重新订阅。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
 
 ```python
 from torch_tilelang import tuning_session
@@ -232,12 +232,12 @@ with tuning_session():
 
 | 后端选项 | 默认值 | 何时设置 |
 | --- | --- | --- |
-| `target` | 读取 `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | 显式传 `"ascendc"` 或 `"pto"` 可覆盖环境设置。先检查[对应工具链](01_install.md#toolchain)。 |
+| `target` | 读取 `TILELANG_DEFAULT_TARGET`，未设置时为 AscendC | 显式传 `"ascendc"` 或 `"pto"` 可覆盖环境设置。`"ascendc"` 和未设置时均指定 `mcpu="dav-3510"`，传 `"ascend"` 则沿用 TileLang 对原始目标的解析。先检查[对应工具链](01_install.md#toolchain)。 |
 | `debug` | `False` | 传 `True` 开启调试模式，记录日志、生成[调试报告](#debug)，并在满足条件时进行整图性能对比。默认在 `./torch_tilelang_debug` 下为每次图编译创建单独目录。也可直接传入输出目录字符串。 |
 | `compare_native` | `False` | 传 `True` 让可安全重复执行的分区与原生 Torch 比较耗时。计时有效且 TileLang 收益不足时采用 Torch。[比较条件](03_compilation.md#native-comparison) |
 
-目标不可用、基线编译或校验失败、设备执行异常都会直接报错。可选的优化方案若构建失败、校验不符或收益不足，后端会保留已验证的方案。遇到 `No Ascend graph schedule applies` 时，用 `debug=True` 重新运行，在报告中找到「构建失败」的方案。如果有「失败方案 IR」链接，打开它可查看未能调度的函数。
+目标不可用、基线编译或校验失败、设备执行异常都会直接报错。可选的优化方案若构建失败、校验不符或收益不足，后端会保留已验证的方案。用 `debug=True` 查看分区事件和警告，配合「融合前 Relax」和「选中方案 Relax」对比内核边界。
 
 ---
 
-**下一篇 · [编译原理 →](03_compilation.md)**　回到第一份 ReLU 报告，沿着「原始 FX」「融合前 Relax」和「完整 TIR 文件」追踪同一段计算。
+**下一篇 · [编译原理 →](03_compilation.md)**　回到第一份 ReLU 报告，沿着「原始 FX」「融合前 Relax」和「TIR」追踪同一段计算。

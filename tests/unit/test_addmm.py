@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler, _trace
+from tests.unit._helpers import _cpu_backend, _trace
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
 
 
@@ -16,13 +16,16 @@ def _compile(monkeypatch, model, inputs):
     return _cpu_backend(monkeypatch)(gm, inputs)
 
 
-@pytest.mark.parametrize("op, shape", [
-    (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=1), (2, 3)),
-    (lambda b, x, w: b.addmm(x, w, alpha=-0.0), (2, 3)),
-    (lambda b, x, w: torch.ops.aten.addmm.default(b, x, w, alpha=0), (3,)),
-    (lambda b, x, w: torch.addmm(b, mat2=w, mat1=x, alpha=0, beta=2), (2, 1)),
-    (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=0), (3,)),
-])
+@pytest.mark.parametrize(
+    "op, shape",
+    [
+        (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=1), (2, 3)),
+        (lambda b, x, w: b.addmm(x, w, alpha=-0.0), (2, 3)),
+        (lambda b, x, w: torch.ops.aten.addmm.default(b, x, w, alpha=0), (3,)),
+        (lambda b, x, w: torch.addmm(b, mat2=w, mat1=x, alpha=0, beta=2), (2, 1)),
+        (lambda b, x, w: torch.addmm(b, x, w, alpha=0, beta=0), (3,)),
+    ],
+)
 def test_zero_alpha_keeps_torch_storage_and_broadcast(monkeypatch, op, shape):
     def model(b, x, w):
         return op(b, x, w), torch.relu(x)
@@ -93,8 +96,18 @@ def test_addmm_direct_import_checks_bias_even_when_not_read(shape, beta):
         inputs[0].fill_(float("nan"))
     gm = torch.fx.symbolic_trace(model)
     original = str(gm.graph)
-    runner = build_runner(fx_to_relax(gm, inputs), kernel_compiler=_cpu_kernel_compiler)
-    assert runner.kernel_count == 1 + beta
+
+    def compiler(func, config):
+        def run(*args):
+            a, b, *rest = args
+            assert len(rest) == 1 + beta
+            out = rest[-1]
+            out.copy_(torch.addmm(rest[0], a, b) if beta else a @ b)
+
+        return run
+
+    runner = build_runner(fx_to_relax(gm, inputs), kernel_compiler=compiler)
+    assert runner.kernel_count == 1
     torch.testing.assert_close(runner(*inputs), model(*inputs), check_stride=True)
     assert str(gm.graph) == original
 
@@ -136,7 +149,7 @@ def test_bias_without_metadata_keeps_valid_neighbors(monkeypatch, dtype):
     gm = torch.fx.symbolic_trace(lambda b, x, w: torch.addmm(b.abs(), x, w).relu())
     run = _cpu_backend(monkeypatch)(gm, inputs)
     torch.testing.assert_close(run(*inputs), gm(*inputs))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     assert part.compiled_calls == 1 and part.fallback_calls == 0
     assert ("addmm" in part.node_names) == (dtype == torch.float32)
     assert "relu" in part.node_names
@@ -158,10 +171,17 @@ def test_addmm_out_preserves_destination(monkeypatch, op):
         fx_to_relax(torch.fx.symbolic_trace(model), inputs)
 
 
-@pytest.mark.parametrize("args, kwargs", [
-    ((), {"mat2": None}), ((), {"unknown": 1}), ((), {"out_dtype": torch.float32}),
-    ((torch.float32,), {}), ((), {"alpha": float("inf")}), ((), {"beta": 1e-50}),
-])
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        ((), {"mat2": None}),
+        ((), {"unknown": 1}),
+        ((), {"out_dtype": torch.float32}),
+        ((torch.float32,), {}),
+        ((), {"alpha": float("inf")}),
+        ((), {"beta": 1e-50}),
+    ],
+)
 def test_addmm_rejects_unproven_arguments(args, kwargs):
     gm = torch.fx.symbolic_trace(lambda b, x, w: torch.addmm(b, x, w))
     *_, call, _ = gm.graph.nodes

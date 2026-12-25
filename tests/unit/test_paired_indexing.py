@@ -5,19 +5,21 @@ import operator
 import pytest
 import torch
 
-from tests.unit._helpers import _cpu_kernel_compiler
-from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.fusion import make_fusion_candidate
-from torch_tilelang.fx_ops import bmm_nt, reshape_contiguous
+from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax, semantics
+from torch_tilelang.planning import Policy, plan
 
 
 def _runner(gm, args, *, indexed_dot=False):
     launches = []
 
     def kernel(*operands):
-        *data, rows, cols, out = operands
+        if len(operands) == 3:
+            x, rows, out = operands
+            data, cols = (x,), rows
+        else:
+            *data, rows, cols, out = operands
         launches.append((rows, cols))
-        scores = bmm_nt(*data) if indexed_dot else data[0]
+        scores = torch.bmm(data[0], data[1].transpose(1, 2)) if indexed_dot else data[0]
         out.copy_(scores[:, rows, cols])
 
     mod = fx_to_relax(gm, args, fuse_gather=indexed_dot)
@@ -33,7 +35,7 @@ def index_graph(request):
     if dot:
         y = graph.placeholder("y")
         args.append(torch.arange(40, dtype=torch.float32).reshape(2, 5, 4))
-        x = graph.call_function(bmm_nt, (x, y))
+        x = graph.call_function(torch.bmm, (x, graph.call_method("transpose", (y, 1, 2))))
     i, j = graph.placeholder("i"), graph.placeholder("j")
     graph.output(graph.call_function(operator.getitem, (x, (slice(None), i, j))))
     return torch.fx.GraphModule({}, graph), args, dot
@@ -66,7 +68,7 @@ def test_device_indices_reach_kernel_without_host_readback(index_graph):
     args = tuple(t.to("meta") for t in (*data, torch.tensor([0, -1]), torch.tensor([0, 1])))
     runner, launches = _runner(gm, args, indexed_dot=dot)
     assert runner(*args).shape == (2, 2)
-    (i, j), = launches
+    ((i, j),) = launches
     assert i is args[-2] and j is args[-1]
 
 
@@ -76,7 +78,7 @@ def test_shared_index_is_passed_to_both_axes():
     i = torch.tensor([-3, -1, 2])
     runner, launches = _runner(gm, (x, i))
     torch.testing.assert_close(runner(x, i), gm(x, i))
-    (rows, cols), = launches
+    ((rows, cols),) = launches
     assert rows is cols is i
 
 
@@ -116,7 +118,7 @@ def test_shared_kernel_uses_distinct_operands_per_call():
 def test_reshaped_index_tracks_input_storage():
     graph = torch.fx.Graph()
     x, i, j = [graph.placeholder(name) for name in ("x", "i", "j")]
-    flat = graph.call_function(reshape_contiguous, (i, (3,)))
+    flat = graph.call_function(torch.reshape, (i, (3,)))
     graph.output(graph.call_function(operator.getitem, (x, (slice(None), flat, j))))
     gm = torch.fx.GraphModule({}, graph)
     args = (torch.randn(1, 3, 4), torch.tensor([[0, 2, -1]]), torch.tensor([1, -4, 2]))
@@ -138,10 +140,20 @@ def test_dead_gather_is_eliminated_before_fusion(consumer):
     gm = torch.fx.symbolic_trace(model)
     args = (torch.full((3, 4, 5), torch.nan), torch.tensor([[1, 2, 3]]), torch.tensor([0, -1, 4]), torch.eye(3), torch.eye(3))
     mod = fx_to_relax(gm, args)
-    assert "getitem" not in mod
-    runner = build_runner(mod, kernel_compiler=_cpu_kernel_compiler)
+
+    def compiler(func, _):
+        op = str(func.attrs["tl.operation"])
+        if op == "mm":
+            return lambda a, b, out: out.copy_(a @ b)
+        if op == "relu":
+            return lambda x, out: out.copy_(x.relu())
+        assert op == "cast"
+        return lambda x, out: out.copy_(x)
+
+    runner = build_runner(mod, kernel_compiler=compiler)
     torch.testing.assert_close(runner(*args), gm(*args))
-    assert "getitem" not in make_fusion_candidate(mod)
+    _, groups = plan(semantics.trace(gm, args), Policy(inline=True, sparse=True))
+    assert all(node.op != "gather" for g in groups for node in g.nodes)
 
 
 @pytest.mark.parametrize("bag_live", [True, False])
@@ -158,20 +170,18 @@ def test_only_live_index_operation_is_launched(bag_live):
     runner = build_runner(mod, kernel_compiler=lambda *_: lambda *inputs: launches.append(inputs))
     assert runner.kernel_count == 1
     runner(*args)
-    operands, = launches
+    (operands,) = launches
     assert operands[0] is (args[4] if bag_live else args[0])
 
 
 @pytest.mark.parametrize("i", [torch.tensor([0.0, 1.0]), torch.tensor([0]), torch.tensor([[0, 1]])])
 def test_unsupported_index_pair_cannot_enter_specialized_lowering(i):
     gm = torch.fx.symbolic_trace(lambda x, i, j: x[:, i, j])
-    with pytest.raises(UnsupportedGraphError, match="Paired indexing"):
+    with pytest.raises(UnsupportedGraphError, match="expected|index|indices"):
         fx_to_relax(gm, [torch.randn(2, 3, 4), i, torch.tensor([0, 1])])
 
 
 def test_fx_normalization_separates_paired_indices_from_tuple_projection():
-    from torch_tilelang.fx_graph import _normalize_paired_indexing
-    from torch_tilelang.fx_ops import paired_index
 
     graph = torch.fx.Graph()
     pair, i, j = (graph.placeholder(name) for name in ("pair", "i", "j"))
@@ -181,7 +191,7 @@ def test_fx_normalization_separates_paired_indices_from_tuple_projection():
     gm = torch.fx.GraphModule({}, graph)
     args = ((torch.arange(12).view(1, 3, 4),), torch.tensor([1, -1]), torch.tensor([-1, 0]))
     expected = gm(*args)
-    _normalize_paired_indexing(gm)
-    assert x.target is operator.getitem
-    assert scores.target is paired_index and scores.args == (x, i, j)
+    reasons = semantics.partition(gm, args)
+    assert reasons[x] and reasons[scores] is None
+    assert x.target is scores.target is operator.getitem
     torch.testing.assert_close(gm(*args), expected)

@@ -1,19 +1,10 @@
-"""Errors owned by the external graph compiler."""
-
-
 class UnsupportedGraphError(ValueError):
-    """A graph is outside the supported graph compiler capability contract."""
+    """A PyTorch computation is outside the statically provable subset."""
 
 
 class MeasurementUnavailableError(RuntimeError):
-    """Profiling produced no usable measurements; device failures are separate."""
-
-    retryable = True
+    """A device trace could not be collected or attributed reliably."""
 
 
-class UnsupportedScheduleError(ValueError):
-    """A target declined a schedule, optionally identifying all rejected functions."""
-
-    def __init__(self, message, *, symbols=()):
-        super().__init__(message)
-        self.symbols = frozenset(symbols)
+class UnsupportedScheduleError(UnsupportedGraphError):
+    """An exported tensor computation requires an external kernel compiler."""

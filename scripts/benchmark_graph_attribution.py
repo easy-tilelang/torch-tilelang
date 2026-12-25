@@ -5,7 +5,6 @@
 """
 
 import argparse
-from contextlib import nullcontext
 import csv
 from dataclasses import asdict
 from functools import partial
@@ -21,9 +20,8 @@ import time
 from unittest.mock import patch
 
 import torch
-from torch_tilelang import GraphConfig, build_runner, make_backend
-from torch_tilelang.partition import CompiledPartition, input_signature
-from torch_tilelang.fusion import make_fusion_candidate
+from torch_tilelang import GraphConfig, make_backend
+from torch_tilelang.guards import fingerprint, validate_inputs
 from torch_tilelang.runtime import TorchGraphRunner
 
 if __package__:
@@ -64,23 +62,22 @@ def prepare(name, target, device):
         reports.append(fn.graph_report)
         return fn
 
-    # Compare the explicit single-kernel fusion candidate through the same
-    # Dynamo and partition wrappers. This experiment does not select defaults.
-    def build_fused(mod, config, **kwargs):
-        return build_runner(make_fusion_candidate(mod), config, **kwargs)
-
-    fused = name == "transpose_add_relu"
-    with patch("torch_tilelang.optimizer.build_runner", build_fused) if fused else nullcontext():
-        compiled = torch.compile(model, backend=capture, fullgraph=True, dynamic=False)
-        for args in batches:
-            expected = model(*args)
-            actual = compiled(*args)
-            tol = 0.02 if name == "ffn" else 0
-            torch.testing.assert_close(actual, expected, atol=tol, rtol=tol, check_stride=True)
-    report, = reports
-    part, = report.partitions
-    if (report.native_nodes or report.fallback_reason or not part.compiled or part.fallback_calls
-            or part.compiled_calls != 2 or (name != "ffn" and part.kernel_count != 1)):
+    compiled = torch.compile(model, backend=capture, fullgraph=True, dynamic=False)
+    for args in batches:
+        expected = model(*args)
+        actual = compiled(*args)
+        tol = 0.02 if name == "ffn" else 0
+        torch.testing.assert_close(actual, expected, atol=tol, rtol=tol, check_stride=True)
+    (report,) = reports
+    (part,) = report.partitions
+    if (
+        report.native_nodes
+        or report.fallback_reason
+        or not part.compiled
+        or part.fallback_calls
+        or part.compiled_calls != 2
+        or (name != "ffn" and part.kernel_count != 1)
+    ):
         raise RuntimeError(f"Incomplete execution of {name}: {report}")
     if name == "ffn" and part.kernel_count < 2:
         raise RuntimeError(f"Expected both FFN projections: {report}")
@@ -91,23 +88,16 @@ def prepare(name, target, device):
 def capture_partition(fn):
     """Capture the actual cached signature and argument slots used for this call."""
     plans = []
-    select = CompiledPartition._select_plan
+    execute = TorchGraphRunner.execute
 
-    def capture(partition, signature, args):
-        plan, cached = select(partition, signature, args)
-        if cached:
-            plans.append((plan, args))
-        return plan, cached
+    def capture(runner, inputs, device):
+        plans.append((runner, inputs, device))
+        return execute(runner, inputs, device)
 
-    with patch.object(CompiledPartition, "_select_plan", capture):
+    with patch.object(TorchGraphRunner, "execute", capture):
         launches, _ = kernel_replay.capture_launches(fn)
-    if len(plans) != 1:
-        raise RuntimeError(f"Expected one warmed partition execution, captured {len(plans)}")
-    plan, args = plans[0]
-    runner = getattr(plan.runner, "runner", plan.runner)
-    if not isinstance(runner, TorchGraphRunner):
-        raise RuntimeError("Expected a compiled partition")
-    return launches, runner, args, plan
+    ((runner, inputs, device),) = plans
+    return launches, runner, inputs, device
 
 
 def host_round(fn, samples=51):
@@ -132,15 +122,10 @@ def host_probes(launches, runner, inputs, plan, rounds):
         return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype, device in allocations]
 
     def signature():
-        return input_signature(inputs, previous=plan)
+        return fingerprint(inputs, validate_inputs(inputs))
 
     probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": kernel_replay.preallocated(launches)}
     results = {name: [host_round(fn) for _ in range(rounds)] for name, fn in probes.items()}
-    # The signature probe above covers input validation. Keep stream recording and slot setup.
-    # Returning the first input makes this a host-only control invocation.
-    with patch.object(runner, "_execution_plan", ()), patch.object(runner, "_result_slot", 0):
-        enter = partial(runner._execute_validated, inputs, plan.signature.device)
-        results["runner_entry"] = [host_round(enter) for _ in range(rounds)]
     return results
 
 
@@ -152,15 +137,18 @@ def summarize_tasks(rows, calls):
     names = [r["Name"] for r in rows[:size]]
     durations = []
     for i in range(0, len(rows), size):
-        group = rows[i:i + size]
+        group = rows[i : i + size]
         if [r["Name"] for r in group] != names:
             raise ValueError("Device task sequence changed between warmed invocations")
         samples = [float(r["Duration(us)"]) for r in group]
         if any(not math.isfinite(value) or value <= 0 for value in samples):
             raise ValueError("Device task duration is missing or invalid")
         durations.append(samples)
-    return {"names_in_launch_order": names, "task_us_per_call": durations,
-            "median_summed_task_us": statistics.median(sum(call) for call in durations)}
+    return {
+        "names_in_launch_order": names,
+        "task_us_per_call": durations,
+        "median_summed_task_us": statistics.median(sum(call) for call in durations),
+    }
 
 
 def summarize_marked_tasks(rows, calls):
@@ -193,7 +181,7 @@ def profile_device(fn, calls=_DEVICE_PROFILE_CALLS):
                 torch.neg(marker, out=marker)
                 torch.npu.synchronize()
                 trace.step()
-        csv_path, = Path(directory).rglob("kernel_details.csv")
+        (csv_path,) = Path(directory).rglob("kernel_details.csv")
         with csv_path.open(newline="") as handle:
             return summarize_marked_tasks(list(csv.DictReader(handle)), calls)
 
@@ -208,10 +196,14 @@ def validate_device_profile(profile, part):
 def run(name, target, device, rounds):
     variants, report, args = prepare(name, target, device)
     launches, runner, inputs, plan = capture_partition(variants["compiled"])
-    part, = report.partitions
+    (part,) = report.partitions
     backend = runner.backend_context.module.name
-    if (not launches or len(launches) != part.kernel_count or part.target_backend != backend
-            or any(k.backend_context.module.name != backend for k, _ in launches)):
+    if (
+        not launches
+        or len(launches) != part.kernel_count
+        or part.target_backend != backend
+        or any(k.backend_context.module.name != backend for k, _ in launches)
+    ):
         raise RuntimeError(f"Native launch evidence disagrees with partition: {part}")
     if name == "transpose_add_relu" and len(part.targets) != 2:
         raise RuntimeError("The fused experiment requires both add and ReLU inside the partition")
@@ -223,13 +215,17 @@ def run(name, target, device, rounds):
     profile = {variant: profile_device(fn) for variant, fn in variants.items()}
     validate_device_profile(profile["compiled"], part)
     return {
-        "input_shapes": [list(arg.shape) for arg in args], "input_strides": [list(arg.stride()) for arg in args],
-        "forced_fusion_candidate": name == "transpose_add_relu", "partition": asdict(part),
+        "input_shapes": [list(arg.shape) for arg in args],
+        "input_strides": [list(arg.stride()) for arg in args],
+        "forced_fusion_candidate": False,
+        "partition": asdict(part),
         "native_fx_nodes": len(report.native_nodes),
         "kernel_symbols": [str(kernel.prim_func.attrs["global_symbol"]) for kernel, _ in launches],
         "adapters": sorted({type(kernel.adapter).__name__ for kernel, _ in launches}),
-        "timing": measurements["scopes"][name], "timing_protocol": measurements["protocol"],
-        "isolated_host_us": host_probes(launches, runner, inputs, plan, rounds), "device_profile": profile,
+        "timing": measurements["scopes"][name],
+        "timing_protocol": measurements["protocol"],
+        "isolated_host_us": host_probes(launches, runner, inputs, plan, rounds),
+        "device_profile": profile,
     }
 
 
@@ -285,10 +281,18 @@ def main():
         parser.error("--rounds must be at least three")
     device = torch.device("npu:0")
     torch.npu.set_device(device)
-    data = {**environment.benchmark_metadata(), "seed": 0, "dtype": "bfloat16",
-            "device": torch.npu.get_device_name(0), "physical_device": int(physical),
-            "cpu_affinity": sorted(os.sched_getaffinity(0)), "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
-            "host_samples_per_round": 51, "device_profile_calls": _DEVICE_PROFILE_CALLS, "backends": {}}
+    data = {
+        **environment.benchmark_metadata(),
+        "seed": 0,
+        "dtype": "bfloat16",
+        "device": torch.npu.get_device_name(0),
+        "physical_device": int(physical),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        "host_samples_per_round": 51,
+        "device_profile_calls": _DEVICE_PROFILE_CALLS,
+        "backends": {},
+    }
     if args.source_revision:
         data["source_revision"] = verify_revision(args.source_revision, data["source_sha256"])
     for target in ("ascendc", "pto"):

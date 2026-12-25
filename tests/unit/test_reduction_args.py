@@ -9,9 +9,15 @@ from torch_tilelang import UnsupportedGraphError, fx_to_relax
 
 @pytest.mark.parametrize("op", ["sum", "mean", "amax"])
 @pytest.mark.parametrize("method", [False, True])
-@pytest.mark.parametrize("kwargs", [
-    {"axis": 1, "keepdim": True}, {"dim": -1, "keepdims": True}, {"axis": (-2,), "keepdims": True}, {"dim": []},
-])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"axis": 1, "keepdim": True},
+        {"dim": -1, "keepdims": True},
+        {"axis": (-2,), "keepdims": True},
+        {"dim": []},
+    ],
+)
 def test_reduction_argument_shapes(op, method, kwargs):
     def reduce(x):
         return getattr(x, op)(**kwargs) if method else getattr(torch, op)(input=x, **kwargs)
@@ -21,11 +27,14 @@ def test_reduction_argument_shapes(op, method, kwargs):
     assert tuple(map(int, info.shape.values)) == reduce(x).shape
 
 
-@pytest.mark.parametrize("fn", [
-    lambda x: x - x.mean(axis=-1, keepdims=True),
-    lambda x: x / x.sum(-1, keepdims=True),
-    lambda x: x - torch.amax(x, dim=1, keepdims=True),
-])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x - x.mean(axis=-1, keepdims=True),
+        lambda x: x / x.sum(-1, keepdims=True),
+        lambda x: x - torch.amax(x, dim=1, keepdims=True),
+    ],
+)
 def test_broadcast_after_reduction_on_later_calls(monkeypatch, fn):
     x = torch.ones(4, 4)
     gm = _trace(fn, x)
@@ -36,10 +45,15 @@ def test_broadcast_after_reduction_on_later_calls(monkeypatch, fn):
     assert not run.graph_report.native_nodes and partition.compiled_calls == 2
 
 
-@pytest.mark.parametrize("fn", [
-    lambda x: x.sum(1, axis=-1), lambda x: x.mean(dim=1, keepdim=True, keepdims=True),
-    lambda x: torch.ops.aten.amax.default(x, axis=1), lambda x: torch.ops.aten.sum.default(x, dim=1),
-])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.sum(1, axis=-1),
+        lambda x: x.mean(dim=1, keepdim=True, keepdims=True),
+        lambda x: torch.ops.aten.amax.default(x, axis=1),
+        lambda x: torch.ops.aten.sum.default(x, dim=1),
+    ],
+)
 def test_direct_import_rejects_invalid_reduction_bindings(fn):
     with pytest.raises(UnsupportedGraphError, match="argument"):
         fx_to_relax(torch.fx.symbolic_trace(fn), (torch.ones(2, 3),))

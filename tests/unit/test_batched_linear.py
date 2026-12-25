@@ -4,10 +4,8 @@ import pytest
 import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
+from tests.unit._helpers import _plan_from_shapes, kernel_count
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.frontend import FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR
-from torch_tilelang.fusion import kernel_count
-from tests.unit._helpers import _plan_from_shapes
 
 
 def _project(x, w):
@@ -20,10 +18,8 @@ def _project(x, w):
 def test_linear_view_abi(dtype, op, shape):
     args = torch.randn(shape, dtype=dtype), torch.randn(5, 7, dtype=dtype)
     mod = fx_to_relax(torch.fx.symbolic_trace(op), args, matrix_matmul_only=True)
-    assert kernel_count(mod) == 1 and "linear_nt" in mod
-    attrs = mod["main"].attrs
-    assert bool(attrs.get(FP32_MATMUL_ATTR)) == (dtype == torch.float32)
-    assert attrs[NPU_AUTOCAST_ATTR] == ("disabled" if dtype == torch.float32 else str(dtype).removeprefix("torch."))
+    assert kernel_count(mod) == 1
+    assert set(mod["main"].attrs["tl.matrix_types"]) == {str(dtype).removeprefix("torch.")}
     outputs = []
 
     def compiler(func, config):
@@ -45,16 +41,19 @@ def test_linear_view_abi(dtype, op, shape):
         assert actual.data_ptr() == outputs[0].data_ptr()
         assert not actual._is_view() and not expected._is_view()
         actual.detach_()
-    assert runner.output_reductions == (True,)
+    assert runner.requires_fp32_matmul == (dtype == torch.float32)
     if len(shape) == 2:
         assert actual is outputs[0]
 
 
-@pytest.mark.parametrize("input_shape, weight_shape, reason", [
-    ((3, 4, 1), (2, 1), "signed-zero"),
-    ((1, 2, 2**29), (1, 2**29), "row stride"),
-    ((2, 2**15, 16), (2**15, 16), "element limit"),
-])
+@pytest.mark.parametrize(
+    "input_shape, weight_shape, reason",
+    [
+        ((3, 4, 1), (2, 1), "signed-zero"),
+        ((1, 2, 2**29), (1, 2**29), "row stride"),
+        ((2, 2**15, 16), (2**15, 16), "element limit"),
+    ],
+)
 def test_batched_linear_rejects_unsafe_shapes(monkeypatch, input_shape, weight_shape, reason):
     _, _, report = _plan_from_shapes(monkeypatch, _project, (input_shape, weight_shape), torch.float32)
     assert not report.partitions
@@ -74,5 +73,5 @@ def test_batched_linear_rejects_implicit_cast():
 def test_batched_linear_rejects_custom_view():
     x = torch.randn(2, 3, 7)
     x.view = lambda *args: x
-    with pytest.raises(UnsupportedGraphError, match="view dispatch"):
+    with pytest.raises(UnsupportedGraphError, match="view.*dispatch"):
         fx_to_relax(torch.fx.symbolic_trace(_project), (x, torch.randn(4, 7)))

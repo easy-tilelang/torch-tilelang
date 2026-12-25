@@ -4,11 +4,9 @@ import pytest
 import torch
 
 import tilelang.testing
-from torch_tilelang.config import _ScheduleConfig
-from torch_tilelang import GraphConfig, UnsupportedGraphError
-from torch_tilelang.frontend import fx_to_relax
-from torch_tilelang.fusion import kernel_count, make_fusion_candidate, validate_runner
-from torch_tilelang.runtime import build_runner
+from torch_tilelang import GraphConfig, UnsupportedGraphError, build_runner, fx_to_relax
+from torch_tilelang.exchange import read
+from scripts.benchmarks.experiments import build, validate_runner
 
 from tests.ascend._helpers import _assert_exact_values, _assert_graph_kernels, _capture_backend, _capture_kernels
 from tests.ascend._targets import assert_kernel_backends, runtime_targets
@@ -20,12 +18,15 @@ def _model(x, bias):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-@pytest.mark.parametrize("shape,dtype", [
-    pytest.param((7, 65), torch.float16, id="broadcast-fp16"),
-    pytest.param((7, 65), torch.bfloat16, id="broadcast-bf16"),
-    pytest.param((7, 65), torch.float32, id="broadcast-fp32"),
-    pytest.param((65536,), torch.float32, id="vector-fp32"),
-])
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        pytest.param((7, 65), torch.float16, id="broadcast-fp16"),
+        pytest.param((7, 65), torch.bfloat16, id="broadcast-bf16"),
+        pytest.param((7, 65), torch.float32, id="broadcast-fp32"),
+        pytest.param((65536,), torch.float32, id="vector-fp32"),
+    ],
+)
 def test_torch_compile_uses_ascend_kernels(shape, dtype, target, monkeypatch):
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
@@ -36,7 +37,7 @@ def test_torch_compile_uses_ascend_kernels(shape, dtype, target, monkeypatch):
 
     actual = compiled(x, bias)
     torch.testing.assert_close(actual, _model(x, bias))
-    part, = reports[-1].partitions
+    (part,) = reports[-1].partitions
     assert part.compiled and part.compiled_calls == 1 and not part.fallback_calls
     assert part.fusion_decision is not None
     assert part.kernel_count == (1 if part.fusion_decision.accepted else 3)
@@ -69,11 +70,11 @@ def test_torch_compile_overlapping_readonly_slices(dtype, target, monkeypatch):
     original = base.cpu()
     saved = []
     for left, right, width in ((4, 8, 4), (1, 8, 1), (4, 3, 1), (4, 8, 4)):
-        lhs = base[left:left + 64].view(2, 32)
-        rhs = base[right:right + 64].view(2, 32)
+        lhs = base[left : left + 64].view(2, 32)
+        rhs = base[right : right + 64].view(2, 32)
         launches.clear()
         actual = compiled(lhs, rhs)
-        expected = (original[left:left + 64] + original[right:right + 64]).view(2, 32)
+        expected = (original[left : left + 64] + original[right : right + 64]).view(2, 32)
         torch.testing.assert_close(actual.cpu(), expected)
         # A new partition signature also launches the kernel for validation.
         assert_kernel_backends((kernel for kernel, _, _ in launches), target)
@@ -99,7 +100,11 @@ def test_torch_compile_overlapping_readonly_slices(dtype, target, monkeypatch):
 @runtime_targets
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_torch_compile_readonly_matrix_transpose(dtype, target, monkeypatch):
+    from functools import cache
+
     from tilelang.jit.kernel import JITKernel
+    from tvm import tirx
+    from tests._ir import nodes
 
     def model(a, b):
         summed = a + b
@@ -111,9 +116,17 @@ def test_torch_compile_readonly_matrix_transpose(dtype, target, monkeypatch):
     native_call = JITKernel.__call__
     launches = []
 
+    @cache
+    def writers(func):
+        # Independent operations can write multiple outputs in one launch.
+        stores = {s.buffer.data for s in nodes(func, tirx.BufferStore)}
+        return tuple(func.buffer_map[p].data in stores for p in func.params)
+
     def capture(kernel, *args):
-        layouts = [(x.data_ptr(), x.shape, x.stride()) for x in args]
-        launches.append((kernel, layouts[:-1], layouts[-1][0]))
+        operands = list(zip(args, writers(kernel.prim_func), strict=True))
+        reads = [(x.data_ptr(), x.shape, x.stride()) for x, written in operands if not written]
+        writes = [x.data_ptr() for x, written in operands if written]
+        launches.append((kernel, reads, writes))
         return native_call(kernel, *args)
 
     monkeypatch.setattr(JITKernel, "__call__", capture)
@@ -137,7 +150,7 @@ def test_torch_compile_readonly_matrix_transpose(dtype, target, monkeypatch):
         for operand in (lhs, rhs):
             physical = operand if operand.is_contiguous() else operand.t()
             assert (operand.data_ptr(), physical.shape, physical.stride()) in inputs
-        outputs = {ptr for _, _, ptr in launches}
+        outputs = {ptr for _, _, writes in launches for ptr in writes}
         for result in actual:
             assert result.data_ptr() in outputs
             assert result.storage_offset() == 0
@@ -155,23 +168,12 @@ def test_torch_compile_readonly_matrix_transpose(dtype, target, monkeypatch):
 @tilelang.testing.requires_ascend
 @runtime_targets
 def test_partition_returns_shared_transpose_and_fresh_relu(target, monkeypatch):
-    import importlib
-
     def model(x):
         view = x.t()
         return view, (torch.relu(view), view)
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    optimizer = importlib.import_module("torch_tilelang.optimizer")
-    convert = optimizer.import_partition
-    partition_targets = []
-
-    def inspect_partition(gm, *args, **kwargs):
-        partition_targets.append([node.target for node in gm.graph.nodes if node.op in ("call_method", "call_function")])
-        return convert(gm, *args, **kwargs)
-
-    monkeypatch.setattr(optimizer, "import_partition", inspect_partition)
     backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     stream = torch.npu.Stream()
@@ -197,7 +199,8 @@ def test_partition_returns_shared_transpose_and_fresh_relu(target, monkeypatch):
         torch.testing.assert_close(result, expected, check_stride=True)
     # A native t() followed by a separately compiled ReLU would also pass the
     # pointer checks. Both operators must reach the same partition importer.
-    assert len(partition_targets) == 1 and "t" in partition_targets[0] and torch.relu in partition_targets[0]
+    (partition,) = reports[0].partitions
+    assert "t" in partition.targets and any(name.endswith(".relu") for name in partition.targets)
     assert len(kernels) == 1
     assert_kernel_backends(kernels, target)
     (report,) = reports
@@ -215,10 +218,10 @@ def test_cpu_import_uses_npu_result_strides_and_preserves_views(target):
         return owner, (view, view.t(), x)
 
     base = torch.arange(-17, 18, dtype=torch.float32).view(5, 7)
-    mod = fx_to_relax(torch.fx.symbolic_trace(model), (base.t(),))
+    gm = torch.fx.symbolic_trace(model)
     x = base.npu().t()
-    for candidate in (mod, make_fusion_candidate(mod)):
-        runner = build_runner(candidate, GraphConfig(target=target))
+    for fused in (False, True):
+        runner = build(gm, (base.t(),), GraphConfig(target=target), fused=fused)
         owner, (view, back, original) = actual = runner(x)
         torch.testing.assert_close(actual, model(x), check_stride=True)
         assert original is x and owner.is_contiguous()
@@ -228,51 +231,45 @@ def test_cpu_import_uses_npu_result_strides_and_preserves_views(target):
 @tilelang.testing.requires_ascend
 @runtime_targets
 def test_cpu_import_checks_transpose_consumers_for_the_target_device(target):
-    from torch_tilelang.frontend import UnsupportedGraphError
+    from torch_tilelang.compat.tilelang import compile_kernel
 
     base = torch.arange(35.0).view(5, 7)
     x = base.npu().t()
-    # Only NPU eager gives ReLU a dense result suitable for this reduction.
+    # Input metadata may come from the CPU. The kernel returns a contiguous
+    # result on the selected target, including with a supplied compiler.
     reduction = torch.fx.symbolic_trace(lambda a: torch.relu(a).sum(-1))
     mod = fx_to_relax(reduction, (base.t(),))
-    with pytest.raises(UnsupportedGraphError, match="transpose inputs require"):
-        build_runner(mod, kernel_compiler=lambda *_: pytest.fail("unexpected compilation"))
-    runner = build_runner(mod, GraphConfig(target=target))
-    torch.testing.assert_close(runner(x), reduction(x))
+    for compiler in (None, compile_kernel):
+        runner = build_runner(mod, GraphConfig(target=target), kernel_compiler=compiler)
+        torch.testing.assert_close(runner(x), reduction(x))
 
-    # Transposing ReLU's result reverses which executor admits the reduction.
     reduction = torch.fx.symbolic_trace(lambda a: torch.relu(a).t().sum(-1))
-    mod = fx_to_relax(reduction, (base.t(),))
-    with pytest.raises(UnsupportedGraphError, match="transpose inputs require"):
-        build_runner(mod, GraphConfig(target=target))
+    with pytest.raises(UnsupportedGraphError, match="transposed input"):
+        fx_to_relax(reduction, (base.t(),))
 
 
 @tilelang.testing.requires_ascend
 @runtime_targets
-def test_injected_runner_checks_only_device_specific_output_layouts(target):
-    from torch_tilelang.frontend import UnsupportedGraphError
-    from torch_tilelang.layout import TRANSPOSE_OUTPUTS_ATTR
-    from torch_tilelang.runtime import _compile_kernel
+def test_injected_runner_preserves_explicit_output_layouts(target):
+    from torch_tilelang.compat.tilelang import compile_kernel
 
     config = GraphConfig(target=target)
     base = torch.arange(-17, 18, dtype=torch.float32).view(5, 7)
     gm = torch.fx.symbolic_trace(lambda a: torch.relu(a))
     mod = fx_to_relax(gm, (base.t(),))
     x = base.npu()
-    with pytest.raises(UnsupportedGraphError, match="CPU-specific output layouts"):
-        build_runner(mod, config, kernel_compiler=_compile_kernel)(x.t())
+    actual = build_runner(mod, config, kernel_compiler=compile_kernel)(x.t())
+    torch.testing.assert_close(actual, gm(x.t()), check_stride=True)
+    assert actual.is_contiguous()
 
+    # The permute_dims in the exported Relax program is authoritative for
+    # both an injected compiler and the default device compiler.
     portable = torch.fx.symbolic_trace(lambda a: torch.relu(a).t())
     mod = fx_to_relax(portable, (base,))
-    actual = build_runner(mod, config, kernel_compiler=_compile_kernel)(x)
-    torch.testing.assert_close(actual, portable(x), check_stride=True)
-
-    # A manually supplied raw Relax layout remains authoritative on Ascend.
-    mod = fx_to_relax(gm, (base,))
-    mod["main"] = mod["main"].with_attr(TRANSPOSE_OUTPUTS_ATTR, [0])
-    actual = build_runner(mod, config)(x)
-    assert actual.stride() == (1, x.shape[0])
-    torch.testing.assert_close(actual, gm(x))
+    for compiler in (None, compile_kernel):
+        actual = build_runner(mod, config, kernel_compiler=compiler)(x)
+        assert actual.stride() == (1, x.shape[1])
+        torch.testing.assert_close(actual, portable(x), check_stride=True)
 
 
 @tilelang.testing.requires_ascend
@@ -286,9 +283,9 @@ def test_fusion_preserves_transpose_alias_at_graph_output(target):
     bias = torch.arange(6.0, device="npu")
     gm = torch.fx.symbolic_trace(model)
     original = fx_to_relax(gm, (x, bias))
-    candidate = make_fusion_candidate(original)
-    assert kernel_count(original) == 2 and kernel_count(candidate) == 1
-    runner = build_runner(candidate, GraphConfig(target=target))
+    runner = build(gm, (x, bias), GraphConfig(target=target), fused=True)
+    assert sum(f is not None for f in read(original).functions) == 2
+    assert runner.kernel_count == 1
     assert_kernel_backends(runner.kernels.values(), target)
     validate_runner(runner, model, (x, bias))
     view, result = runner(x, bias)
@@ -304,7 +301,6 @@ def test_fusion_preserves_transpose_alias_at_graph_output(target):
 def test_transpose_runner_rejects_fractal_storage_before_launch(view_in_graph, target, monkeypatch):
     import torch_npu
     from tilelang.jit.kernel import JITKernel
-    from torch_tilelang.partition import input_signature
 
     base = torch.arange(17 * 19, device="npu", dtype=torch.float16).view(17, 19)
     x = base if view_in_graph else base.t()
@@ -338,7 +334,6 @@ def test_transpose_runner_rejects_fractal_storage_before_launch(view_in_graph, t
     for operands in ((packed, peer), (x, packed_peer)):
         for plain, other in zip((x, peer), operands):
             assert (plain.shape, plain.stride(), plain.storage_offset()) == (other.shape, other.stride(), other.storage_offset())
-        assert input_signature(operands) != input_signature((x, peer))
         with pytest.raises(ValueError, match="layout"):
             runner(*operands)
         assert len(calls) == 1
@@ -397,7 +392,7 @@ def test_torch_compile_native_rmsnorm(width, eps, affine, dtype, target, monkeyp
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     x = torch.linspace(-2, 2, width, dtype=torch.float32).to(dtype).repeat(7, 1)
     x[0].zero_()
-    x[1].fill_(2 ** -12)
+    x[1].fill_(2**-12)
     # For BF16/FP32 the sum of squares overflows before the division by width.
     x[3].fill_(1e4 if dtype == torch.float16 else 1e19)
     x[4].zero_()
@@ -422,7 +417,7 @@ def test_torch_compile_native_rmsnorm(width, eps, affine, dtype, target, monkeyp
         # the normalized activation before the multiplication in both dtypes.
         torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
 
-    _assert_graph_kernels(reports, kernels, target, {"last_axis_mean"})
+    _assert_graph_kernels(reports, kernels, target, {"row_reduce"})
     (part,) = reports[0].partitions
     assert len(part.targets) == 1 and "rms_norm" in part.targets[0]
 
@@ -483,7 +478,7 @@ def test_torch_compile_last_axis_reductions(width, dtype, keepdim, target, monke
                 zero[4] = False
             assert torch.equal(got[zero].signbit(), want[zero].signbit())
 
-    _assert_graph_kernels(reports, kernels, target, {"last_axis_sum", "last_axis_mean", "last_axis_max"})
+    _assert_graph_kernels(reports, kernels, target, {"row_reduce"})
 
 
 @tilelang.testing.requires_ascend
@@ -553,10 +548,8 @@ def test_torch_compile_middle_axis_reductions(rows, columns, dim, keepdim, dtype
         for result in first_outputs:
             torch.testing.assert_close(result, sparse if keepdim else sparse.squeeze(1))
 
-    rules = {"middle_axis_max", "middle_axis_sum"}
-    if rows > 1:  # A singleton mean divides by one and lowers to a sum.
-        rules.add("middle_axis_mean")
-    _assert_graph_kernels(reports, kernels, target, rules)
+    _assert_graph_kernels(reports, kernels, target, {"column_reduce"})
+    assert reports[0].partitions[0].kernel_count == 3
 
 
 @tilelang.testing.requires_ascend
@@ -575,10 +568,10 @@ def test_torch_compile_long_softmax(dim, target, monkeypatch):
     if dim == -2:
         x = torch.stack((x, -x, 0.5 * x), dim=-1)
         all_inf = (1, slice(None), 0)
-        prefix = "middle_axis"
+        rule = "column_reduce"
     else:
         all_inf = (1, slice(None))
-        prefix = "last_axis"
+        rule = "row_reduce"
     x[all_inf].fill_(float("-inf"))
     x = x.to("npu")
     for values in (torch.ones_like(x), x):
@@ -586,7 +579,7 @@ def test_torch_compile_long_softmax(dim, target, monkeypatch):
         expected = model(values).cpu()
         torch.testing.assert_close(actual, expected, equal_nan=True, rtol=2e-6, atol=0)
     assert actual[all_inf].isnan().all()
-    _assert_graph_kernels(reports, kernels, target, {f"{prefix}_max", f"{prefix}_sum"})
+    _assert_graph_kernels(reports, kernels, target, {rule})
 
 
 @tilelang.testing.requires_ascend
@@ -636,12 +629,12 @@ def test_unsupported_pure_operator_stays_in_torch_between_partitions(target, mon
 def test_fused_vector_chain_keeps_no_gm_intermediate(dtype, target):
     x = torch.randn(7, 65, device="npu", dtype=dtype)
     bias = torch.randn(65, device="npu", dtype=dtype)
-    mod = fx_to_relax(torch.fx.symbolic_trace(_model), [x, bias])
-    fused = make_fusion_candidate(mod)
-    runner = build_runner(fused, GraphConfig(target=target))
+    gm = torch.fx.symbolic_trace(_model)
+    baseline = read(fx_to_relax(gm, [x, bias]))
+    runner = build(gm, [x, bias], GraphConfig(target=target), fused=True)
 
     validate_runner(runner, _model, [x, bias])
-    assert kernel_count(mod) == 3 and runner.kernel_count == 1
+    assert len(baseline.functions) == 3 and runner.kernel_count == 1
     assert_kernel_backends(runner.kernels.values(), target)
     for kernel in runner.kernels.values():
         func = kernel.prim_func
@@ -744,7 +737,7 @@ def test_torch_compile_gemm_tails(m, n, k, dtype, epilogue, target, monkeypatch)
         expected = torch.relu(expected + bias)
     actual = compiled(*(arg.to("npu") for arg in args))
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    _assert_graph_kernels(reports, kernels, target, {"gemm"})
+    _assert_graph_kernels(reports, kernels, target, {"cube_epilogue" if dtype == torch.float16 else "cube"})
 
 
 @tilelang.testing.requires_ascend
@@ -768,7 +761,7 @@ def test_fp32_pairwise_sums_after_warmup(target, monkeypatch):
     a[:, 256::256] = a[:, 257::256] = 2**-17
     b.fill_(1)
     torch.testing.assert_close(compiled(x, a, b), model(x, a, b), rtol=1e-4, atol=1e-4)
-    _assert_graph_kernels(reports, kernels, target, {"middle_axis_sum", "gemm"})
+    _assert_graph_kernels(reports, kernels, target, {"column_reduce", "cube"})
 
 
 @tilelang.testing.requires_ascend
@@ -785,10 +778,8 @@ def test_torch_compile_gemm_singleton_k(dtype, target, monkeypatch):
     b = special.repeat(3)[:19].view(1, 19).to("npu")
     for lhs, rhs in ((torch.ones_like(a), torch.full_like(b, -2)), (a, b)):
         _assert_exact_values(compiled(lhs, rhs).cpu(), torch.mm(lhs, rhs).cpu())
-    _assert_graph_kernels(reports, kernels, target, {"gemm"} if dtype == torch.bfloat16 else set())
-    if dtype == torch.float16:
-        (kernel,) = kernels
-        assert kernel.prim_func.attrs.get("tl.graph_vector_width") is not None
+    _assert_graph_kernels(reports, kernels, target, {"outer_product"})
+    assert reports[0].partitions[0].kernel_count == 1
 
 
 @tilelang.testing.requires_ascend
@@ -838,7 +829,6 @@ def test_torch_compile_bmm(batch, m, k, n, dtype, entry, target, monkeypatch):
     a, b = a.to("npu"), b.to("npu")
     expected = torch.bmm(a, b).cpu()
     assert (expected[:, 0, 0] == 1).all()
-    # Both the baseline and the fused cast can compile a batched GEMM.
     # Count only launches of the selected plan on the second call.
     prepared = len(kernels)
     launches = []
@@ -850,9 +840,10 @@ def test_torch_compile_bmm(batch, m, k, n, dtype, entry, target, monkeypatch):
 
     monkeypatch.setattr(JITKernel, "__call__", capture)
     torch.testing.assert_close(compiled(a, b).cpu(), expected, rtol=0, atol=0)
-    _assert_graph_kernels(reports, kernels, target, {"batched_gemm"})
+    rule = "cube_epilogue" if dtype == torch.float16 else "cube"
+    _assert_graph_kernels(reports, kernels, target, {rule})
     assert len(kernels) == prepared
-    assert launches.count("batched_gemm") == 1
+    assert launches == [rule]
 
 
 @tilelang.testing.requires_ascend
@@ -870,7 +861,7 @@ def test_torch_compile_bmm_singleton_k(batch, dtype, target, monkeypatch):
     b = special.roll(2).repeat(batch * 3)[: batch * 19].view(batch, 1, 19).to("npu")
     for lhs, rhs in ((torch.full_like(a, -0.0), torch.ones_like(b)), (a, b)):
         _assert_exact_values(compiled(lhs, rhs).cpu(), torch.bmm(lhs, rhs).cpu())
-    _assert_graph_kernels(reports, kernels, target, set())
+    _assert_graph_kernels(reports, kernels, target, {"outer_product"})
 
 
 @tilelang.testing.requires_ascend
@@ -885,9 +876,7 @@ def test_fused_cube_vector_graph_has_one_kernel(target):
         torch.randn(64, 64, device="npu", dtype=dtype),
         torch.randn(64, device="npu", dtype=dtype),
     ]
-    mod = fx_to_relax(torch.fx.symbolic_trace(model), inputs)
-    fused = make_fusion_candidate(mod)
-    runner = build_runner(fused, GraphConfig(target=target))
+    runner = build(torch.fx.symbolic_trace(model), inputs, GraphConfig(target=target), fused=True)
     validate_runner(runner, model, inputs)
     assert runner.kernel_count == 1
     assert_kernel_backends(runner.kernels.values(), target)
@@ -986,8 +975,7 @@ def test_torch_compile_scalar_semantics_after_plan_reuse(case, dtype, target):
 @pytest.mark.parametrize("case,dtype", [(case, dtype) for case, dtype in _SCALAR_CASES if case != "mean_dtype"])
 def test_fused_scalar_semantics(case, dtype, target):
     model, first, later = _scalar_case(case, dtype)
-    mod = fx_to_relax(torch.fx.symbolic_trace(model), (first,))
-    runner = build_runner(make_fusion_candidate(mod), GraphConfig(target=target))
+    runner = build(torch.fx.symbolic_trace(model), (first,), GraphConfig(target=target), fused=True)
     assert runner.kernel_count == 1
     with torch.no_grad():
         _assert_exact_values(runner(first), model(first))
@@ -1023,7 +1011,7 @@ def test_ordered_decode_steps_share_mutated_cache(target, monkeypatch):
     torch.npu.synchronize()
     for output, previous in saved:
         torch.testing.assert_close(output, previous)
-    report, = reports
+    (report,) = reports
     assert not report.fallback_reason and report.native_nodes
     assert len(report.partitions) == 3
     assert all(p.compiled and p.kernel_count > 0 and p.compiled_calls == 2 and p.fallback_calls == 0 for p in report.partitions)
@@ -1140,8 +1128,11 @@ def test_linear_nt_single_call(bias):
 
     args = [torch.randn(4, 13), torch.randn(64, 13), torch.randn(64)]
     mod = fx_to_relax(torch.fx.symbolic_trace(linear), args)
-    assert kernel_count(mod) == 1
-    assert "linear_nt" in mod
+    (func,) = read(mod).functions
+    assert func.attrs["tl.graph_schedule"] == ("cube_epilogue" if bias else "cube")
+    # The physical weight is still [N,K]. No transposed temporary is required.
+    assert tuple(map(int, func.buffer_map[func.params[1]].shape)) == (64, 13)
+    assert len(func.params) == (4 if bias else 3)
 
 
 @tilelang.testing.requires_ascend
@@ -1164,11 +1155,14 @@ def test_linear_nt_live_weights(width, bias):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("dtype,with_bias", [
-    (torch.float16, False),
-    (torch.bfloat16, False),
-    (torch.bfloat16, True),
-])
+@pytest.mark.parametrize(
+    "dtype,with_bias",
+    [
+        (torch.float16, False),
+        (torch.bfloat16, False),
+        (torch.bfloat16, True),
+    ],
+)
 def test_linear_rounds_before_float_on_reuse(dtype, with_bias):
     def model(x, weight, bias):
         return torch.nn.functional.linear(x, weight, bias).float()
@@ -1190,11 +1184,9 @@ def test_linear_rounds_before_float_on_reuse(dtype, with_bias):
     (report,) = reports
     (part,) = report.partitions
     assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
-    if not with_bias:
-        prefixes = ("fused_linear_nt_cast",) if part.fusion_decision.accepted else ("linear_nt", "cast")
-        assert part.kernel_count == len(prefixes)
-        for kernel, prefix in zip(part.kernels, prefixes, strict=True):
-            assert kernel.name.startswith(prefix) and "transpose" not in kernel.name
+    assert part.kernel_count == (1 if part.fusion_decision.accepted else 2)
+    assert all("transpose" not in kernel.name for kernel in part.kernels)
+    assert part.kernels[-1].buffer_dtypes[-1] == "float32"
 
 
 @tilelang.testing.requires_ascend
@@ -1221,14 +1213,17 @@ def test_autocast_linear_preserves_rounding_after_warmup(dtype, residual):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("op,dtype", [
-    pytest.param(lambda x: x.sum(1), torch.bfloat16, id="sum"),
-    pytest.param(lambda x: x.softmax(-1), torch.bfloat16, id="softmax"),
-    pytest.param(lambda x: x.exp(), torch.float16, id="exp"),
-    pytest.param(lambda x: x.pow(2), torch.bfloat16, id="pow"),
-    pytest.param(lambda x: x.square(), torch.bfloat16, id="square"),
-    pytest.param(lambda x: x.rsqrt(), torch.float16, id="rsqrt"),
-])
+@pytest.mark.parametrize(
+    "op,dtype",
+    [
+        pytest.param(lambda x: x.sum(1), torch.bfloat16, id="sum"),
+        pytest.param(lambda x: x.softmax(-1), torch.bfloat16, id="softmax"),
+        pytest.param(lambda x: x.exp(), torch.float16, id="exp"),
+        pytest.param(lambda x: x.pow(2), torch.bfloat16, id="pow"),
+        pytest.param(lambda x: x.square(), torch.bfloat16, id="square"),
+        pytest.param(lambda x: x.rsqrt(), torch.float16, id="rsqrt"),
+    ],
+)
 def test_autocast_intermediate_before_view_and_cast(op, dtype):
     def model(x):
         return op(x).view(-1).float()
@@ -1272,26 +1267,33 @@ def test_matching_reduction_dtype_still_compiles(dtype):
 
 
 @tilelang.testing.requires_ascend
-def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
-    import torch_tilelang.fusion as fusion
+def test_profile_retains_other_fusions_after_matrix_fusion_failure(monkeypatch, kernel_count_timer):
+    from torch_tilelang import device
 
-    def reject_full_fusion(mod):
-        raise RuntimeError("unsupported adjacent group")
+    def model(x, weight, bias):
+        projected = torch.nn.functional.linear(x, weight, bias)
+        return projected.relu(), (x + x).relu()
+
+    emit = device.emit
+    rejected = []
+
+    def reject_mixed(group, config):
+        if {v.op for v in group.nodes} == {"mm", "relu"}:
+            rejected.append(group)
+            raise ValueError("unsupported matrix epilogue")
+        return emit(group, config)
 
     torch._dynamo.reset()
-    monkeypatch.setattr(fusion, "group_operations", reject_full_fusion)
+    monkeypatch.setattr(device, "emit", reject_mixed)
     backend, reports = _capture_backend(GraphConfig(target="ascend"))
-    model = torch.nn.Sequential(torch.nn.Linear(13, 64), torch.nn.ReLU()).eval().to("npu")
-    x = torch.randn(4, 13, device="npu")
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    inputs = tuple(torch.randn(shape, device="npu") for shape in ((4, 13), (64, 13), (64,)))
     with torch.inference_mode():
-        torch.testing.assert_close(compiled(x), model(x))
+        torch.testing.assert_close(compiled(*inputs), model(*inputs))
     (part,) = reports[-1].partitions
-    assert part.compiled and not part.fallback_calls
-    decision = part.fusion_decision
-    assert "Linear + ReLU retry" in decision.reason and "unsupported adjacent group" in decision.reason
-    assert decision.candidate_device_ms
-    assert part.kernel_count == (1 if decision.accepted else 2)
+    assert rejected and part.compiled and not part.fallback_calls
+    assert part.fusion_decision.accepted and part.kernel_count == 3
+    assert kernel_count_timer == [(4, 3)]
 
 
 @tilelang.testing.requires_ascend
@@ -1326,8 +1328,8 @@ def test_autocast_native_bmm_preserves_transpose_and_method(entry, left):
         delattr(a, method)
         torch.testing.assert_close(run(a, b), expected)
     assert calls == [1]
-    report, = reports
-    part, = report.partitions
+    (report,) = reports
+    (part,) = report.partitions
     assert part.node_names == ("relu",) and part.compiled_calls == 3 and not part.fallback_calls
 
 
@@ -1379,30 +1381,41 @@ def test_bmm_transposed_rhs_and_view_use_one_kernel(same_input):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("count,cores,kernels", [
-    (2, 32, 1), (3, 8, 1), (4, 32, 1), (7, 2, 4), (8, 32, 1), (9, 3, 3), (9, 32, 1), (33, 32, 2), (33, 56, 1),
-])
+@pytest.mark.parametrize(
+    "count,cores,kernels",
+    [
+        (2, 32, 1),
+        (3, 8, 1),
+        (4, 32, 1),
+        (7, 2, 4),
+        (8, 32, 1),
+        (9, 3, 3),
+        (9, 32, 1),
+        (33, 32, 2),
+        (33, 56, 1),
+    ],
+)
 def test_grouped_bags_live_offsets_and_tables(count, cores, kernels):
     graph = torch.fx.Graph()
-    triples = [tuple(graph.placeholder(f"{name}{i}") for name in ("idx", "table", "off"))
-               for i in range(count)]
-    graph.output(tuple(graph.call_function(torch.nn.functional.embedding_bag, args, {"mode": "sum"})
-                       for args in triples))
+    triples = [tuple(graph.placeholder(f"{name}{i}") for name in ("idx", "table", "off")) for i in range(count)]
+    graph.output(tuple(graph.call_function(torch.nn.functional.embedding_bag, args, {"mode": "sum"}) for args in triples))
     model = torch.fx.GraphModule({}, graph)
     inputs = []
     for i in range(count):
-        inputs.extend([
-            torch.randint(0, 700, (20,), device="npu"),
-            torch.randn(800 + i, 16 + i * 17, device="npu"),
-            torch.arange(4, device="npu") * 5,
-        ])
+        inputs.extend(
+            [
+                torch.randint(0, 700, (20,), device="npu"),
+                torch.randn(800 + i, 16 + i * 17, device="npu"),
+                torch.arange(4, device="npu") * 5,
+            ]
+        )
     mod = fx_to_relax(model, inputs, fuse_bags=True, horizontal_capacity=cores)
-    runner = build_runner(mod, _ScheduleConfig(target="ascend", num_cores=cores))
+    runner = build_runner(mod, GraphConfig(target="ascend"))
     assert runner.kernel_count == kernels
     for step in range(2):
         torch.testing.assert_close(runner(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)
         for i in range(count):
-            idx, table, off = inputs[3 * i:3 * i + 3]
+            idx, table, off = inputs[3 * i : 3 * i + 3]
             table.add_(0.1)
             idx.fill_(i + 1)
             off.copy_(torch.tensor([0, i % 15, i % 15, 15], device="npu"))
@@ -1410,14 +1423,7 @@ def test_grouped_bags_live_offsets_and_tables(count, cores, kernels):
 
 @tilelang.testing.requires_ascend
 def test_indexed_dot_live_repeated_and_negative_indices():
-    import operator
-    from torch_tilelang.fx_ops import bmm_nt
-
-    graph = torch.fx.Graph()
-    x, y, i, j = [graph.placeholder(name) for name in ("lhs", "rhs", "i", "j")]
-    scores = graph.call_function(bmm_nt, (x, y))
-    graph.output(graph.call_function(operator.getitem, (scores, (slice(None), i, j))))
-    gm = torch.fx.GraphModule({}, graph)
+    gm = torch.fx.symbolic_trace(lambda x, y, i, j: torch.bmm(x, y.transpose(1, 2))[:, i, j])
     x = torch.randn(4, 5, 16, device="npu")
     y = torch.randn(4, 5, 16, device="npu")
     i, j = torch.tril_indices(5, 5, offset=-1, device="npu")

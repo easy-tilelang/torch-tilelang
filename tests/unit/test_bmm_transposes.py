@@ -4,14 +4,14 @@ import pytest
 import torch
 
 from tests.unit._helpers import _cpu_backend, _trace
-from torch_tilelang.fx_views import rewrite_bmm_transposes
-from torch_tilelang.fx_ops import bmm_nt, transpose_contiguous
+from torch_tilelang import UnsupportedGraphError, semantics
 
 
 def _rewrite(fn, *args):
-    # Keep Python targets intact. make_fx would normalize them to ATen overloads.
     gm = _trace(fn, *args)
-    rewrite_bmm_transposes(gm, {})
+    before = str(gm.graph)
+    assert any(semantics.partition(gm, args).values())
+    assert str(gm.graph) == before
     return gm
 
 
@@ -43,16 +43,20 @@ def test_transpose_used_as_output_keeps_writes_and_storage(product):
     assert result.data_ptr() == y.data_ptr()
 
 
-@pytest.mark.parametrize("model", [
-    pytest.param(lambda x, y: torch.bmm(input=x, mat2=torch.transpose(input=y, dim0=-1, dim1=1)), id="keyword"),
-    pytest.param(lambda x, y: x.bmm(y.transpose(-2, 2)), id="method"),
-    pytest.param(lambda x, y: torch.ops.aten.bmm.default(
-        mat2=torch.ops.aten.transpose.int(self=y, dim0=1, dim1=2), self=x), id="aten"),
-])
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(lambda x, y: torch.bmm(input=x, mat2=torch.transpose(input=y, dim0=-1, dim1=1)), id="keyword"),
+        pytest.param(lambda x, y: x.bmm(y.transpose(-2, 2)), id="method"),
+        pytest.param(lambda x, y: torch.ops.aten.bmm.default(mat2=torch.ops.aten.transpose.int(self=y, dim0=1, dim1=2), self=x), id="aten"),
+    ],
+)
 def test_adjacent_bmm_rhs_folds_without_copy(model):
     x, y = torch.randn(2, 3, 4), torch.randn(2, 5, 4)
-    gm = _rewrite(model, x, y)
-    assert [n.target for n in gm.graph.nodes if n.op.startswith("call_")] == [bmm_nt]
+    gm = _trace(model, x, y)
+    graph = semantics.trace(gm, (x, y))
+    assert graph.outputs.op == "bmm" and graph.outputs.attrs == (True,)
+    assert graph.outputs.parents == graph.inputs
     torch.testing.assert_close(gm(x, y), model(x, y))
 
 
@@ -62,7 +66,7 @@ def test_default_policy_folds_both_axis_spellings(monkeypatch, dims):
         return torch.bmm(x, y.transpose(*dims))
 
     def compiler(func, _config):
-        assert "bmm_nt" in str(func.attrs["global_symbol"])
+        assert "bmm" in str(func.attrs["global_symbol"])
         return lambda x, y, out: torch.bmm(x, y.transpose(1, 2), out=out)
 
     x, y = torch.randn(2, 3, 16), torch.randn(2, 5, 16)
@@ -70,7 +74,7 @@ def test_default_policy_folds_both_axis_spellings(monkeypatch, dims):
     run = backend(torch.fx.symbolic_trace(model), (x, y))
     for current in (y, y + 1):
         torch.testing.assert_close(run(x, current), model(x, current))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     assert part.kernel_count == 1 and part.compiled_calls == 2
 
 
@@ -88,21 +92,24 @@ def test_default_policy_preserves_shared_rank_three_view(monkeypatch, dims):
     assert any("transpose" in node.target for node in run.graph_report.native_nodes)
 
 
-def test_adjacent_bmm_lhs_can_still_be_materialized():
+def test_adjacent_bmm_lhs_keeps_native_layout():
     def model(x, y):
         return torch.bmm(torch.transpose(x, 1, 2), y)
 
     x, y = torch.randn(2, 4, 3), torch.randn(2, 4, 5)
     gm = _rewrite(model, x, y)
-    assert [n.target for n in gm.graph.nodes if n.op == "call_function"] == [transpose_contiguous, torch.bmm]
+    assert next(iter(semantics.partition(gm, (x, y)).values()))
     torch.testing.assert_close(gm(x, y), model(x, y))
 
 
-@pytest.mark.parametrize("model", [
-    pytest.param(lambda x, y: torch.bmm(torch.transpose(x, 1, 2), y.sin()), id="native-boundary"),
-    pytest.param(lambda x, y: torch.bmm(x, torch.transpose(y, 0, 2)), id="batch-axis"),
-    pytest.param(lambda x, y: torch.matmul(x, torch.transpose(y, 1, 2)), id="native-rank-three-matmul"),
-])
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(lambda x, y: torch.bmm(torch.transpose(x, 1, 2), y.sin()), id="native-boundary"),
+        pytest.param(lambda x, y: torch.bmm(x, torch.transpose(y, 0, 2)), id="batch-axis"),
+        pytest.param(lambda x, y: torch.matmul(x, torch.transpose(y, 1, 2)), id="native-rank-three-matmul"),
+    ],
+)
 def test_unproven_transpose_stays_native(model):
     x, y = torch.randn(3, 3, 3), torch.randn(3, 3, 3)
     gm = _rewrite(model, x, y)
@@ -128,7 +135,10 @@ def test_bmm_rewrite_never_discards_extra_or_duplicate_arguments(extra):
     bmm = next(n for n in gm.graph.nodes if n.target is torch.bmm)
     bmm.kwargs = extra
     original = str(gm.graph)
-    rewrite_bmm_transposes(gm, {})
+    args = torch.randn(2, 3, 4), torch.randn(2, 5, 4)
+    assert all(semantics.partition(gm, args).values())
+    with pytest.raises(UnsupportedGraphError):
+        semantics.trace(gm, args)
     assert str(gm.graph) == original
 
 
@@ -141,7 +151,39 @@ def test_custom_bmm_receiver_cannot_be_replaced_by_torch_bmm():
     x, y = Receiver(), torch.randn(2, 5, 4)
     lhs, rhs, swap, _, _ = gm.graph.nodes
     lhs.meta["val"], rhs.meta["val"], swap.meta["val"] = x, y, y.transpose(1, 2)
-    rewrite_bmm_transposes(gm, {})
+    assert all(semantics.partition(gm, (x, y)).values())
     result = gm(x, y)
     torch.testing.assert_close(result, y.transpose(1, 2), check_stride=True)
     assert result.data_ptr() == y.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "multiply",
+    [
+        lambda a, b: a.transpose(1, 2).bmm(b),
+        lambda a, b: torch.bmm(torch.transpose(a, -1, -2), b),
+        lambda a, b: torch.ops.aten.bmm.default(torch.ops.aten.transpose.int(a, 1, 2), b),
+    ],
+    ids=["method", "functional", "aten"],
+)
+def test_native_bmm_propagates_fresh_output_to_dtype_sensitive_consumer(multiply):
+    gm = torch.fx.symbolic_trace(lambda a, b: torch.nn.functional.gelu(multiply(a, b)))
+    args = torch.randn(2, 4, 3, dtype=torch.bfloat16), torch.randn(2, 4, 5, dtype=torch.bfloat16)
+    transpose, product, activation = semantics.partition(gm, args).values()
+    assert transpose and product and activation is None
+
+
+def test_intervening_write_keeps_native_bmm_outside_compiled_activation(monkeypatch):
+    def fn(a, b):
+        rhs = torch.transpose(b, 1, 2)
+        b.add_(1)
+        return torch.bmm(a, rhs).relu()
+
+    a, b = torch.randn(3, 5, 7), torch.randn(3, 4, 7)
+    reference = b.clone()
+    run = _cpu_backend(monkeypatch)(torch.fx.symbolic_trace(fn), (a, b))
+    for _ in range(2):
+        torch.testing.assert_close(run(a, b), fn(a, reference))
+        torch.testing.assert_close(b, reference)
+    (part,) = run.graph_report.partitions
+    assert part.targets == ("relu",) and part.compiled_calls == 2 and not part.fallback_calls

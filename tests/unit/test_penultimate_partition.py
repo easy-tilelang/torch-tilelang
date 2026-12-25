@@ -19,15 +19,18 @@ def test_penultimate_sum_aliases(monkeypatch):
     assert [tuple(map(int, out.shape.values)) for out in outputs] == [(2, 3, 1, 5), (2, 3, 5)]
 
 
-@pytest.mark.parametrize("model", [
-    lambda x: x.mean(-2),
-    lambda x: x.amax(-2),
-    lambda x: x.softmax(-2),
-    lambda x: x.sum((1, 2)),
-])
+@pytest.mark.parametrize(
+    "model",
+    [
+        lambda x: x.mean(-2),
+        lambda x: x.amax(-2),
+        lambda x: x.softmax(-2),
+        lambda x: x.sum((1, 2)),
+    ],
+)
 def test_penultimate_non_sum_reductions_stay_native(monkeypatch, model):
     x = torch.zeros(2, 3, 4, 5)
     gm = _trace(model, x)
     run = _cpu_backend(monkeypatch)(gm, (x,))
-    node, = run.graph_report.native_nodes
+    (node,) = run.graph_report.native_nodes
     assert not run.graph_report.partitions and "axis" in node.reason

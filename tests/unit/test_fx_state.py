@@ -35,7 +35,7 @@ def test_manual_graph_distinguishes_rebinding_from_inplace_updates(monkeypatch):
     assert not run.graph_report.fallback_reason
     gm.bias = torch.full_like(x, 7.0)
     torch.testing.assert_close(run(x), gm(x))
-    assert "binding" in run.graph_report.fallback_reason
+    assert run.graph_report.partitions[0].compiled_calls == 3
     gm.bias = original
     torch.testing.assert_close(run(x), gm(x))
     assert not run.graph_report.fallback_reason
@@ -73,17 +73,17 @@ def test_normalization_tracks_folded_options(monkeypatch):
     gm, x, run = _prepare(monkeypatch, torch.nn.Sequential(norm))
     norm.eps = 1.5
     torch.testing.assert_close(run(x), gm(x))
-    assert "options changed" in run.graph_report.fallback_reason
+    assert "configuration changed" in run.graph_report.fallback_reason
 
 
 def test_direct_import_requires_standard_module_forward():
     gm = torch.fx.symbolic_trace(torch.nn.Sequential(torch.nn.ReLU()))
     gm.get_submodule("0").forward = lambda x: -x
-    with pytest.raises(UnsupportedGraphError, match="standard ReLU forward"):
+    with pytest.raises(UnsupportedGraphError, match="overridden"):
         fx_to_relax(gm, (torch.ones(2, 3),))
 
 
 def test_direct_import_rejects_running_statistics_updates():
     gm = torch.fx.symbolic_trace(torch.nn.Sequential(torch.nn.BatchNorm2d(3)))
-    with pytest.raises(UnsupportedGraphError, match="running statistics"):
+    with pytest.raises(UnsupportedGraphError, match="unknown"):
         fx_to_relax(gm, (torch.ones(2, 3, 4, 4),))

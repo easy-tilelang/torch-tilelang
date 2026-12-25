@@ -8,23 +8,21 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 import json
 from pathlib import Path
 
 import torch
 
-from torch_tilelang.config import _ScheduleConfig
 from torch_tilelang import GraphConfig, make_backend
-from torch_tilelang.frontend import fx_to_relax
-from torch_tilelang.fusion import make_fusion_candidate, validate_runner
-from torch_tilelang.runtime import build_runner
 from tilelang.profiler import do_bench
 
 if __package__:
+    from .benchmarks.experiments import build, validate_runner
     from .benchmarks import environment, timing, workloads
 else:
+    from benchmarks.experiments import build, validate_runner
     from benchmarks import environment, timing, workloads
 
 
@@ -90,7 +88,11 @@ def benchmark_subgraph(args, device):
             if workload.probe_name not in native_ops:
                 probe, probe_graph = workloads.compile_and_validate(workload, config, probe=True)
                 cases[workload.probe_name]["compiled"] = partial(probe, *workload.probe_inputs)
-            result["local_operator"] = {"name": workload.probe_name, "input_shape": list(workload.probe_inputs[0].shape), "graph": probe_graph}
+            result["local_operator"] = {
+                "name": workload.probe_name,
+                "input_shape": list(workload.probe_inputs[0].shape),
+                "graph": probe_graph,
+            }
         result["timing"] = timing.benchmark_callables(cases, device, args.repeats) if args.bench else None
         return result
 
@@ -110,10 +112,13 @@ def main():
     parser.add_argument("--k", type=int)
     parser.add_argument("--workload", choices=("elementwise", "gemm_epilogue", "ffn", "attention"), default="elementwise")
     parser.add_argument(
-        "--native-softmax-control", action="store_true",
+        "--native-softmax-control",
+        action="store_true",
         help="With attention, compare whole graphs with compiled and Torch-native softmax on the same inputs",
     )
-    parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), help="Defaults to bfloat16 for ffn/attention, otherwise float32")
+    parser.add_argument(
+        "--dtype", choices=("float16", "bfloat16", "float32"), help="Defaults to bfloat16 for ffn/attention, otherwise float32"
+    )
     parser.add_argument("--device", default="npu:0")
     parser.add_argument(
         "--target",
@@ -160,13 +165,12 @@ def main():
             torch.randn(args.k, args.cols, device=device, dtype=dtype),
             torch.randn(args.cols, device=device, dtype=dtype),
         ]
-    mod = fx_to_relax(torch.fx.symbolic_trace(selected_model), inputs)
-    default_config = _ScheduleConfig(target=args.target, tile_size=args.default_tile, compare_native=False)
-    candidate_config = replace(default_config, tile_size=args.candidate_tile)
+    gm = torch.fx.symbolic_trace(selected_model)
+    default_config = GraphConfig(target=args.target)
     variants = {
-        "A_default_unfused": build_runner(mod, default_config),
-        "B_candidate_tile_unfused": build_runner(mod, candidate_config),
-        "C_candidate_tile_fused": build_runner(make_fusion_candidate(mod), candidate_config),
+        "A_default_unfused": build(gm, inputs, default_config, tile=args.default_tile),
+        "B_candidate_tile_unfused": build(gm, inputs, default_config, tile=args.candidate_tile),
+        "C_candidate_tile_fused": build(gm, inputs, default_config, tile=args.candidate_tile, fused=True),
     }
     reports = []
     backend = make_backend(default_config)

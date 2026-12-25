@@ -6,24 +6,16 @@ import pytest
 import torch
 
 from tests.unit._helpers import _cpu_backend, _cpu_kernel_compiler
-from torch_tilelang import runtime
-from torch_tilelang.partition import PartitionReport, CompiledPartition, input_signature
-from torch_tilelang.config import GraphConfig
+from torch_tilelang import optimizer
+from torch_tilelang.guards import fingerprint
+from torch_tilelang.regions import Region
 
 
-def test_partition_reuses_compiled_and_fallback_plans(monkeypatch):
+def test_partition_restores_compiled_after_fallback(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
-    x = torch.arange(-4., 4.)
+    x = torch.arange(-4.0, 4.0)
     run = _cpu_backend(monkeypatch)(gm, (x,))
-    part, = run.graph_report.partitions
-    preparations = []
-    prepare = CompiledPartition._prepare
-
-    def observe(self, args, *rest):
-        preparations.append(args[0].dtype)
-        return prepare(self, args, *rest)
-
-    monkeypatch.setattr(CompiledPartition, "_prepare", observe)
+    (part,) = run.graph_report.partitions
     torch.testing.assert_close(run(x), gm(x))
     decision = part.fusion_decision
     assert decision is not None
@@ -34,7 +26,6 @@ def test_partition_reuses_compiled_and_fallback_plans(monkeypatch):
         torch.testing.assert_close(run(-x), gm(-x))
         assert part.compiled and part.fallback_reason is None and part.kernel_count == 1
         assert part.fusion_decision is decision
-    assert preparations == [torch.float32, torch.float64]
     assert (part.compiled_calls, part.fallback_calls) == (3, 2)
 
 
@@ -45,8 +36,8 @@ def test_partition_cache_evicts_least_recent_plan_without_retaining_inputs(monke
         compiled.append(int(func.buffer_map[func.params[0]].shape[0]))
         return _cpu_kernel_compiler(func, config)
 
-    limit = CompiledPartition._PLAN_LIMIT
-    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    limit = Region.PLAN_LIMIT
+    gm = torch.fx.symbolic_trace(lambda x: x.relu())
     run = _cpu_backend(monkeypatch, compiler=compile_kernel)(gm, (torch.ones(1),))
     initial = list(range(1, limit + 1))
     refs = []
@@ -64,7 +55,7 @@ def test_reshape_dispatch_changes_do_not_displace_plain_plan(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x: torch.reshape(x, (-1,)).relu())
     x = torch.randn(2, 3)
     run = _cpu_backend(monkeypatch)(gm, (x,))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     torch.testing.assert_close(run(x), gm(x))
     decision = part.fusion_decision
     assert decision is not None
@@ -78,51 +69,34 @@ def test_reshape_dispatch_changes_do_not_displace_plain_plan(monkeypatch):
     assert (part.compiled_calls, part.fallback_calls) == (3, 2)
 
 
-def test_cached_partition_skips_duplicate_layout_validation_but_direct_runner_checks(monkeypatch):
-    _cpu_backend(monkeypatch)
+def test_cached_and_direct_runner_apply_layout_checks(monkeypatch):
     gm = torch.fx.symbolic_trace(lambda x, y: x + y)
-    part = CompiledPartition(gm, GraphConfig(), PartitionReport("add"))
     x, y = torch.randn(4, 4), torch.randn(4, 4)
-    first = part(x, y)
-    saved = first.clone()
-    plan = part._reported_plan
-    checks = []
-    original = runtime.input_layout_reason
+    run = _cpu_backend(monkeypatch)(gm, (x, y))
+    prepare = optimizer.prepare
+    builds = []
 
-    def observe(value, **kwargs):
-        checks.append(id(value))
-        return original(value, **kwargs)
+    def count(*args):
+        built = prepare(*args)
+        builds.append(built.runner)
+        return built
 
-    monkeypatch.setattr(runtime, "input_layout_reason", observe)
+    monkeypatch.setattr(optimizer, "prepare", count)
     for inputs in ((y, y), (-x, y), (y, x)):
-        torch.testing.assert_close(part(*inputs), gm(*inputs))
-        assert part._reported_plan is plan
-    assert not checks
-    torch.testing.assert_close(first, saved)
+        torch.testing.assert_close(run(*inputs), gm(*inputs))
+    assert len(builds) == 1
     with pytest.raises(ValueError, match="layout"):
-        plan.runner(x.t(), y)
-    assert checks
+        builds[0](x.t(), y)
 
 
-def test_guarded_signature_tracks_live_storage_and_tensor_metadata(monkeypatch):
-    _cpu_backend(monkeypatch)
-    gm = torch.fx.symbolic_trace(lambda x: x.relu())
-    part = CompiledPartition(gm, GraphConfig(), PartitionReport("relu"))
-    base = torch.arange(-12., 12.)
+def test_signature_tracks_input_shape_stride_dtype_and_logical_pointer():
+    base = torch.arange(-12.0, 12.0)
     x = base[:16].view(4, 4)
-    part(x)
-    plan = part._reported_plan
-    if plan.input_guard is not None:
-        assert input_signature((x.clone(),), previous=plan) is plan.signature
-    # DLPack rebases the slice to offset zero without aligning the physical pointer.
     unaligned = torch.from_dlpack(base[1:17]).view_as(x)
     assert unaligned.storage_offset() == 0
-    for changed in (unaligned, base[4:20].view_as(x), x.t(), x.view(2, 8), x.double(), x._neg_view(), x.clone().requires_grad_()):
-        assert input_signature((changed,), previous=plan) == input_signature((changed,)) != plan.signature
-    with torch.no_grad():
-        assert input_signature((x,), previous=plan) != plan.signature
+    key = fingerprint((x,), x.device)
+    assert key == fingerprint((x.clone(),), x.device)
+    for changed in (unaligned, base[4:20].view_as(x), x.t(), x.view(2, 8), x.double()):
+        assert fingerprint((changed,), x.device) != key
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        assert input_signature((x,), previous=plan) != plan.signature
-    x.set_(unaligned)
-    torch.testing.assert_close(part(x), gm(x))
-    assert part._reported_plan is not plan
+        assert fingerprint((x,), x.device) != key

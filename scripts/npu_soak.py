@@ -18,8 +18,8 @@ import traceback
 import torch
 
 from torch_tilelang import GraphConfig, make_backend
-from torch_tilelang.fusion import _assert_outputs_close
-from torch_tilelang.compat.tilelang import resolve_graph_context, resolved_config
+from torch_tilelang.selection import validate
+from torch_tilelang.compat.tilelang import resolve_graph_context
 
 if __package__:
     from .verify_npu import validate_partitions
@@ -47,6 +47,7 @@ def gemm(x, weight, bias):
 def make_cases(device, config):
     cases = []
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
+
         def rand(*shape):
             return torch.randn(*shape, device=device, dtype=dtype) * 0.125
 
@@ -65,12 +66,18 @@ def make_cases(device, config):
                 reports.append(runner.graph_report)
                 return runner
 
-            cases.append({
-                "name": f"{model.__name__}_{dtype}", "model": model, "inputs": inputs,
-                "compiled": torch.compile(model, backend=capture, fullgraph=True, dynamic=False),
-                "reports": reports, "previous": None, "calls": 0,
-                "reduction": model is not elementwise,
-            })
+            cases.append(
+                {
+                    "name": f"{model.__name__}_{dtype}",
+                    "model": model,
+                    "inputs": inputs,
+                    "compiled": torch.compile(model, backend=capture, fullgraph=True, dynamic=False),
+                    "reports": reports,
+                    "previous": None,
+                    "calls": 0,
+                    "reduction": model is not elementwise,
+                }
+            )
     return cases
 
 
@@ -98,7 +105,7 @@ def exercise(case, stream, step):
         update_input(case, step)
         expected = case["model"](*case["inputs"])
         actual = case["compiled"](*case["inputs"])
-        _assert_outputs_close(actual, expected, reduction=case["reduction"])
+        validate(actual, expected, ())
         if case["previous"] is not None:
             old, snapshot = case["previous"]
             torch.testing.assert_close(old, snapshot, rtol=0, atol=0, equal_nan=True)
@@ -111,7 +118,8 @@ def memory_sample(start, calls):
     gc.collect()
     torch.npu.synchronize()
     return {
-        "elapsed_seconds": time.monotonic() - start, "calls": calls,
+        "elapsed_seconds": time.monotonic() - start,
+        "calls": calls,
         "allocated_bytes": torch.npu.memory_allocated(),
         "reserved_bytes": torch.npu.memory_reserved(),
     }
@@ -134,7 +142,6 @@ def run(args, result):
 
     config = GraphConfig(target=args.target, compare_native=False)
     context = resolve_graph_context(config)
-    config = resolved_config(config, context)
     result.update(target=config.target, target_backend=context.module.name)
     device = torch.device("npu:0")
     torch.npu.set_device(device)

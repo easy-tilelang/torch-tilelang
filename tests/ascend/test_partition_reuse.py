@@ -14,7 +14,7 @@ from torch_tilelang.errors import MeasurementUnavailableError
 
 
 @tilelang.testing.requires_ascend
-def test_partitions_share_one_monitor_across_native_work(monkeypatch):
+def test_partitions_share_one_monitor_when_flush_delivers_records(monkeypatch):
     mspti = pytest.importorskip("mspti")
     x = torch.randn(64, 256, device="npu")
     bias = torch.randn(256, device="npu")
@@ -25,25 +25,33 @@ def test_partitions_share_one_monitor_across_native_work(monkeypatch):
     parts = run.graph_report.partitions
     assert len(parts) == 2
     events = []
-    monitor = profiler._monitor
+    delivered_on_stop = []
+    monitor = mspti.KernelMonitor
 
     def tracked_monitor():
-        instance, result = monitor()
+        instance = monitor()
         stop = instance.stop
 
         def tracked_stop():
             events.append("stop")
-            return stop()
+            records = profiler._local.trace.records
+            before = len(records)
+            status = stop()
+            delivered_on_stop.append(len(records) - before)
+            return status
 
         events.append("create")
         instance.stop = tracked_stop
-        return instance, result
+        return instance
 
-    monkeypatch.setattr(profiler, "_monitor", tracked_monitor)
+    monkeypatch.setattr(mspti, "KernelMonitor", tracked_monitor)
     for value in (x, -x):
         torch.testing.assert_close(run(value, bias), gm(value, bias))
         assert all(p.fusion_decision.candidate_device_ms for p in parts)
-        assert events == ["create", "stop"]
+        # A successful flush can leave every record in a device buffer.
+        # A second subscription is necessary only when stop delivered data.
+        sessions = 2 if delivered_on_stop[0] else 1
+        assert events == ["create", "stop"] * sessions
         assert not profiler.profiling_active()
 
 
@@ -76,9 +84,9 @@ def _external_kernel_names():
 def test_external_monitor_defers_selection_until_first_free_call():
     import ctypes
 
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     with _external_kernel_names() as names:
         lib = ctypes.CDLL("libmspti.so")
         if not hasattr(lib, "msptiIsTracingSessionRunning") and not hasattr(lib, "msptiActivityIsEnabled"):
@@ -101,7 +109,7 @@ def test_external_monitor_defers_selection_until_first_free_call():
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("shared", [False, True], ids=["separate-stream", "shared-stream"])
 def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, shared):
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     if profiler._current_mspti_stream() is None:
         pytest.skip("Cannot identify the current hardware stream")
     with _external_kernel_names() as native:
@@ -111,24 +119,28 @@ def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, 
 
     caller = torch.npu.current_stream()
     other = caller if shared else torch.npu.Stream()
-    measure = profiler._measure_mspti
+    window = profiler._Trace.window
+    measure = profiler._capture
     sequences = []
 
-    def measure_with_noise(run, *args):
+    def window_with_noise(self, run, device, expected=0):
         def submit():
-            # Enqueue unrelated work inside the capture without racing a worker thread.
+            # Inject unrelated work in the capture without racing a worker.
             with torch.npu.stream(other):
                 x.cos()
             run()
 
-        capture = measure(submit, *args)
+        return window(self, submit, device, expected)
+
+    def observed(*args):
+        capture = measure(*args)
         sequences.append((torch.npu.current_stream(), capture.names[-1]))
         return capture
 
-    monkeypatch.setattr(profiler, "_measure_mspti", measure_with_noise)
-    monkeypatch.setattr(profiler, "_measure_trace", lambda *args: pytest.fail("unexpected trace fallback"))
+    monkeypatch.setattr(profiler._Trace, "window", window_with_noise)
+    monkeypatch.setattr(profiler, "_capture", observed)
     run = make_backend(GraphConfig(compare_native=True))(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     torch.testing.assert_close(run(x), expected)
     assert torch.npu.current_stream() == caller
     assert sequences and all((stream != caller) == shared and names == tuple(native) for stream, names in sequences)
@@ -141,7 +153,7 @@ def test_native_selection_isolates_unrelated_work_and_stays_cached(monkeypatch, 
 
 @tilelang.testing.requires_ascend
 def test_native_copy_without_compute_kernels_keeps_validated_plan():
-    x = torch.arange(1024., device="npu").reshape(1024, 1)
+    x = torch.arange(1024.0, device="npu").reshape(1024, 1)
     gm = torch.fx.symbolic_trace(lambda x: torch.cat([x], 0))
     # Confirm that capture works and this runtime implements the copy without compute.
     with _external_kernel_names() as control:
@@ -152,7 +164,7 @@ def test_native_copy_without_compute_kernels_keeps_validated_plan():
         pytest.skip("Requires a working monitor and a copy-only native implementation")
 
     run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     torch.testing.assert_close(run(x), expected, check_stride=True)
     decision = part.backend_decision
     assert "no native compute kernels to compare" in decision.reason
@@ -170,13 +182,13 @@ def test_alternating_slice_alignments_reuse_two_measured_plans(target):
     backend, reports = _capture_backend(GraphConfig(target=target, compare_native=True))
 
     compiled = torch.compile(lambda x: x.relu(), backend=backend, fullgraph=True, dynamic=False)
-    source = torch.arange(-68., 68., device="npu")
+    source = torch.arange(-68.0, 68.0, device="npu")
     decisions = {}
     for offset in (4, 1, 8, 5, 4, 1):
-        x = source[offset:offset + 128]
+        x = source[offset : offset + 128]
         torch.testing.assert_close(compiled(x), x.relu(), check_stride=True)
-        report, = reports
-        part, = report.partitions
+        (report,) = reports
+        (part,) = report.partitions
         assert not part.fallback_calls and part.backend_decision is not None
         assert decisions.setdefault(offset % 4, part.backend_decision) is part.backend_decision
         assert part.compiled == (part.execution_backend != "torch")
@@ -208,13 +220,12 @@ def test_cached_lookup_uses_live_device_indices_without_host_readback(target):
     ids = torch.tensor([0, 1, 2, 3], device="npu")
     offsets = torch.tensor([0, 2], device="npu")
     rows = torch.tensor([0, 1], device="npu")
-    args = (torch.randn(4, 16, device="npu"), ids, offsets, torch.randn(2, 3, 4, device="npu"),
-            rows, torch.tensor([0, 3], device="npu"))
+    args = (torch.randn(4, 16, device="npu"), ids, offsets, torch.randn(2, 3, 4, device="npu"), rows, torch.tensor([0, 3], device="npu"))
     torch.testing.assert_close(compiled(*args), lookup(*args))
     ids[0], offsets[1], rows[0] = 3, 0, -1
     torch.testing.assert_close(_run_cached_lookup(compiled, *args), lookup(*args))
-    report, = reports
-    part, = report.partitions
+    (report,) = reports
+    (part,) = report.partitions
     assert not report.native_nodes and part.compiled_calls == 2 and not part.fallback_calls
 
 
@@ -250,8 +261,8 @@ def test_cached_lookup_preserves_rounding_of_computed_indices(target, role):
 
     x = warm.npu()
     torch.testing.assert_close(compiled(x, table, other), lookup(x, table, other), rtol=0, atol=0)
-    part, = reports[0].partitions
-    consumer, = part.targets
+    (part,) = reports[0].partitions
+    (consumer,) = part.targets
     assert consumer.endswith(".paired_index" if role == "paired" else ".embedding_bag")
     first = part.fusion_decision
     x.copy_(near)
@@ -269,7 +280,7 @@ def test_gather_plan_compares_native_and_reuses_live_indices(switch):
     i = torch.tensor([0, 1], device="npu")
     run = make_backend(GraphConfig(compare_native=True))(gm, (x, i))
     torch.testing.assert_close(run(x, i), gm(x, i))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     first = part.backend_decision
     assert first is not None
     if switch:
@@ -296,10 +307,10 @@ def test_unmeasured_plan_recovers_and_then_stays_cached(monkeypatch, switch):
         return capture(plans, args, *rest, **kwargs)
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", busy_once)
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
     run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
-    part, = run.graph_report.partitions
+    (part,) = run.graph_report.partitions
     torch.testing.assert_close(run(x), x.relu())
     assert not part.backend_decision.candidate_device_ms
     if switch:
@@ -319,7 +330,7 @@ def test_persistent_capture_failure_is_rate_limited(monkeypatch):
         raise MeasurementUnavailableError("another profiler is active")
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", busy)
-    x = torch.arange(-4., 4., device="npu")
+    x = torch.arange(-4.0, 4.0, device="npu")
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
     run = make_backend(GraphConfig(compare_native=True))(gm, (x,))
     for step in range(1, 10):

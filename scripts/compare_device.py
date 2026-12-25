@@ -91,36 +91,65 @@ def prepare(package, model, batches):
     for inputs in batches:
         tol = 0.02 if inputs[0].dtype == torch.bfloat16 else 1e-4
         torch.testing.assert_close(compiled(*inputs), model(*inputs), rtol=tol, atol=tol, check_stride=True)
-    report, = reports
-    part, = report.partitions
-    if (report.native_nodes or report.fallback_reason or part.fallback_calls or part.compiled_calls != len(batches)
-            or not part.compiled or not part.kernel_count or len(part.kernels) != part.kernel_count):
+    (report,) = reports
+    (part,) = report.partitions
+    if (
+        report.native_nodes
+        or report.fallback_reason
+        or part.fallback_calls
+        or part.compiled_calls != len(batches)
+        or not part.compiled
+        or not part.kernel_count
+        or len(part.kernels) != part.kernel_count
+    ):
         raise RuntimeError(f"Expected complete compiled coverage: {report}")
     compiled.kernel_count = part.kernel_count
     return compiled, part
 
 
-def compare(packages, model, batches, rounds, *, verify_tasks=False):
-    torch._dynamo.reset()
+def _verify_launches(cases):
+    """Export once per target. Verify all repetitions before publishing any row."""
+
+    def replay():
+        for runners, inputs, _ in cases:
+            for run in runners:
+                run(*inputs)
+
+    observed = profile_device(replay, calls=3)["names_in_launch_order"]
+    expected = [list(row["baseline"]["launches"] + row["current"]["launches"]) for _, _, row in cases]
+    if observed != [name for sequence in expected for name in sequence]:
+        raise RuntimeError(f"Unexpected device tasks in the paired execution: {observed}")
+    for (_, _, row), sequence in zip(cases, expected, strict=True):
+        row["verified_tasks"] = sequence
+
+
+def compare(packages, model, batches, rounds, *, verify_tasks=False, audit=None):
+    if audit is None:
+        torch._dynamo.reset()
     runners, parts = zip(*(prepare(package, model, batches) for package in packages))
     inputs = batches[0]
     capture = profiler.capture_kernel_plans(runners, inputs, inputs[0].device, rounds, raw=True)
     result = {"shapes": [list(arg.shape) for arg in inputs], "dtypes": [str(arg.dtype) for arg in inputs]}
-    for key, part, names, samples in zip(("baseline", "current"), parts, capture.names, capture.samples, strict=True):
+    for key, part, names, samples, calls in zip(("baseline", "current"), parts, capture.names, capture.samples, capture.calls, strict=True):
         if names != tuple(kernel.name for kernel in part.kernels):
             raise RuntimeError(f"Measured launches differ from {key} plan: {names}")
-        result[key] = dict(target=part.target_backend, launches=names, median_us=1000 * median(samples),
-                           samples_us=[1000 * t for t in samples], decision=part.fusion_decision.reason)
+        result[key] = dict(
+            target=part.target_backend,
+            launches=names,
+            median_us=1000 * median(samples),
+            samples_us=[1000 * t for t in samples],
+            calls_us=[[1000 * t for t in row] for row in calls],
+            decision=part.fusion_decision.reason,
+        )
     if parts[0].target_backend != parts[1].target_backend:
         raise RuntimeError("Different compilation targets")
     result["paired_change_pct"] = 100 * median(b / a - 1 for a, b in zip(*capture.samples, strict=True))
-    if verify_tasks:
-        # Profile separately so any tracing overhead stays out of the paired samples.
-        profile = profile_device(lambda: tuple(run(*inputs) for run in runners), calls=3)
-        tasks = profile["names_in_launch_order"]
-        if tasks != [name for names in capture.names for name in names]:
-            raise RuntimeError(f"Unexpected device tasks in the paired execution: {tasks}")
-        result["verified_tasks"] = tasks
+    reference, candidate = ([median(row) for row in plan] for plan in capture.calls)
+    result["paired_call_median_change_pct"] = 100 * median(b / a - 1 for a, b in zip(reference, candidate, strict=True))
+    if audit is not None:
+        audit.append((runners, inputs, result))
+    elif verify_tasks:
+        _verify_launches([(runners, inputs, result)])
     return result
 
 
@@ -138,13 +167,27 @@ def main():
     packages = (load_baseline(args.baseline_src), torch_tilelang)
     device = torch.device("npu:0")
     torch.npu.set_device(device)
-    result = dict(environment.benchmark_metadata(), baseline_sha256=environment.source_hash(args.baseline_src),
-                  device=torch.npu.get_device_name(device), seed=args.seed, warmups=profiler.WARMUP_CALLS,
-                  calls_per_round=profiler.CALLS_PER_ROUND, rounds=args.rounds, cases={})
+    result = dict(
+        environment.benchmark_metadata(),
+        baseline_sha256=environment.source_hash(args.baseline_src),
+        device=torch.npu.get_device_name(device),
+        seed=args.seed,
+        warmups=profiler.WARMUP_CALLS,
+        calls_per_round=profiler.CALLS_PER_ROUND,
+        rounds=args.rounds,
+        cases={},
+    )
+    # Resetting Dynamo between capture and export would invalidate the plans.
+    torch._dynamo.reset()
+    audit = [] if args.verify_tasks else None
     for name, model, batches in cases(device, args.seed):
-        row = result["cases"][name] = compare(packages, model, batches, args.rounds, verify_tasks=args.verify_tasks)
-        print(f"{name}: {row['baseline']['median_us']:.3f} -> {row['current']['median_us']:.3f} us "
-              f"({row['paired_change_pct']:+.2f}%)", flush=True)
+        row = result["cases"][name] = compare(packages, model, batches, args.rounds, audit=audit)
+        print(
+            f"{name}: {row['baseline']['median_us']:.3f} -> {row['current']['median_us']:.3f} us ({row['paired_change_pct']:+.2f}%)",
+            flush=True,
+        )
+    if audit:
+        _verify_launches(audit)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
 
