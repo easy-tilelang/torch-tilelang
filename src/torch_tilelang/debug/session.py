@@ -172,6 +172,20 @@ class _Trace:
         label = strategy if previous == "baseline" else previous + " + " + strategy
         self.lineage[after["main"]] = (main, groups, origins, label)
 
+    def regrouped(self, before, after, absorbed, strategy):
+        """Transfer FX origins to surviving bindings of a direct call-site rewrite."""
+        main, groups, origins, previous = self.lineage[before["main"]]
+        sources, _ = launch_sources(main, before["main"], groups, origins)
+        updated = dict(origins)
+        for block in before["main"].body.blocks:
+            for binding in block.bindings:
+                if binding.value in sources:
+                    vid = binding.var.vid
+                    calls = (binding.value, *absorbed.get(vid, ()))
+                    updated[vid] = [node for call in calls for node in sources[call]]
+        label = strategy if previous == "baseline" else previous + " + " + strategy
+        self.lineage[after["main"]] = (after["main"], {}, updated, label)
+
     def launch(self, runner, expr):
         self.calls.setdefault(runner, []).append(expr)
 

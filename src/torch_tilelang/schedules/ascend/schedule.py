@@ -31,8 +31,10 @@ def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None) ->
         from .embedding_bag import try_schedule_grouped_bags
         from .getitem import try_schedule_indexed_dot
         from .normalization import try_schedule_normalization
+        from .producer_concat import MARKER, try_schedule_producer_concat
 
         rewrites = {
+            MARKER: try_schedule_producer_concat,
             "tl.bag_group": try_schedule_grouped_bags,
             "tl.indexed_dot": try_schedule_indexed_dot,
             NORMALIZATION: try_schedule_normalization,

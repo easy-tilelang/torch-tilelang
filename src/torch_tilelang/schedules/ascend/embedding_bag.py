@@ -15,30 +15,23 @@ variable-length reduction before rebuilding it as a serial loop.
 
 from __future__ import annotations
 
-import math
-
 from tvm import tirx
 
 from ...config import _ScheduleConfig
 from ...ops.embedding_bag import bag_end, match_embedding_bag, match_grouped_bags
 from .elementwise import make_grouped_simt_kernel, make_tiled_simt_kernel
+from .producer import SimtTask
 
 
 def try_schedule_embedding_bag(func: tirx.PrimFunc, config=None):
     """Schedule a canonical single-table sum, with or without a final offset."""
-    buffers = match_embedding_bag(func)
-    if buffers is None:
-        return None
-    indices, offsets, weight, output = buffers
-    batch, dim = map(int, output.shape)
-
-    def emit(linear):
-        return _bag_body(indices, offsets, weight, output, linear // dim, linear % dim)
-
-    scheduled = make_tiled_simt_kernel(func, config, batch * dim, emit, prefix="eb")
-
     from .operators import _finish
 
+    tasks = embedding_bag_tasks(func, config, (1,), grouped=False)
+    if tasks is None:
+        return None
+    task, = tasks
+    scheduled = make_tiled_simt_kernel(func, config, task.size, task.emit, prefix="eb")
     return _finish(scheduled, func, "embedding_bag")
 
 
@@ -63,7 +56,7 @@ def _bag_body(indices, offsets, weight, output, row, column, lanes=1):
     else:
         # Load one index per bag step. Only the contiguous transfers are
         # vectorized, keeping the original order and dtype of each reduction.
-        index = tirx.decl_buffer((1,), indices.dtype, name="eb_index", scope="local")
+        index = tirx.Var("eb_index", indices.dtype)
         values = tirx.decl_buffer((lanes,), weight.dtype, name="eb_values", scope="local")
 
         def loop(body, kind=tirx.ForKind.SERIAL):
@@ -72,12 +65,12 @@ def _bag_body(indices, offsets, weight, output, row, column, lanes=1):
 
         init = loop(lambda j: tirx.BufferStore(acc, zero, [j]))
         update = tirx.SeqStmt([
-            tirx.BufferStore(index, source_row, [0]),
-            loop(lambda j: tirx.BufferStore(values, weight[index[0], column + j], [j]), tirx.ForKind.VECTORIZED),
+            tirx.Bind(index, source_row),
+            loop(lambda j: tirx.BufferStore(values, weight[index, column + j], [j]), tirx.ForKind.VECTORIZED),
             loop(lambda j: tirx.BufferStore(acc, acc[j] + values[j].astype(acc.dtype), [j])),
         ])
         store = loop(lambda j: tirx.BufferStore(output, acc[j].astype(output.dtype), [row, column + j]), tirx.ForKind.VECTORIZED)
-        allocations = [acc, index, values]
+        allocations = [acc, values]
     accumulate = tirx.For(bag, 0, length, tirx.ForKind.SERIAL, update)
     return tirx.SeqStmt([init, accumulate, store]), allocations
 
@@ -93,24 +86,41 @@ def bag_vector_width(func, requested):
     return max(_lanes(func.buffer_map[p], requested) for p in func.params[-count:])
 
 
+def _bag_task(inputs, output, lanes):
+    chunks = int(output.shape[1]) // lanes
+
+    def emit(linear):
+        return _bag_body(*inputs, output, linear // chunks, (linear % chunks) * lanes, lanes)
+
+    return SimtTask(int(output.shape[0]) * chunks, lanes, emit, variable_work=True)
+
+
+def embedding_bag_tasks(func, config, widths=None, *, grouped):
+    """Make one task per table, preserving per-row and destination alignment."""
+    buffers = match_grouped_bags(func) if grouped else match_embedding_bag(func)
+    if buffers is None:
+        return None
+    count = int(func.attrs["tl.bag_group"]) if grouped else 1
+    if widths is None:
+        widths = (4,) * count
+    if len(widths) != count:
+        return None
+    inputs, outputs = buffers[:-count], buffers[-count:]
+    requested = getattr(config, "vector_width", _ScheduleConfig.vector_width)
+    if grouped:
+        requested = int(func.attrs.get("tl.horizontal_vector_width", requested))
+    return tuple(
+        _bag_task(inputs[3 * i:3 * i + 3], output, min(_lanes(output, requested), widths[i]))
+        for i, output in enumerate(outputs)
+    )
+
+
 def try_schedule_grouped_bags(func, config):
     """Schedule one input triple and one output per table in a single launch."""
     from .operators import _finish
 
-    buffers = match_grouped_bags(func)
-    if buffers is None:
+    tasks = embedding_bag_tasks(func, config, grouped=True)
+    if tasks is None:
         return None
-    count = int(func.attrs["tl.bag_group"])
-    inputs, outputs = buffers[:-count], buffers[-count:]
-    requested = getattr(config, "vector_width", _ScheduleConfig.vector_width)
-    widths = [_lanes(b, requested) for b in outputs]
-    sizes = [math.prod(map(int, b.shape)) // lanes for b, lanes in zip(outputs, widths)]
-
-    def emit(i, linear):
-        indices, offsets, weight = inputs[3 * i:3 * i + 3]
-        output, lanes = outputs[i], widths[i]
-        chunks = int(output.shape[1]) // lanes
-        return _bag_body(indices, offsets, weight, output, linear // chunks, (linear % chunks) * lanes, lanes)
-
-    scheduled = make_grouped_simt_kernel(func, config, sizes, emit)
+    scheduled = make_grouped_simt_kernel(func, config, [t.size for t in tasks], lambda i, linear: tasks[i].emit(linear))
     return _finish(scheduled, func, "grouped_embedding_bag")

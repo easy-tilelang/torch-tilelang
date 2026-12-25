@@ -174,7 +174,7 @@ print(mod["main"].script())
 <details>
 <summary>其他算子如何选择调度？</summary>
 
-- 含分组求和、索引点积或交替归一化标记的函数只匹配对应的专用实现。调度器会核对计算、索引和缓冲区布局，标记冲突或不匹配时报错。
+- 含分组求和、索引点积、交替归一化或计算与拼接融合标记的函数只匹配对应的专用实现。调度器会核对计算、索引和缓冲区布局，标记冲突或不匹配时报错。
 - 普通函数先尝试逐元素调度。带切片对齐或转置读取约束的函数必须在这里匹配。其他函数可以继续尝试拼接、索引、重排、[专用 Softmax](operators.md#reductions)、归约、矩阵乘及归约前后处理。
 - [拼接](operators.md#concat-schedule)和分组求和共用分组内核的生成逻辑。拼接按各段的长度和复制宽度估算工作量，可让大段和小段共享计算核。分组求和沿用按表分配计算核的策略。
 - [归约与矩阵乘](../src/torch_tilelang/schedules/ascend/operators.py)按形状选择并行方式。例如矩阵乘通常使用 Cube 分块，部分单列 FP32 输出可以直接计算行点积。Cube 尾块依赖 TileLang 的 `AscendInsertOOBPadding`，物理行跨度须能用有符号 32 位字节数表示。[跨度边界测试](../tests/unit/test_gemm_dma.py)
@@ -234,12 +234,17 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 | 通用融合 | 基线有至少两个内核时尝试。没有形成融合组就跳过重复构建。整分区融合编译失败时还可尝试局部的线性投影与 ReLU 融合。 |
 | 调度替换 | 比较同一张图的分块方案。两个可调内核可以分别或同时替换，更多内核先短采样提出混合方案。每张图最多增加三个调度候选，再对完整分区校验和计时。 |
 | FX 改写 | [REWRITES](../src/torch_tilelang/candidates.py) 登记匹配条件、导入选项和标记。多条规则命中时先评估组合，未成功再逐项比较。 |
+| 计算与拼接融合 | 在前面选出的 Relax 图上识别仍然独立的拼接，把符合条件的 SIMT 计算和旁路复制放入同一内核。整张分区只增加一个比较方案。 |
 
 当前的 FX 改写包括三类。
 
 - **分组求和**把输入已就绪的多个独立 FP32 求和型 EmbeddingBag 放到同一个内核。要求 `include_last_offset=False`，各表可以有不同的宽度、索引和偏移。遇到依赖或不兼容的调用结束当前组，按原顺序返回结果。[水平分组](../src/torch_tilelang/horizontal.py)
 - **索引点积**对 `torch.bmm(x, y.transpose(1, 2))[:, i, j]` 直接计算指定位置的点积。要求连续右操作数的转置只供紧随其后的矩阵乘读取，FP32 乘积只用于这次索引。收缩维度须为 2 至 32，两个索引向量等长，长度不超过每批输出矩阵的元素数。[转置折叠](../src/torch_tilelang/fx_views.py) · [索引改写](../src/torch_tilelang/frontend.py)
 - **交替归一化**沿最后两轴交替计算 `x = x / (x.sum(dim, keepdim=True) + eps)`。通过 `torch.compile` 进入分区时，输入至少三维。要求紧凑 FP32 输入，末两维各为 2 至 8 且乘积不超过 32。每组 2 至 64 步，使用相同的正标量 `eps`，其值在 FP32 正规数范围内，中间值没有其他消费者。[归约支持范围](../src/torch_tilelang/capabilities/reduction.py) · [匹配约束](../src/torch_tilelang/ops/normalization.py)
+
+[计算与拼接融合](operators.md#producer-concat)按调用实例追踪输出槽位，在编译候选内核之前检查推迟计算对临时张量峰值的影响。组合 PrimFunc 保留原计算块、归约和逻辑拼接。不同调用可能使用同名参数，组合时为各输入位置分配唯一名称，并同步更新读取表达式和读取范围，保持[参数绑定顺序](../tests/unit/test_concat_abi.py)。调度时重新验证各段的来源与位置，再将最终写入映射到同一个输出。
+
+没有可消除的调用时跳过。未改写的调用沿用已选内核，新内核交给同一编译池并行编译。候选须先通过分区校验，再按图结构改写的收益门槛与先前选中的方案比较。分区的 `fusion_decision.reason` 会记录因峰值限制跳过的调用数，以及候选的编译失败、校验失败、计时不可用或性能比较结果。先前获选的方案仍胜出时保留其计时样本。
 
 </details>
 

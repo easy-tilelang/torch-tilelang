@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import logging
+from statistics import median
 
 from torch import fx
 from tvm import relax
@@ -175,4 +176,56 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
     if attempts:
         decision = selected.fusion_decision
         selected.fusion_decision = replace(decision, reason=", ".join([decision.reason, *attempts]))
+    return selected
+
+
+def profile_concat(selected, args, *, reference, pool):
+    """Test one direct-write plan without reselecting unaffected kernels."""
+    from .concat_fusion import make_concat_candidate
+    from .runtime import TorchGraphRunner
+
+    previous = selected.runner
+    if not isinstance(previous, TorchGraphRunner) or previous.kernel_count < 2:
+        return selected
+
+    prior = selected.fusion_decision
+    notes = []
+    try:
+        mod = make_concat_candidate(previous.mod, previous.config, notes=notes)
+        if mod is None:
+            if notes:
+                selected.fusion_decision = replace(prior, reason=", ".join([prior.reason, *notes]))
+                record("event", "rewrite", rules=["producer_concat"], decision=selected.fusion_decision)
+            return selected
+        with pool.batch():
+            candidate = TorchGraphRunner(mod, previous.config, pool=pool, reuse=previous)
+    except Exception as error:
+        logger.debug("Producer + concat candidate compilation failed", exc_info=True)
+        detail = f"{type(error).__name__}: {error}"
+        record("event", "rewrite", rules=["producer_concat"], error=detail)
+        reason = ", ".join([prior.reason, *notes, f"producer_concat compilation failed: {detail}"])
+        selected.fusion_decision = replace(prior, reason=reason)
+        return selected
+
+    result = select_fusion(previous, candidate, args, reference=reference)
+    selected.measurement_pending |= result.measurement_pending
+    decision = result.fusion_decision
+    record("event", "rewrite", rules=["producer_concat"], applied=["producer_concat"], decision=decision)
+    if decision.accepted:
+        selected.runner = result.runner
+        history = [prior.reason] if prior.accepted else []
+        reason = ", ".join([f"producer_concat: {decision.reason}", *notes, *history])
+        selected.fusion_decision = replace(decision, reason=reason)
+        return selected
+
+    reason = ", ".join([prior.reason, *notes, f"producer_concat rejected: {decision.reason}"])
+    # Keep the earlier comparison's samples and speedup together. If there
+    # was no measured comparison, expose this trial's samples directly.
+    if prior.accepted or prior.baseline_device_ms:
+        if decision.candidate_device_ms:
+            base = median(decision.baseline_device_ms) * 1000
+            trial = median(decision.candidate_device_ms) * 1000
+            reason += f" (median baseline {base:.3f}us, candidate {trial:.3f}us)"
+        decision = prior
+    selected.fusion_decision = replace(decision, reason=reason)
     return selected

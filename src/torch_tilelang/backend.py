@@ -231,7 +231,7 @@ class _CompiledPartition(torch.nn.Module):
         return runner, None, mode
 
     def _optimize(self, mod, baseline, args, pool, joint):
-        from .candidates import profile_rewrites
+        from .candidates import profile_concat, profile_rewrites
 
         with phase("initial fusion", pool):
             comparison = self._initial_fusion(mod, baseline, args, pool)
@@ -239,8 +239,10 @@ class _CompiledPartition(torch.nn.Module):
             with phase("schedule alternatives", pool):
                 comparison.add_schedules(pool, self.reference, args)
         with phase("rewrites", pool):
-            return profile_rewrites(self.original, comparison.selected, args, self.config, reference=self.reference,
-                                    pool=pool, comparison=comparison)
+            selected = profile_rewrites(
+                self.original, comparison.selected, args, self.config, reference=self.reference, pool=pool, comparison=comparison,
+            )
+            return profile_concat(selected, args, reference=self.reference, pool=pool)
 
     def _initial_fusion(self, mod, baseline, args, pool):
         """Only the generic fusion pass needs multiple kernels. FX rewrites decide separately."""

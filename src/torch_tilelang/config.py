@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import os
 
 
+MAX_SIMT_THREADS = 1024
 DEFAULT_ASCEND_TARGET = '{"kind": "ascend", "mcpu": "dav-3510"}'
 
 
@@ -64,6 +65,6 @@ def schedule_limits(config):
     tile = int(getattr(config, "tile_size", _ScheduleConfig.tile_size))
     threads = int(getattr(config, "threads", _ScheduleConfig.threads))
     cores = int(getattr(config, "num_cores", _ScheduleConfig.num_cores))
-    if min(tile, cores) <= 0 or not 1 <= threads <= 1024:
-        raise ValueError("Positive tile_size/num_cores and 1..1024 threads are required")
+    if min(tile, cores) <= 0 or not 1 <= threads <= MAX_SIMT_THREADS:
+        raise ValueError(f"Positive tile_size/num_cores and 1..{MAX_SIMT_THREADS} threads are required")
     return tile, threads, cores
