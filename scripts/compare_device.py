@@ -130,12 +130,17 @@ def compare(packages, model, batches, rounds, *, verify_tasks=False, audit=None)
     inputs = batches[0]
     capture = profiler.capture_kernel_plans(runners, inputs, inputs[0].device, rounds, raw=True)
     result = {"shapes": [list(arg.shape) for arg in inputs], "dtypes": [str(arg.dtype) for arg in inputs]}
-    for key, part, names, samples, calls in zip(("baseline", "current"), parts, capture.names, capture.samples, capture.calls, strict=True):
+    for key, part, names, samples, calls, launches in zip(
+        ("baseline", "current"), parts, capture.names, capture.samples, capture.calls, capture.launches, strict=True
+    ):
         if names != tuple(kernel.name for kernel in part.kernels):
             raise RuntimeError(f"Measured launches differ from {key} plan: {names}")
         result[key] = dict(
             target=part.target_backend,
+            targets=part.targets,
             launches=names,
+            buffers=[dict(shapes=k.buffer_shapes, dtypes=k.buffer_dtypes) for k in part.kernels],
+            launch_means_us=[[1000 * t for t in row] for row in launches],
             median_us=1000 * median(samples),
             samples_us=[1000 * t for t in samples],
             calls_us=[[1000 * t for t in row] for row in calls],

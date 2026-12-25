@@ -277,7 +277,8 @@ def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch)
 
     def prepare(index, model, batches):
         part = SimpleNamespace(
-            kernels=[SimpleNamespace(name=n) for n in names[index]],
+            kernels=[SimpleNamespace(name=n, buffer_shapes=((4,),), buffer_dtypes=("float32",)) for n in names[index]],
+            targets=("torch.relu",),
             target_backend="ascend",
             fusion_decision=SimpleNamespace(reason="selected"),
         )
@@ -289,7 +290,8 @@ def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch)
             tuple((s, s, s) for s in samples[0]),
             tuple((s / 2, s / 2, s * 2) for s in samples[1]),
         )
-        return profiler.KernelCapture(observed, samples, calls=calls)
+        launches = (tuple((s / 4, s * 3 / 4) for s in samples[0]), tuple((s,) for s in samples[1]))
+        return profiler.KernelCapture(observed, samples, launches=launches, calls=calls)
 
     monkeypatch.setattr(compare_device, "prepare", prepare)
     monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
@@ -302,6 +304,11 @@ def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch)
     assert row["paired_change_pct"] == pytest.approx(-20)
     assert row["paired_call_median_change_pct"] == pytest.approx(-60)
     assert row["current"]["calls_us"][0] == pytest.approx([40, 40, 160])
+    assert row["baseline"]["launch_means_us"][0] == pytest.approx([25, 75])
+    assert row["baseline"]["buffers"][1] == {"shapes": ((4,),), "dtypes": ("float32",)}
+    assert row["current"]["targets"] == ("torch.relu",)
+    for key in ("baseline", "current"):
+        assert list(map(sum, row[key]["launch_means_us"])) == pytest.approx(row[key]["samples_us"])
     tasks.insert(2, "copy")
     with pytest.raises(RuntimeError, match="Unexpected device tasks"):
         compare_device.compare((0, 1), torch.relu, (inputs,), 4, verify_tasks=True)
