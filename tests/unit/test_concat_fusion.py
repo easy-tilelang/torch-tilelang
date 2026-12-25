@@ -173,14 +173,17 @@ def test_composite_roundtrip_and_skewed_core_allocation():
     assert not any(b.scope() == "global" for block in nodes(kernel, tirx.SBlock) for b in block.alloc_buffers)
 
 
-@pytest.mark.parametrize("outcome", ["faster", "slower", "unavailable", "wrong", "compile", "execution"])
-def test_profile_preserves_winning_bindings_and_recovery(monkeypatch, outcome):
+@pytest.mark.parametrize("outcome, earlier_win", [
+    ("faster", True), ("faster", False), ("slower", True), ("slower", False),
+    ("unavailable", True), ("wrong", True), ("compile", True), ("execution", True),
+])
+def test_profile_preserves_winning_bindings_and_recovery(monkeypatch, outcome, earlier_win):
     from tests.unit._helpers import _cpu_kernel_compiler
     from torch_tilelang import build_runner, runtime
     from torch_tilelang.candidates import profile_concat
     from torch_tilelang.compat import profiler
     from torch_tilelang.errors import MeasurementUnavailableError
-    from torch_tilelang.fusion import FusionDecision, SelectedRunner
+    from torch_tilelang.fusion import MEASUREMENT_ROUNDS, FusionDecision, SelectedRunner
 
     def model(x, y):
         shared = torch.relu(x)
@@ -188,7 +191,11 @@ def test_profile_preserves_winning_bindings_and_recovery(monkeypatch, outcome):
 
     inputs = (torch.randn(5, 8), torch.randn(5, 8))
     previous = build_runner(fx_to_relax(torch.fx.symbolic_trace(model), inputs), kernel_compiler=_cpu_kernel_compiler)
-    selected = SelectedRunner(previous, FusionDecision(True, "earlier schedule"))
+    if earlier_win:
+        initial = FusionDecision(True, "earlier schedule", (2.,) * MEASUREMENT_ROUNDS, (1.,) * MEASUREMENT_ROUNDS)
+    else:
+        initial = FusionDecision(False, "no fusion groups")
+    selected = SelectedRunner(previous, initial)
     pool = runtime.KernelPool()
     attempts = []
 
@@ -225,5 +232,27 @@ def test_profile_preserves_winning_bindings_and_recovery(monkeypatch, outcome):
     assert len(attempts) == 1 and MARKER in attempts[0].attrs
     assert (result.runner is previous) == (outcome != "faster")
     assert result.measurement_pending == (outcome == "unavailable")
-    assert "earlier schedule" in result.fusion_decision.reason
+    decision = result.fusion_decision
+    assert decision.accepted == (earlier_win or outcome == "faster")
+    assert "producer_concat" in decision.reason
+    if earlier_win:
+        assert initial.reason in decision.reason
+    if outcome == "faster":
+        assert "no fusion groups" not in decision.reason
+    else:
+        reason = {
+            "compile": "compilation failed: ValueError: unavailable compiler",
+            "wrong": "failed correctness validation",
+            "unavailable": "measurement unavailable: no samples",
+            "slower": "kernel speedup is not repeatable",
+        }[outcome]
+        assert reason in decision.reason
+    if earlier_win and outcome != "faster":
+        assert decision.baseline_device_ms == initial.baseline_device_ms
+        assert decision.candidate_device_ms == initial.candidate_device_ms
+        if outcome == "slower":
+            assert "baseline 1000.000us" in decision.reason and "candidate 1200.000us" in decision.reason
+    else:
+        assert decision.baseline_device_ms == (1.,) * MEASUREMENT_ROUNDS
+        assert decision.candidate_device_ms == ((0.7 if outcome == "faster" else 1.2),) * MEASUREMENT_ROUNDS
     torch.testing.assert_close(result(*inputs), model(*inputs))

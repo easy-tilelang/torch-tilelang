@@ -7,6 +7,7 @@ import math
 
 from tilelang import tvm
 from tvm import s_tir, tirx
+from tvm.ir.supply import NameSupply
 from tvm_ffi.container import Array, Map
 
 from ...horizontal import balanced_core_ranges
@@ -21,6 +22,41 @@ MARKER = "tl.producer_concat"
 
 def _buffers(func):
     return [func.buffer_map[p] for p in func.params]
+
+
+def _unique_inputs(inputs, output, body):
+    """Give each packed ABI slot its own name, including repeated reads."""
+    # renew_defs gives each call fresh identities but preserves names. The
+    # packed launcher keys shape checks by data name and PTO also uses aliases.
+    names = NameSupply()
+    names.reserve_name(output.name)
+    names.reserve_name(output.data.name)
+    renamed = {}
+    for buf in inputs:
+        name = names.fresh_name(buf.name)
+        if name != buf.name or name != buf.data.name:
+            renamed[buf] = tirx.decl_buffer(
+                buf.shape, buf.dtype, name, scope=buf.scope(), elem_offset=buf.elem_offset,
+                data_alignment=buf.data_alignment, offset_factor=buf.offset_factor,
+            )
+    if not renamed:
+        return inputs, body
+
+    # The matched producers and copies only read their input buffers. Keep
+    # the block regions consistent with the loads, including indirect reads.
+    def redirect(node):
+        if isinstance(node, tirx.BufferLoad) and node.buffer in renamed:
+            return tirx.BufferLoad(renamed[node.buffer], node.indices, node.predicate, node.span)
+        if isinstance(node, tirx.SBlock) and any(r.buffer in renamed for r in node.reads):
+            reads = [tirx.BufferRegion(renamed[r.buffer], r.region) if r.buffer in renamed else r for r in node.reads]
+            return tirx.SBlock(
+                node.iter_vars, reads, node.writes, node.name_hint, node.body, node.init,
+                node.alloc_buffers, node.match_buffers, node.annotations,
+            )
+        return node
+
+    body = tirx.stmt_functor.ir_transform(body, None, redirect, ["tirx.BufferLoad", "tirx.SBlock"])
+    return [renamed.get(buf, buf) for buf in inputs], body
 
 
 def _body(computations, temps, layout):
@@ -71,6 +107,7 @@ def compose_concat(layout: ConcatLayout, producers, config):
     copies = [i for i, src in enumerate(layout.inputs) if src.same_as(segments[i])]
     inputs.extend(layout.inputs[i] for i in copies)
     body = _body(bodies, temps, replace(layout, inputs=segments))
+    inputs, body = _unique_inputs(inputs, layout.output, body)
     func = tirx.PrimFunc([*inputs, layout.output], body).with_attr({MARKER: ports, "tirx.noalias": True})
     return func, absorbed, copies
 
@@ -141,6 +178,24 @@ def _redirect(stmt, layout, pos):
     return body
 
 
+def _task_ranges(tiles, cores, variable):
+    """Keep variable-length work parallel even when copies have many tiles."""
+    def allocate(counts):
+        return balanced_core_ranges(counts, cores, weights=[1] * len(counts))
+
+    if not variable or len(variable) == len(tiles) or sum(tiles) <= cores:
+        return allocate(tiles)
+
+    # A static tile count bounds the copies, but not a data-dependent loop.
+    # Give each class its own budget. Fill from opposite ends so tasks share
+    # cores only when necessary. Their VFs write disjoint output slices.
+    dynamic = allocate([n for i, n in enumerate(tiles) if i in variable])
+    fixed = allocate([n for i, n in enumerate(tiles) if i not in variable])
+    left = iter(dynamic)
+    right = (range(cores - span.stop, cores - span.start) for span in fixed)
+    return [next(left if i in variable else right) for i in range(len(tiles))]
+
+
 def try_schedule_producer_concat(func, config=None):
     if any(key in func.attrs for key in (KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR)) or func.attrs.get("tirx.is_scheduled"):
         return None
@@ -168,12 +223,14 @@ def try_schedule_producer_concat(func, config=None):
         stmt, alloc = tasks[i].emit(linear)
         return _redirect(stmt, layout, i), alloc
 
-    def allocate(tiles, cores):
-        # Balance work items, allowing a large segment to share cores with
-        # small ones. Vector bytes alone do not predict reduction costs.
-        return balanced_core_ranges(tiles, getattr(config, "vector_cores", cores), weights=[1] * len(tiles))
+    variable = {i for i, task in tasks.items() if task.variable_work}
 
-    scheduled = make_grouped_simt_kernel(func.without_attr(MARKER), config, sizes, emit, allocate=allocate)
+    def allocate(tiles, cores):
+        return _task_ranges(tiles, getattr(config, "vector_cores", cores), variable)
+
+    scheduled = make_grouped_simt_kernel(
+        func.without_attr(MARKER), config, sizes, emit, allocate=allocate, variable_work=variable,
+    )
     options, = flags
     if options:
         scheduled = scheduled.with_attr("tilelang_compile_flags", list(options))

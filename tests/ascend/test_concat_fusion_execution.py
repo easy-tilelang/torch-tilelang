@@ -145,3 +145,54 @@ def test_indexed_dot_with_shifted_vector_stores(target):
         args[2][-1] = last
         reference = model(*(v.cpu() for v in args))
         torch.testing.assert_close(runner(*args).cpu(), reference, rtol=1e-4, atol=1e-5)
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("batch", [2048, 16416])  # Include multiple rounds and a partial final tile.
+@torch.inference_mode()
+def test_cached_variable_lengths_with_wide_copy(target, kernel_count_timer, batch):
+    def model(ids, offsets, table, skip):
+        bags = torch.nn.functional.embedding_bag(ids, table, offsets, mode="sum")
+        return torch.cat([bags, skip], dim=1)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    ids = torch.randint(0, 64, (4 * batch,), device="npu")
+    table = torch.randint(-4, 5, (64, 16), device="npu").float()
+    skip = torch.randn(batch, 48, device="npu")
+    offsets = torch.arange(batch, device="npu") * 4
+    lengths = torch.ones(batch, dtype=torch.long)
+    rows = torch.randperm(batch, generator=torch.Generator().manual_seed(0))
+    lengths[rows[:batch // 32]] += 96
+    for starts in (torch.arange(batch) * 4, torch.arange(batch) // 64 * 256, lengths.cumsum(0) - lengths):
+        offsets.copy_(starts)
+        args = (ids, offsets, table, skip)
+        torch.testing.assert_close(compiled(*args), model(*args), rtol=0, atol=0)
+
+    report, = reports
+    part, = report.partitions
+    assert part.kernel_count == 1 and part.compiled_calls == 3 and not part.fallback_calls
+    assert "producer_concat" in part.kernels[0].name
+    assert kernel_count_timer.count((2, 1)) == 1
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@torch.inference_mode()
+def test_decline_before_profiling_when_gathers_pin_large_tensors(target, kernel_count_timer):
+    def model(a, b, c, d, i, j):
+        return torch.cat([x.relu()[:, i, j] for x in (a, b, c, d)], dim=1)
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    args = [torch.randn(16, 64, 64, device="npu") for _ in range(4)]
+    args += [torch.randint(0, 64, (16,), device="npu") for _ in range(2)]
+    torch.testing.assert_close(compiled(*args), model(*args), rtol=0, atol=0)
+    report, = reports
+    part, = report.partitions
+    assert part.kernel_count == 9 and not part.fallback_calls
+    assert "producer_concat skipped 4" in part.fusion_decision.reason
+    assert all(9 not in counts for counts in kernel_count_timer)

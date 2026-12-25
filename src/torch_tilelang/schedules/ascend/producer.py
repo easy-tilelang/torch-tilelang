@@ -19,6 +19,8 @@ class SimtTask:
     width: int
     emit: Callable[[tirx.PrimExpr], tuple[tirx.Stmt, Sequence[tirx.Buffer]]]
     flags: tuple[str, ...] = ()
+    # Loop trip counts depend on the input values, not just the shape.
+    variable_work: bool = False
 
 
 def producer_tasks(func: tirx.PrimFunc, config, widths: tuple[int, ...]) -> tuple[SimtTask, ...] | None:

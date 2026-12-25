@@ -12,7 +12,7 @@ import math
 from tilelang import tvm
 from tvm import s_tir, tirx
 
-from ...config import GraphConfig, _ScheduleConfig, schedule_limits
+from ...config import MAX_SIMT_THREADS, GraphConfig, _ScheduleConfig, schedule_limits
 from ...horizontal import core_ranges
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from .producer import SimtTask
@@ -194,7 +194,7 @@ def make_tiled_simt_kernel(func, config, size, emit, *, prefix):
     return make_simt_kernel(func, body, core_var=core, thread_var=thread, grid=grid, threads=threads, allocations=allocations)
 
 
-def make_grouped_simt_kernel(func, config, sizes, emit, *, allocate=core_ranges, unroll=None):
+def make_grouped_simt_kernel(func, config, sizes, emit, *, allocate=core_ranges, unroll=None, variable_work=()):
     """Assign independent work to core ranges, with one VF per input group."""
     _, threads, cores = schedule_limits(config)
     core = tirx.Var("core", "int32")
@@ -205,19 +205,32 @@ def make_grouped_simt_kernel(func, config, sizes, emit, *, allocate=core_ranges,
         thread = tirx.Var(f"thread_{i}", "int32")
         step = tirx.Var(f"step_{i}", "int32")
         steps = (tiles[i] + len(span) - 1) // len(span)
+        variable_rounds = i in variable_work and steps > 1
+        vf_threads = threads
+        if variable_rounds and not hasattr(config, "threads"):
+            # Execute independent, data-dependent loops concurrently before
+            # adding serial rounds. Explicit thread counts remain binding.
+            vf_threads = min(steps * threads, MAX_SIMT_THREADS)
+            capacity = len(span) * vf_threads
+            steps = (size + capacity - 1) // capacity
         factor = math.gcd(steps, unroll[i]) if unroll else 1
         index = step
         if factor > 1:
             inner = tirx.Var(f"inner_{i}", "int32")
             index = step * factor + inner
-        linear = (tirx.Cast("int64", index) * len(span) + (core - span.start)) * threads + thread
+        if variable_rounds:
+            # A grid stride can place every periodically long row on one core.
+            tile = tirx.Cast("int64", core - span.start) * steps + index
+        else:
+            tile = tirx.Cast("int64", index) * len(span) + (core - span.start)
+        linear = tile * vf_threads + thread
         store, allocations = emit(i, linear)
         body = tirx.IfThenElse(linear < size, store, None)
         if factor > 1:
             body = tirx.For(inner, 0, factor, tirx.ForKind.UNROLLED, body)
         loop = tirx.For(step, 0, steps // factor, tirx.ForKind.SERIAL, body)
         # Dispatch outside SIMT so each VF captures only its own buffers.
-        vf = make_simt_vf(loop, thread, threads, allocations, i)
+        vf = make_simt_vf(loop, thread, vf_threads, allocations, i)
         branches.append(tirx.IfThenElse(tirx.And(core >= span.start, core < span.stop), vf, None))
     return make_core_kernel(func, tirx.SeqStmt(branches), core, max(span.stop for span in ranges))
 

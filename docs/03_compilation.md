@@ -242,7 +242,9 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 - **索引点积**对 `torch.bmm(x, y.transpose(1, 2))[:, i, j]` 直接计算指定位置的点积。要求连续右操作数的转置只供紧随其后的矩阵乘读取，FP32 乘积只用于这次索引。收缩维度须为 2 至 32，两个索引向量等长，长度不超过每批输出矩阵的元素数。[转置折叠](../src/torch_tilelang/fx_views.py) · [索引改写](../src/torch_tilelang/frontend.py)
 - **交替归一化**沿最后两轴交替计算 `x = x / (x.sum(dim, keepdim=True) + eps)`。通过 `torch.compile` 进入分区时，输入至少三维。要求紧凑 FP32 输入，末两维各为 2 至 8 且乘积不超过 32。每组 2 至 64 步，使用相同的正标量 `eps`，其值在 FP32 正规数范围内，中间值没有其他消费者。[归约支持范围](../src/torch_tilelang/capabilities/reduction.py) · [匹配约束](../src/torch_tilelang/ops/normalization.py)
 
-[计算与拼接融合](operators.md#producer-concat)按调用实例追踪输出槽位。组合 PrimFunc 保留原计算块、归约和逻辑拼接，调度时重新验证各段的来源与位置，再将最终写入映射到同一个输出。没有可消除的调用时跳过。未改写的调用沿用已选内核，新内核交给同一编译池并行编译。候选须先通过分区校验，再按图结构改写的收益门槛与先前选中的方案比较。
+[计算与拼接融合](operators.md#producer-concat)按调用实例追踪输出槽位，在编译候选内核之前检查推迟计算对临时张量峰值的影响。组合 PrimFunc 保留原计算块、归约和逻辑拼接。不同调用可能使用同名参数，组合时为各输入位置分配唯一名称，并同步更新读取表达式和读取范围，保持[参数绑定顺序](../tests/unit/test_concat_abi.py)。调度时重新验证各段的来源与位置，再将最终写入映射到同一个输出。
+
+没有可消除的调用时跳过。未改写的调用沿用已选内核，新内核交给同一编译池并行编译。候选须先通过分区校验，再按图结构改写的收益门槛与先前选中的方案比较。分区的 `fusion_decision.reason` 会记录因峰值限制跳过的调用数，以及候选的编译失败、校验失败、计时不可用或性能比较结果。先前获选的方案仍胜出时保留其计时样本。
 
 </details>
 

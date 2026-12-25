@@ -92,7 +92,7 @@ def _bag_task(inputs, output, lanes):
     def emit(linear):
         return _bag_body(*inputs, output, linear // chunks, (linear % chunks) * lanes, lanes)
 
-    return SimtTask(int(output.shape[0]) * chunks, lanes, emit)
+    return SimtTask(int(output.shape[0]) * chunks, lanes, emit, variable_work=True)
 
 
 def embedding_bag_tasks(func, config, widths=None, *, grouped):

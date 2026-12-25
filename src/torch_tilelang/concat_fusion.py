@@ -10,6 +10,7 @@ from tvm import relax, tirx
 from .debug import record
 from .fusion import kernel_count
 from .layout import OFFSET_ALIGNMENT_ATTR, TRANSPOSE_INPUTS_ATTR, TRANSPOSE_OUTPUTS_ATTR, TRANSPOSE_VIEWS_ATTR
+from .liveness import StorageLiveness
 from .schedules.ascend.concat import match_concat
 from .schedules.ascend.producer_concat import MARKER, compose_concat
 
@@ -75,12 +76,18 @@ def _producers(mod, fields, bindings, uses):
         yield call, func, tuple(mapping[i] for i in range(count))
 
 
-def _rewrite_call(builder, mod, call, match, bindings, uses, config):
+def _rewrite_call(builder, mod, call, match, bindings, uses, config, select):
     fields = call.args[1].fields
-    plan = compose_concat(match, _producers(mod, fields, bindings, uses), config)
+    producers = tuple(_producers(mod, fields, bindings, uses))
+    plan = compose_concat(match, producers, config)
     if plan is None:
         return None
     composite, absorbed, copies = plan
+    kept = select(call, absorbed)
+    if not kept:
+        return None
+    if len(kept) != len(absorbed):
+        composite, absorbed, copies = compose_concat(match, (p for p in producers if p[0] in kept), config)
     # Preserve the original input ABI of each producer, including repeated
     # reads of one tensor. Remaining copies are in concatenation order.
     inputs = [x for producer in absorbed for x in producer.args[1].fields]
@@ -90,7 +97,7 @@ def _rewrite_call(builder, mod, call, match, bindings, uses, config):
     return value, absorbed
 
 
-def make_concat_candidate(mod: tvm.IRModule, config=None) -> tvm.IRModule | None:
+def make_concat_candidate(mod: tvm.IRModule, config=None, *, notes: list[str] | None = None) -> tvm.IRModule | None:
     """Compose all eligible cats of a selected, legalized Relax partition."""
     main = mod["main"]
     body = main.body
@@ -115,6 +122,18 @@ def make_concat_candidate(mod: tvm.IRModule, config=None) -> tvm.IRModule | None
             matches[gv] = match
     if not matches:
         return None
+
+    liveness = None
+    skipped = 0
+
+    def select(consumer, producers):
+        nonlocal liveness, skipped
+        if liveness is None:
+            liveness = StorageLiveness(body)
+        kept = liveness.select(consumer, producers)
+        skipped += len(producers) - len(kept)
+        return kept
+
     uses = Counter(_uses(body.body))
     for block in body.blocks:
         for binding in block.bindings:
@@ -131,7 +150,7 @@ def make_concat_candidate(mod: tvm.IRModule, config=None) -> tvm.IRModule | None
         for binding in block.bindings:
             call = _call(binding.value)
             if call is not None and call.args[0] in matches:
-                plan = _rewrite_call(builder, mod, call, matches[call.args[0]], bindings, uses, config)
+                plan = _rewrite_call(builder, mod, call, matches[call.args[0]], bindings, uses, config, select)
                 if plan is not None:
                     value, absorbed = plan
                     absorbed_calls[binding.var.vid] = absorbed
@@ -141,6 +160,8 @@ def make_concat_candidate(mod: tvm.IRModule, config=None) -> tvm.IRModule | None
             bindings[binding.var] = binding.value
             replacements.append(binding)
         blocks.append(relax.DataflowBlock(replacements))
+    if skipped and notes is not None:
+        notes.append(f"producer_concat skipped {skipped} producer(s) to limit peak live bytes")
     if not absorbed_calls:
         return None
     new_body = relax.SeqExpr(blocks, body.body)
