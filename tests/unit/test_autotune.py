@@ -23,7 +23,10 @@ def isolate_cache(monkeypatch):
 
 
 def _comparison(baseline, candidate=None):
-    return KernelComparison(SelectedRunner(baseline, FusionDecision(False, "baseline")), candidate)
+    stage = KernelComparison(SelectedRunner(baseline, FusionDecision(False, "baseline")))
+    if candidate is not None:
+        stage.fusions.append((candidate, None))
+    return stage
 
 
 def test_three_way_trace_uses_variable_kernel_counts_and_rotates_start():
@@ -135,7 +138,7 @@ def test_single_trace_keeps_two_stage_thresholds(intermediate, expected, base_ms
     samples = stage.measure(["trial"], args, measure)
     assert samples == ((base_ms,) * 3, (7,) * 3)
     assert stage.finish(args).runner == expected
-    assert stage.candidate is None
+    assert not stage.fusions
 
 
 @pytest.mark.parametrize("default_ms,keep_cached", [(7.5, True), (7.1, False), (6., False)],
@@ -248,7 +251,8 @@ def test_pending_fusion_without_horizontal_trials_is_measured_once(monkeypatch):
         return [(10,)*3, (8,)*3]
 
     monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
-    stage = KernelComparison(SelectedRunner("base", FusionDecision(False, "baseline")), "fused", "unsupported")
+    stage = _comparison("base")
+    stage.fusions.append(("fused", "unsupported"))
     for _ in range(2):
         result = stage.finish((torch.ones(1),))
         assert result.runner == "fused"

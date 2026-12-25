@@ -11,7 +11,10 @@ from torch_tilelang.fusion import FusionDecision, KernelComparison, SelectedRunn
 
 
 def _compare(base, fused=None):
-    return KernelComparison(SelectedRunner(base, FusionDecision(False, "baseline")), fused)
+    stage = KernelComparison(SelectedRunner(base, FusionDecision(False, "baseline")))
+    if fused is not None:
+        stage.fusions.append((fused, None))
+    return stage
 
 
 @pytest.mark.parametrize("fused_ms,expected", [(6., "fused"), (7.9, "base")])
@@ -129,3 +132,21 @@ def test_equivalent_launches_use_noise_margin_but_graph_changes_require_full_gai
     assert _kernel_decision(base, faster, same_graph=True).accepted
     assert not _kernel_decision(base, faster).accepted
     assert not _kernel_decision(base, (9.6, 9.9, 9.6), same_graph=True).accepted
+
+
+@pytest.mark.parametrize("first,second,winner", [(7., 8., "first"), (7., 6.9, "second"), (9.8, 9.9, "base")])
+def test_independent_fusion_retries_share_the_same_unfused_baseline(first, second, winner):
+    stage = _compare("base")
+    stage.fusions.extend([("first", "group A"), ("second", "group B")])
+
+    def measure(runners, inputs, device, repeats):
+        assert runners == ["base", "first", "second", "trial"]
+        return [(t,) * repeats for t in (10., first, second, 4.)]
+
+    args = (torch.arange(4.),)
+    best, trial = stage.measure(["trial"], args, measure)
+    selected = stage.finish(args)
+    assert selected.runner == winner
+    assert selected.fusion_decision.baseline_device_ms == (10.,) * 3
+    assert best == ({"first": first, "second": second, "base": 10.}[winner],) * 3
+    assert trial == (4.,) * 3

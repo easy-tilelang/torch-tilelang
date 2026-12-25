@@ -184,7 +184,7 @@ def test_graph_runner_counts_calls_and_rejects_shape_mismatch():
 
 
 def test_slice_specialization_uses_logical_pointer_and_survives_fusion():
-    from torch_tilelang.backend import _signature
+    from torch_tilelang.partition import input_signature
     from torch_tilelang.fusion import make_fusion_candidate
     from torch_tilelang.schedules.ascend import schedule_primfunc
 
@@ -192,11 +192,11 @@ def test_slice_specialization_uses_logical_pointer_and_survives_fusion():
     rebased = torch.from_dlpack(base[1:])
     aligned, unaligned = (storage[4:68].view(2, 32) for storage in (base, rebased))
     assert aligned.storage_offset() == unaligned.storage_offset() == 4
-    assert _signature((aligned,)) != _signature((unaligned,))
+    assert input_signature((aligned,)) != input_signature((unaligned,))
     # DLPack can expose the same unaligned pointer as the start of a storage
     # or as a slice. Only the latter is restricted to read-only elementwise use.
     assert rebased[:64].data_ptr() == base[1:65].data_ptr()
-    assert _signature((rebased[:64],)) != _signature((base[1:65],))
+    assert input_signature((rebased[:64],)) != input_signature((base[1:65],))
     gm = torch.fx.symbolic_trace(lambda x: torch.relu(x + x))
     for value, lanes in ((aligned, 4), (unaligned, 1)):
         mod = fx_to_relax(gm, (value,))
@@ -511,6 +511,45 @@ def test_graph_runner_rejects_non_tensor_return_before_compilation():
         build_runner(builder.get(), kernel_compiler=_cpu_kernel_compiler)
 
 
+@pytest.mark.parametrize("index,extent,dtype", [(0, 5, "float32"), (1, 4, "float16")])
+def test_graph_runner_checks_rewritten_kernel_buffers_before_compilation(index, extent, dtype):
+    x = torch.arange(4.0)
+    mod = fx_to_relax(torch.fx.symbolic_trace(lambda x: x.relu()), (x,))
+    # An IR transformation can update a PrimFunc without updating its call site.
+    buffers = [tirx.decl_buffer((4,), "float32", name=name) for name in ("input", "output")]
+    buffers[index] = tirx.decl_buffer((extent,), dtype, name="changed")
+    mod["relu"] = tirx.PrimFunc([b.data for b in buffers], tirx.Evaluate(0), buffer_map={b.data: b for b in buffers})
+    with pytest.raises(UnsupportedGraphError, match=f"ABI mismatch for relu buffer {index}"):
+        build_runner(mod, kernel_compiler=lambda *_: pytest.fail("A mismatched kernel reached compilation"))
+
+
+def test_schedule_trial_reuses_plan_but_binds_its_own_launches(monkeypatch):
+    from torch_tilelang import runtime
+
+    def compile_kernel(func, config, *, alternatives=None):
+        if alternatives is not None:
+            alternatives.append(_ScheduleConfig(num_cores=8))
+        kind = "base" if alternatives is not None else "trial"
+        kernel = _cpu_kernel_compiler(func, config)
+        kernel.prim_func = func.with_attr("global_symbol", f"{kind}_{func.attrs['global_symbol']}")
+        return kernel
+
+    monkeypatch.setattr(runtime, "device_vector_cores", lambda _: 32)
+    monkeypatch.setattr(runtime, "_compile_kernel", compile_kernel)
+    pool = runtime.KernelPool()
+    gm = torch.fx.symbolic_trace(lambda x: torch.relu(torch.relu(x) + x))
+    x = torch.arange(-4.0, 4.0)
+    base = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=pool.compile)
+    reports = base.kernel_reports
+    trial = pool.alternative(base, {id(base._launches[0])})
+    assert trial._execution_plan is base._execution_plan
+    assert trial._launches[0] is trial._launches[2] and trial._launches[1] is base._launches[1]
+    assert [r.name for r in trial.kernel_reports] == ["trial_relu_kernel", "base_add_kernel", "trial_relu_kernel"]
+    assert base.kernel_reports == reports and all(r.name.startswith("base_") for r in reports)
+    for runner, value in ((base, x), (trial, -x), (base, x + 1)):
+        torch.testing.assert_close(runner(value), gm(value))
+
+
 def test_graph_runner_releases_intermediate_after_its_last_consumer():
     first_output = []
     observed_release = []
@@ -681,7 +720,7 @@ def test_functional_embedding_bag_accepts_irregular_offsets():
 
 
 def test_embedding_bag_primary_getitem_lowers_to_single_output_marker():
-    from torch_tilelang.backend import _materialize_embedding_bag_outputs
+    from torch_tilelang.fx_embedding_bag import materialize_embedding_bag_outputs
     from torch_tilelang.fx_ops import embedding_bag_sum
 
     graph = torch.fx.Graph()
@@ -698,7 +737,7 @@ def test_embedding_bag_primary_getitem_lowers_to_single_output_marker():
                                  torch.empty(3, dtype=torch.int64), torch.empty(6, dtype=torch.int64))
     primary.meta["example_value"] = torch.empty(3, 4)
 
-    _materialize_embedding_bag_outputs(gm)
+    materialize_embedding_bag_outputs(gm)
 
     (marker,) = [node for node in gm.graph.nodes if node.op == "call_function"]
     assert marker.target is embedding_bag_sum
@@ -1424,7 +1463,7 @@ def test_requires_grad_falls_back_but_no_grad_allows_inference(monkeypatch):
 def test_backend_skips_generic_fusion_for_a_single_kernel(monkeypatch):
     import torch_tilelang.fusion as fusion
 
-    monkeypatch.setattr(fusion, "make_fusion_candidate", lambda _: pytest.fail("no kernels to combine"))
+    monkeypatch.setattr(fusion, "group_operations", lambda _: pytest.fail("no kernels to combine"))
     backend = _cpu_backend(monkeypatch)
     gm = torch.fx.symbolic_trace(lambda x: x.relu())
     x = torch.randn(8)
@@ -1461,7 +1500,7 @@ def test_fusion_compilation_failure_preserves_a_diagnostic(monkeypatch, target):
     def reject(_mod):
         raise UnsupportedGraphError("unsupported fused layout")
 
-    monkeypatch.setattr(fusion, "make_fusion_candidate", reject)
+    monkeypatch.setattr(fusion, "group_operations", reject)
     backend = _cpu_backend(monkeypatch, config=GraphConfig(target=target))
     gm = torch.fx.symbolic_trace(lambda x, y: torch.relu(x + y))
     x, y = torch.randn(2, 4), torch.randn(2, 4)
@@ -1715,12 +1754,12 @@ def test_failed_signature_preserves_cached_runner_report(monkeypatch):
 def test_overlapping_signatures_count_the_selected_runners(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from torch_tilelang.backend import PartitionReport, _CompiledPartition
+    from torch_tilelang.partition import PartitionReport, CompiledPartition
 
     _cpu_backend(monkeypatch)
     model = torch.fx.symbolic_trace(lambda x: x + 1)
     status = PartitionReport("add")
-    partition = _CompiledPartition(model, GraphConfig(), status)
+    partition = CompiledPartition(model, GraphConfig(), status)
     compile_lock = partition._compile_lock
     first_unlocked, resume = Event(), Event()
 

@@ -5,7 +5,7 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests._ir import nodes
-from torch_tilelang import GraphConfig, backend, build_runner, frontend, make_backend
+from torch_tilelang import GraphConfig, backend, build_runner, frontend, make_backend, optimizer
 from torch_tilelang.compat.tilelang import resolve_graph_context
 from torch_tilelang.frontend import UnsupportedGraphError, validate_inputs
 from tvm import tirx
@@ -66,7 +66,7 @@ def _cpu_backend(monkeypatch, *, config=None, compiler=_cpu_kernel_compiler):
 
     monkeypatch.setattr(backend, "validate_inputs", validate_cpu)
     monkeypatch.setattr(frontend, "validate_inputs", validate_cpu)
-    monkeypatch.setattr(backend, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
+    monkeypatch.setattr(optimizer, "build_runner", lambda mod, cfg, **kw: build_runner(mod, cfg, kernel_compiler=compiler, **kw))
     return make_backend(config)
 
 

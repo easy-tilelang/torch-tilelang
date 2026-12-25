@@ -5,13 +5,10 @@ from __future__ import annotations
 from tvm import tirx
 
 from ...config import _ScheduleConfig
+from ...errors import UnsupportedScheduleError
 from ...layout import KERNEL_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR
 from ...ops.normalization import MARKER as NORMALIZATION
 from .elementwise import ElementwiseScheduleError, schedule_elementwise
-
-
-class UnsupportedScheduleError(ValueError):
-    """The initial Ascend graph schedule families cannot lower this function."""
 
 
 def schedule_primfunc(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:

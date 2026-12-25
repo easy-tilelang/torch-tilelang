@@ -27,7 +27,7 @@ flowchart TD
 
 ## 1. 从 FX 图划出分区
 
-第一次调用 `compiled(x, bias)` 时，PyTorch 的图捕获组件 Dynamo 通过[注册入口](../pyproject.toml)把 FX 图和示例输入传给 [make_backend](../src/torch_tilelang/backend.py) 创建的后端。后端只复制图结构，保留原模块和张量，避免复制权重。
+第一次调用 `compiled(x, bias)` 时，PyTorch 的图捕获组件 Dynamo 通过[注册入口](../pyproject.toml)把 FX 图和示例输入传给 [make_backend](../src/torch_tilelang/backend.py) 创建的后端。[图规范化](../src/torch_tilelang/fx_graph.py)只复制图结构，保留原模块和张量，避免复制权重。它将能证明安全的视图、成对索引和模块调用转换为分区器可识别的形式，并为每个分区保留原始 FX 参考。
 
 点击「FX 与断点」，对照这两个文件。
 
@@ -90,7 +90,7 @@ flowchart TD
 
 ## 2. 从分区生成三次内核调用
 
-分区第一次收到实际张量时，[`_CompiledPartition._prepare`](../src/torch_tilelang/backend.py) 检查设备、形状、类型及布局。[`import_partition`](../src/torch_tilelang/frontend.py) 用分区实参和刚导入的中间值再次检查算子约束。此时若确定超出支持范围，整个分区使用原始 FX 执行。
+分区第一次收到实际张量时，[计划选择器](../src/torch_tilelang/partition.py)先检查张量分派并读取设备、形状、类型及布局，未命中可复用的计划时再调用 [prepare_partition](../src/torch_tilelang/optimizer.py)。[`import_partition`](../src/torch_tilelang/frontend.py) 用分区实参和刚导入的中间值再次检查算子约束。此时若确定超出支持范围，整个分区使用原始 FX 执行。
 
 通过检查后，前端用 TVM 的 **Relax** 表示图中各个计算之间的依赖，用 **TIR** 描述单个计算的循环、读写和算术操作。示例中的三个运算经 `LegalizeOps` 转换为三个 TIR 函数（`PrimFunc`）。在「执行计划」中打开「融合前 Relax」（`baseline.relax.txt`），能找到三次 `R.call_tir` 调用。省略类型标注后，数据流如下。
 
@@ -157,7 +157,7 @@ print(mod["main"].script())
 
 ## 3. 调度和编译内核
 
-[build_runner](../src/torch_tilelang/runtime.py) 读取 Relax 主函数，给输入、中间值和输出分配槽位，记录每个值最后一次使用的位置。对计划中需要的函数，[schedule_primfunc](../src/torch_tilelang/schedules/ascend/schedule.py) 决定怎样分块、分配线程和访问内存。
+[build_runner](../src/torch_tilelang/runtime.py) 先从 Relax 主函数[构造静态执行计划](../src/torch_tilelang/execution_plan.py)。计划给输入、中间值和输出分配槽位，记录每个值最后一次使用的位置。在提交编译前，逐一核对 `call_tir` 的输入、输出和对应 TIR 缓冲区的数量、静态形状及类型。如果外部改写仅更新了 TIR，导致缓冲区与调用不一致，执行器会抛出 `UnsupportedGraphError`。对计划中需要的函数，[schedule_primfunc](../src/torch_tilelang/schedules/ascend/schedule.py) 决定怎样分块、分配线程和访问内存。
 
 点击第 1 次启动旁的「完整 TIR 文件」（`launch-001.tir.txt`）。这里保存的是**最终选中的内核**。如果融合成功，看到的是包含三步计算的函数。保留基线时，看到的是加法函数。
 
@@ -167,7 +167,7 @@ print(mod["main"].script())
 
 调度后，[编译适配层](../src/torch_tilelang/compat/tilelang.py) 调用 `tilelang.compile(func, target=config.target, out_idx=[])`。输出缓冲区由 PyTorch 分配。内核名中的 8 位 ID 来自编译目标和调度后的 TIR，便于在[调试报告](02_usage.md#debug)与性能工具之间查找同一内核。
 
-执行计划提前确定每次启动从哪些槽位读取输入、哪些输入要转置，以及每个输出的形状和类型。执行时读取本批张量，单个输出直接分配，多个输出按内核参数顺序传入。不同调用各自持有槽位和输出。
+同一张图更换调度时，候选共享静态计划，分别绑定自己的内核启动表和报告。执行计划提前确定每次启动从哪些槽位读取输入、哪些输入要转置，以及每个输出的形状和类型。执行时读取本批张量，单个输出直接分配，多个输出按内核参数顺序传入。不同调用各自持有槽位和输出。
 
 对仅接收张量、由调用方提供所有输出且没有主机映射参数的 Ascend TVM-FFI 内核，首次调用由 TileLang 完成加载和流交换初始化。随后复用该内核的可执行入口，仍传入本次的 Torch 张量并使用当前流。其他适配器、已包装的性能采集入口或缺少可执行入口的版本沿用原调用路径。
 
@@ -218,7 +218,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 <details>
 <summary>一次校验能保证什么？</summary>
 
-[validate_runner](../src/torch_tilelang/fusion.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。
+[validate_runner](../src/torch_tilelang/validation.py) 在 `no_grad` 下检查输出结构、形状、类型、步幅、存储偏移和输入输出之间的共享关系，同时核对数值容差、NaN 与零的符号。
 
 前端还会保留计算语义。例如对 `x * 0` 保留零操作数，避免把包含 NaN 的结果化简为全零。低精度逐元素运算保留中间舍入，归约使用 FP32 累加。累加顺序可能与 PyTorch 不同。
 
@@ -231,14 +231,16 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 | 候选 | 如何产生 |
 | --- | --- |
-| 通用融合 | 基线有至少两个内核时尝试。没有形成融合组就跳过重复构建。整分区融合编译失败时还可尝试局部的线性投影与 ReLU 融合。 |
+| 通用融合 | 基线有至少两个内核时尝试。没有形成融合组就跳过重复构建。调度拒绝部分融合组时，尝试重新展开这些组，保留其余融合。完整融合构建失败时，也会独立匹配线性投影与 ReLU。结构等价的重试方案只构建一次。通过校验的候选在同一次采集里分别与未融合图的优选调度比较，取达标且耗时中位数最小的方案。 |
 | 调度替换 | 比较同一张图的分块方案。两个可调内核可以分别或同时替换，更多内核先短采样提出混合方案。每张图最多增加三个调度候选，再对完整分区校验和计时。 |
 | FX 改写 | [REWRITES](../src/torch_tilelang/candidates.py) 登记匹配条件、导入选项和标记。多条规则命中时先评估组合，未成功再逐项比较。 |
 
-当前的 FX 改写包括三类。
+例如，一个分区分别返回 `relu(cat((x, y), 1))` 和 `relu(x + y) * y`。基线启动 5 次，全部融合将形成 2 个组。若拼接内核不能同时实现激活，[局部融合](../src/torch_tilelang/fusion.py)按调度器返回的函数标识，在同一份分组图里重新展开拼接与激活，逐元素链仍可合并。得到的 3 次启动要作为一个完整分区，重新对照两个原始输出并计时。只有达到[收益门槛](#selection-timing)才采用。运行 [`python examples/ascend/operators/partial_fusion.py`](../examples/ascend/operators/partial_fusion.py) 可查看最终启动次数和决策原因。[真机回归](../tests/ascend/test_fusion_schedule_semantics.py)
 
-- **分组求和**把输入已就绪的多个独立 FP32 求和型 EmbeddingBag 放到同一个内核。要求 `include_last_offset=False`，各表可以有不同的宽度、索引和偏移。遇到依赖或不兼容的调用结束当前组，按原顺序返回结果。[水平分组](../src/torch_tilelang/horizontal.py)
-- **索引点积**对 `torch.bmm(x, y.transpose(1, 2))[:, i, j]` 直接计算指定位置的点积。要求连续右操作数的转置只供紧随其后的矩阵乘读取，FP32 乘积只用于这次索引。收缩维度须为 2 至 32，两个索引向量等长，长度不超过每批输出矩阵的元素数。[转置折叠](../src/torch_tilelang/fx_views.py) · [索引改写](../src/torch_tilelang/frontend.py)
+当前的 [FX 改写](../src/torch_tilelang/lowering/rewrites.py)包括三类。
+
+- **分组求和**把输入已就绪的多个独立 FP32 求和型 EmbeddingBag 放到同一个内核。要求 `include_last_offset=False`，各表可以有不同的宽度、索引和偏移。遇到依赖或不兼容的调用结束当前组，按原顺序返回结果。若 FX 形参交错出现在计算之间，导入器只在图副本中前置形参，不改变实参次序或计算次序。[水平分组](../src/torch_tilelang/horizontal.py)
+- **索引点积**对 `torch.bmm(x, y.transpose(1, 2))[:, i, j]` 直接计算指定位置的点积。要求连续右操作数的转置只供紧随其后的矩阵乘读取，FP32 乘积只用于这次索引。收缩维度须为 2 至 32，两个索引向量等长，长度不超过每批输出矩阵的元素数。[转置折叠](../src/torch_tilelang/fx_views.py) · [索引改写](../src/torch_tilelang/lowering/rewrites.py)
 - **交替归一化**沿最后两轴交替计算 `x = x / (x.sum(dim, keepdim=True) + eps)`。通过 `torch.compile` 进入分区时，输入至少三维。要求紧凑 FP32 输入，末两维各为 2 至 8 且乘积不超过 32。每组 2 至 64 步，使用相同的正标量 `eps`，其值在 FP32 正规数范围内，中间值没有其他消费者。[归约支持范围](../src/torch_tilelang/capabilities/reduction.py) · [匹配约束](../src/torch_tilelang/ops/normalization.py)
 
 </details>
@@ -249,7 +251,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 分区选优要看**每一轮的收益是否稳定**。[采集器](../src/torch_tilelang/compat/profiler.py)先预热每个方案 10 次，再交替测量三轮。每轮用分区内全部计算内核的累计耗时计算降幅 `1 - 候选耗时 / 对照耗时`。调试报告顶部的[FX 图实测](02_usage.md#debug)在选优完成后单独采集，结果不参与选优。
 
-| 比较 | [采用候选的条件](../src/torch_tilelang/fusion.py) |
+| 比较 | [采用候选的条件](../src/torch_tilelang/scoring.py) |
 | --- | --- |
 | 同图更换调度 | 每轮降幅均超过 2% |
 | 融合或改写图结构 | 三轮降幅中位数至少 5%，每轮至少 3% |
@@ -298,7 +300,7 @@ y = R.call_tir(fused_add_relu_multiply, (x, bias))
 
 批量检查不可用或未命中时，分区重新构造完整签名并查询计划缓存。命中已验证的计划后，执行器直接建立本次调用的槽位，省去再次逐个检查相同规格的开销。独立调用 `build_runner` 返回的执行器时仍完整检查输入。
 
-[计划选择](../src/torch_tilelang/backend.py)还会区分类型、设备、梯度和混合精度状态、步幅、存储偏移是否为零、地址对齐类别及物理布局。例如同样长的两个连续切片可能需要不同的访存宽度。矩阵乘精度和视图分派只在计划依赖它们时检查。准备成功后才更新缓存。实测胜出的 Torch 计划和能力回退也可按相同条件复用。
+[计划选择](../src/torch_tilelang/partition.py)还会区分类型、设备、梯度和混合精度状态、步幅、存储偏移是否为零、地址对齐类别及物理布局。例如同样长的两个连续切片可能需要不同的访存宽度。矩阵乘精度和视图分派只在计划依赖它们时检查。准备成功后才更新缓存。实测胜出的 Torch 计划和能力回退也可按相同条件复用。
 
 索引值可以逐批变化，内核每次读取当前输入。编译和执行时，框架都不会为了检查索引范围或偏移顺序而把向量读回主机。具体取值约束见[成对索引与分段求和](operators.md#indexing)。
 

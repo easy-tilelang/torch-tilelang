@@ -273,3 +273,39 @@ def test_native_timing_unavailable_keeps_plan_and_device_failures_propagate(monk
     error = RuntimeError("device synchronization failed")
     with pytest.raises(RuntimeError, match="device synchronization failed"):
         compare_native(selected, gm, (x,), x.device)
+
+
+@pytest.mark.parametrize("dtype,bias", [
+    (torch.float32, True),
+    (torch.float32, False),
+    (torch.float16, False),
+    (torch.bfloat16, False),
+])
+def test_projection_activation_fusion_uses_computation_after_symbol_renaming(dtype, bias):
+    def graph(x, w, offset):
+        return torch.relu(torch.nn.functional.linear(x, w, offset if bias else None))
+
+    args = [torch.empty(*shape, dtype=dtype) for shape in ((7, 13), (16, 13), (16,))]
+    mod = fx_to_relax(torch.fx.symbolic_trace(graph), args)
+    renamed = mod.replace_global_vars({"linear_nt": "first", "relu": "second"})
+    assert kernel_count(linear_relu_candidate(renamed)) == 1
+    assert kernel_count(renamed) == 2
+
+
+def test_projection_fusion_rejects_a_different_activation_with_the_same_symbol():
+    def graph(x, w):
+        return torch.sigmoid(torch.nn.functional.linear(x, w))
+
+    args = [torch.empty(3, 9), torch.empty(4, 9)]
+    mod = fx_to_relax(torch.fx.symbolic_trace(graph), args)
+    assert linear_relu_candidate(mod.replace_global_vars({"sigmoid": "relu"})) is None
+
+
+def test_equal_to_schedule_noise_is_not_a_win():
+    from torch_tilelang.scoring import kernel_decision
+
+    base = (1.0, 2.0, 0.5)
+    for factor, accepted in [(0.98, False), (0.9799, True)]:
+        candidate = tuple(t * factor for t in base)
+        assert kernel_decision(base, candidate, same_graph=True).accepted is accepted
+    assert kernel_decision(base, (0.95, 1.94, 0.475)).accepted

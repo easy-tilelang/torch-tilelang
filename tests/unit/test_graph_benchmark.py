@@ -247,3 +247,37 @@ def test_schedule_benchmark_separates_retiling_and_fusion(isolated):
         assert result["combined_epilogue_speedup_B_over_C"] == 3.0
     eager = result["variants"]["Torch_NPU_eager"]
     assert eager["median_wall_ms"] == 0.25 and eager["timing_validity"]["wall"]["valid"]
+
+
+def test_version_comparison_checks_launch_identity_and_pairs_rounds(monkeypatch):
+    from scripts import compare_device
+    from torch_tilelang.compat import profiler
+
+    inputs = (torch.ones(4),)
+    names = (("old", "old"), ("new",))
+    samples = ((0.1, 0.2, 0.3, 0.4), (0.08, 0.16, 0.24, 0.32))
+
+    def prepare(index, model, batches):
+        part = SimpleNamespace(kernels=[SimpleNamespace(name=n) for n in names[index]], target_backend="ascend",
+                               fusion_decision=SimpleNamespace(reason="selected"))
+        return model, part
+
+    def capture(runners, args, device, rounds, *, raw):
+        assert args is inputs and rounds == 4 and raw
+        return profiler.KernelCapture(observed, samples)
+
+    monkeypatch.setattr(compare_device, "prepare", prepare)
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    tasks = ["old", "old", "new"]
+    monkeypatch.setattr(compare_device, "profile_device", lambda fn, calls: {"names_in_launch_order": tasks})
+    observed = names
+    row = compare_device.compare((0, 1), torch.relu, (inputs,), 4, verify_tasks=True)
+    assert row["verified_tasks"] == tasks
+    assert row["current"]["median_us"] == pytest.approx(200)
+    assert row["paired_change_pct"] == pytest.approx(-20)
+    tasks.insert(2, "copy")
+    with pytest.raises(RuntimeError, match="Unexpected device tasks"):
+        compare_device.compare((0, 1), torch.relu, (inputs,), 4, verify_tasks=True)
+    observed = (names[0], ("unexpected",))
+    with pytest.raises(RuntimeError, match="differ from current plan"):
+        compare_device.compare((0, 1), torch.relu, (inputs,), 4)

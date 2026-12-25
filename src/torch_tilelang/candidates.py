@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 import logging
 
 from torch import fx
@@ -15,7 +15,8 @@ from .layout import compute_device
 from .autotune import LoweredPlan, Schedule, VectorWidth, group_vector_width, group_width, schedule_module, tune
 from .config import GraphConfig, _ScheduleConfig
 from .horizontal import vector_core_budget
-from .frontend import BAG_RULE, import_partition
+from .frontend import import_partition
+from .lowering.rewrites import BAG_RULE
 from .fusion import KernelComparison, linear_relu_candidate, select_fusion
 from .fx_ops import bmm_nt, paired_index_args
 from .ops import normalization
@@ -73,17 +74,6 @@ def _applied(mod, rules):
     return tuple(labels)
 
 
-def _rewrite_graph(original):
-    # Partitioning may interleave placeholders with consumers. Moving only
-    # placeholders preserves the order of all computations and graph inputs.
-    graph = deepcopy(original.graph)
-    first = next(n for n in graph.nodes if n.op != "placeholder")
-    for node in list(graph.nodes):
-        if node.op == "placeholder":
-            first.prepend(node)
-    return fx.GraphModule(original, graph)
-
-
 def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
     options = {rule.option: True for rule in plan}
     horizontal = _horizontal_rules(plan)
@@ -91,7 +81,7 @@ def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
         cores = vector_core_budget(compute_device(args), _ScheduleConfig.num_cores)
         options["horizontal_capacity"] = schedule.width if schedule else cores
 
-    mod = import_partition(_rewrite_graph(original), args, **options)
+    mod = import_partition(original, args, **options)
     targeted = linear_relu_candidate(mod)
     if targeted is not None:
         mod = targeted
@@ -110,22 +100,31 @@ def _compile_plan(original, args, config, plan, *, schedule=None, pool=None):
     return build_runner(mod, config, kernel_pool=pool), labels
 
 
+def _build_variant(candidate, labels, horizontal, pool, compile_plan, schedule):
+    # Group width changes dataflow. Grid and thread changes only annotate TIR.
+    if schedule.width != candidate.default.width:
+        return compile_plan(schedule=schedule)
+    mod = candidate.mod if schedule == candidate.default else schedule_module(candidate.mod, horizontal, schedule)
+    return build_runner(mod, candidate.config, kernel_pool=pool), labels
+
+
 def profile_rewrites(original, selected, args, config: GraphConfig, *, reference=None, rules=REWRITES, pool=None, comparison=None):
+    """Test the composition first, then individual changes against the best plan."""
     reference = original if reference is None else reference
+    comparison = comparison or KernelComparison(selected)
     nodes = tuple(original.graph.nodes)
     active = tuple(rule for rule in rules if rule.applicable(nodes))
     if not active:
-        return comparison.finish(args) if comparison else selected
-    # Try composition first. If it fails, a single rewrite can still win.
+        return comparison.finish(args)
     plans = [active]
     if len(active) > 1:
         plans.extend((rule,) for rule in active)
     attempts = []
     pool = pool or KernelPool()
     for plan in plans:
-        horizontal = _horizontal_rules(plan)
+        compile_plan = partial(_compile_plan, original, args, config, plan, pool=pool)
         try:
-            candidate, labels = _compile_plan(original, args, config, plan, pool=pool)
+            candidate, labels = compile_plan()
             if candidate is None:
                 record("event", "rewrite", rules=[r.option for r in plan], result="no applicable lowering")
                 continue
@@ -138,24 +137,12 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
 
         # Never catch device execution errors as candidate compilation failures.
         if isinstance(candidate, LoweredPlan):
-            def compile_variant(schedule):
-                if schedule.width != candidate.default.width:
-                    return _compile_plan(original, args, config, plan, schedule=schedule, pool=pool)
-                mod = candidate.mod
-                if schedule != candidate.default:
-                    # Grid and thread changes leave the legalized graph intact.
-                    mod = schedule_module(mod, horizontal, schedule)
-                return build_runner(mod, config, kernel_pool=pool), labels
-
-            stage = comparison or KernelComparison(selected)
-            result, applied = tune(candidate, stage, args, reference, compile_variant, pool=pool)
+            compile_variant = partial(_build_variant, candidate, labels, _horizontal_rules(plan), pool, compile_plan)
+            result, applied = tune(candidate, comparison, args, reference, compile_variant, pool=pool)
             labels = applied or labels
-            selected = stage.finish(args)
-            comparison = None
+            selected = comparison.finish(args)
         else:
-            if comparison:
-                selected = comparison.finish(args)
-                comparison = None
+            selected = comparison.finish(args)
             result = select_fusion(selected.runner, candidate, args, reference=reference)
         selected.measurement_pending |= result.measurement_pending
         label = " + ".join(labels)
@@ -168,8 +155,7 @@ def profile_rewrites(original, selected, args, config: GraphConfig, *, reference
                 break
         else:
             attempts.append(f"{label} rejected: {decision.reason}")
-    if comparison:
-        selected = comparison.finish(args)
+    selected = comparison.finish(args)
     if pool.hits or pool.misses:
         attempts.append(f"kernel reuse {pool.hits}, compiler calls {pool.misses}")
     if attempts:

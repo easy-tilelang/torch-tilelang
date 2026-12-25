@@ -85,7 +85,7 @@
     .map-parts a:hover { border-color: var(--teal); }
     .map-parts strong, .map-parts code { display: block; }
     .map-parts strong { font-size: .94rem; }
-    .map-parts code { font-size: .8rem; color: var(--muted); }
+    .map-parts code { overflow-wrap: anywhere; font-size: .8rem; color: var(--muted); }
     .compile-targets { margin-block: .6rem; }
     .compile-targets code { display: block; font-size: .83rem; color: var(--muted); }
     .chip-target { display: flex; align-items: center; gap: .45rem; border-top: 1px solid #dcded1; padding-top: .55rem; color: #806024; font-weight: 600; font-size: .93rem; }
@@ -185,6 +185,7 @@
     .flow-io dt { color: var(--muted); font-size: .82rem; }
     .flow-io dd { margin: .15rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
     .flow-io code { font-size: .93em; }
+    .flow-note { color: var(--muted); margin-top: .9rem; font-size: .92rem; }
     .flow-sources { display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem 1rem; margin-top: 1rem; color: var(--muted); font-size: .88rem; }
     .flow-sources [data-preview] { font-family: var(--mono); overflow-wrap: anywhere; }
     .flow-sources .guide, .dep-note a { margin-left: auto; font-weight: 600; }
@@ -219,7 +220,7 @@
     .dep-filter select { max-width: 13rem; padding: .3rem .45rem; font: inherit; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: white; }
     .dep-graph { background: #f9fbf8; background-image: radial-gradient(#bbcdc080 .8px, transparent .8px); background-size: 13px 13px; }
     .dep-layers { display: grid; grid-template-columns: repeat(4, 1fr); padding-top: .9rem; color: var(--muted); font-weight: 600; font-size: .87rem; text-align: center; }
-    .dep-plot { position: relative; height: 25rem; }
+    .dep-plot { position: relative; height: 36rem; }
     .dep-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     .dep-edge { fill: none; stroke: #397869; stroke-width: 1.75; }
     .dep-edge.check { stroke: #96691d; stroke-dasharray: 5 3; }
@@ -239,7 +240,7 @@
     .dep-node button { padding: 0; border: 0; background: none; color: var(--ink); font-weight: 680; font-size: 1rem; line-height: 1.45; text-align: left; cursor: pointer; }
     .dep-node button::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
     .dep-node button:hover { color: var(--teal); }
-    .dep-node a { z-index: 1; font: .85rem/1.55 var(--mono); color: #305d4e; }
+    .dep-node a { z-index: 1; font: clamp(.66rem, 1.32vw, .85rem)/1.55 var(--mono); color: #305d4e; }
     .dep-note { gap: .8rem; margin: 0; padding: .73rem 1.15rem; border-top: 1px solid var(--line); background: #edf5ef; color: var(--ink); font-size: .94rem; }
     .dep-note strong, .dep-note a { flex: none; color: var(--teal); }
     .dep-note span { overflow-wrap: anywhere; }
@@ -256,17 +257,16 @@
       .dep-toolbar { padding: .6rem .8rem; }
       .dep-filter { margin-left: auto; }
       .dep-layers { display: none; }
-      .dep-plot { height: 44rem; }
+      .dep-plot { height: 56rem; }
       .dep-node { left: calc(5% + var(--mobile-column) * 52%); width: 38%; top: calc(var(--mobile-row) * 1rem); padding-inline: .55rem; }
       .dep-node button { font-size: .94rem; }
-      .dep-node a { font-size: .81rem; }
+      .dep-node a { font-size: clamp(.55rem, 2.7vw, .81rem); }
       .dep-note { flex-wrap: wrap; gap: .3rem; padding-inline: .75rem; }
       .dep-note span { order: 1; width: 100%; }
       .dep-group { grid-template-columns: 1fr; gap: .25rem; padding-inline: .85rem; }
     }
     @media (max-width: 370px) {
       .dep-node { padding-inline: .34rem; }
-      .dep-node a { font-size: .75rem; }
     }
     @media print {
       .dep-filter { display: none; }
@@ -511,10 +511,12 @@
           <div class="map-node internal">
             <div class="node-title"><h3>torch-tilelang</h3><small>项目内部</small></div>
             <div class="map-parts">
-              <a data-preview="partition" href="../src/torch_tilelang/backend.py"><strong>识别与分区</strong><code>backend.py</code></a>
+              <a data-preview="normalize" href="../src/torch_tilelang/fx_graph.py"><strong>规范化 FX 图</strong><code>fx_graph.py</code></a>
               <a data-preview="import" href="../src/torch_tilelang/frontend.py"><strong>FX 转 Relax</strong><code>frontend.py</code></a>
+              <a data-preview="optimizer" href="../src/torch_tilelang/optimizer.py"><strong>融合与选优</strong><code>optimizer.py</code></a>
               <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py"><strong>Ascend 调度</strong><code>schedule.py</code></a>
-              <a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py"><strong>图执行器</strong><code>runtime.py</code></a>
+              <a data-preview="execute-plan" href="../src/torch_tilelang/execution_plan.py"><strong>生成执行计划</strong><code>execution_plan.py</code></a>
+              <a data-preview="execute" href="../src/torch_tilelang/runtime.py"><strong>启动内核</strong><code>runtime.py</code></a>
             </div>
           </div>
           <span class="wire" aria-hidden="true"></span>
@@ -526,6 +528,7 @@
         </div>
         <div class="scope">
           <strong>使用参考</strong>
+          <a href="requirements.md">需求与验收</a>
           <a href="02_usage.md#options">后端选项</a>
           <a href="03_compilation.md#compile-targets">编译目标</a>
           <a href="operators.md#operators">算子支持表</a>
@@ -556,8 +559,10 @@
         <div><dt>划分子图</dt><dd>按执行顺序划分 FX 图</dd></div>
         <div><dt>输出</dt><dd><code>tilelang_partition_0</code></dd></div>
       </dl>
+      <p class="flow-note">后端只复制 FX 图结构，参数和张量仍指向原对象。原生调用保持原有执行顺序。</p>
       <div class="flow-sources">
         <span>源码</span>
+        <a data-preview="normalize" href="../src/torch_tilelang/fx_graph.py">normalize_graph</a>
         <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">partition_in_order</a>
         <a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">check_node</a>
         <a class="guide" href="03_compilation.md#partitioning">分区规则 →</a>
@@ -573,7 +578,9 @@
       <div class="flow-sources">
         <span>源码</span>
         <a data-preview="import" href="../src/torch_tilelang/frontend.py">import_partition</a>
+        <a data-preview="convert" href="../src/torch_tilelang/frontend.py">_Importer._converter</a>
         <a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">require_supported</a>
+        <a data-preview="rewrite-rules" href="../src/torch_tilelang/lowering/rewrites.py">converters</a>
         <a class="guide" href="03_compilation.md#input-contract">中间表示与输入约束 →</a>
       </div>
     </article>
@@ -585,7 +592,10 @@
       </dl>
       <div class="flow-sources">
         <span>源码</span>
+        <a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">build_runner</a>
+        <a data-preview="execute-plan" href="../src/torch_tilelang/execution_plan.py">_PlanBuilder.build</a>
         <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule_primfunc</a>
+        <a data-preview="submit" href="../src/torch_tilelang/runtime.py">TorchGraphRunner._submit</a>
         <a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compile_kernel</a>
         <a class="guide" href="03_compilation.md#scheduling">内核调度 →</a>
       </div>
@@ -593,13 +603,16 @@
     <article id="flow-validate" class="flow-panel">
       <dl class="flow-io">
         <div><dt>输入</dt><dd>基线方案和原始分区</dd></div>
-        <div><dt>构建候选</dt><dd>对照 PyTorch 校验基线和候选</dd></div>
-        <div><dt>输出</dt><dd>融合候选 · 1 个内核</dd></div>
+        <div><dt>构建候选</dt><dd>用原始 PyTorch 分区校验基线与候选</dd></div>
+        <div><dt>输出</dt><dd>融合成功时 · 1 个内核</dd></div>
       </dl>
+      <p class="flow-note">编译时，调度器按实际布局检查每个内核，执行器汇总被拒绝的函数符号。若只有部分融合组被拒绝，后端在原分组图中展开这些组，保留其余组，再编译并校验整个分区。</p>
       <div class="flow-sources">
         <span>源码</span>
-        <a data-preview="validate" href="../src/torch_tilelang/fusion.py">validate_runner</a>
-        <a data-preview="candidate" href="../src/torch_tilelang/fusion.py">make_fusion_candidate</a>
+        <a data-preview="compile-fusion" href="../src/torch_tilelang/optimizer.py">_fusion_runners</a>
+        <a data-preview="candidate" href="../src/torch_tilelang/fusion.py">group_operations → lower_groups</a>
+        <a data-preview="partial" href="../src/torch_tilelang/fusion.py">partial_fusion_candidate</a>
+        <a data-preview="validate" href="../src/torch_tilelang/validation.py">validate_runner</a>
         <a class="guide" href="03_compilation.md#fusion-candidates">融合与校验 →</a>
       </div>
     </article>
@@ -607,25 +620,28 @@
       <dl class="flow-io">
         <div><dt>输入</dt><dd>通过校验的方案</dd></div>
         <div><dt>比较耗时</dt><dd>比较设备计算内核累计耗时</dd></div>
-        <div><dt>输出</dt><dd>选用融合方案或保留基线</dd></div>
+        <div><dt>输出</dt><dd>收益稳定时采用融合方案</dd></div>
       </dl>
+      <p class="flow-note">后端交替采样，逐次累加整个分区的计算内核时间。即使三次启动合并为一次，若降幅不稳定也会保留对照方案。</p>
       <div class="flow-sources">
         <span>源码</span>
         <a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">capture_kernel_plans</a>
         <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">KernelComparison.measure</a>
+        <a data-preview="score" href="../src/torch_tilelang/scoring.py">kernel_decision</a>
         <a class="guide" href="03_compilation.md#selection-timing">测量与选择规则 →</a>
       </div>
     </article>
     <article id="flow-launch" class="flow-panel">
       <dl class="flow-io">
         <div><dt>输入</dt><dd><code>x [7, 65] · bias [65]</code></dd></div>
-        <div><dt>执行计划</dt><dd>核对本批输入后复用计划和内核参数槽位</dd></div>
+        <div><dt>执行计划</dt><dd>核对本批输入，按计划分配槽位并启动内核</dd></div>
         <div><dt>输出</dt><dd>PyTorch 张量 [7, 65]</dd></div>
       </dl>
+      <p class="flow-note">只有当前输入规格、存储布局和执行条件匹配时才复用计划。每次执行都使用当前批次的张量和当前流。</p>
       <div class="flow-sources">
         <span>源码</span>
-        <a data-preview="signature" href="../src/torch_tilelang/backend.py">forward</a>
-        <a data-preview="execute" href="../src/torch_tilelang/runtime.py">_execute_validated</a>
+        <a data-preview="signature" href="../src/torch_tilelang/partition.py">CompiledPartition.forward</a>
+        <a data-preview="execute" href="../src/torch_tilelang/runtime.py">TorchGraphRunner._execute_validated</a>
         <a class="guide" href="03_compilation.md#partition-plans">执行计划复用 →</a>
       </div>
     </article>
@@ -683,7 +699,7 @@
 <section id="modules" class="content-section" aria-labelledby="modules-title">
   <div class="section-heading">
     <h2 id="modules-title"><svg class="section-icon" aria-hidden="true"><use href="#i-modules"/></svg>模块依赖</h2>
-    <p>箭头从调用方指向依赖项。点选模块名可聚焦，再次点选可恢复全图。</p>
+    <p>图中列出主要调用，箭头从调用方指向依赖项。点选模块名可聚焦，再次点选可恢复全图。</p>
   </div>
   <div class="dep-map">
     <div class="dep-toolbar">
@@ -691,7 +707,7 @@
       <label class="dep-filter" hidden>聚焦模块 <select id="dep-focus"><option value="">全部模块</option></select></label>
     </div>
     <div class="dep-graph" hidden>
-      <div class="dep-layers" aria-hidden="true"><span>Dynamo 后端</span><span>配置、转换与执行</span><span>校验、调度与编译</span><span>规则与工具</span></div>
+      <div class="dep-layers" aria-hidden="true"><span>分区与优化</span><span>图转换与执行</span><span>规则与计划</span><span>异常与算子调度</span></div>
       <div class="dep-plot" role="group" aria-label="项目模块关键直接依赖图">
         <svg class="dep-wires" aria-hidden="true">
           <defs>
@@ -699,46 +715,70 @@
             <marker id="dep-check-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8z" fill="#96691d"/></marker>
           </defs>
         </svg>
-        <div class="dep-node entry" data-node="backend" data-guide="03_compilation.md#partitioning" style="--column:0; --row:9.35; --mobile-column:0; --mobile-row:2.9">
+        <div class="dep-node entry" data-node="backend" data-guide="03_compilation.md#partitioning" style="--column:0; --row:8; --mobile-column:0; --mobile-row:3">
           <button type="button" aria-pressed="false">后端入口</button><a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py</a>
         </div>
-        <div class="dep-node" data-node="config" data-guide="02_usage.md#options" style="--column:1; --row:2.6; --mobile-column:1; --mobile-row:2.9">
+        <div class="dep-node" data-node="config" data-guide="02_usage.md#options" style="--column:0; --row:3; --mobile-column:1; --mobile-row:3">
           <button type="button" aria-pressed="false">编译配置</button><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a>
         </div>
-        <div class="dep-node" data-node="frontend" data-guide="03_compilation.md#input-contract" style="--column:1; --row:7.1; --mobile-column:1; --mobile-row:7.6">
-          <button type="button" aria-pressed="false">FX 图转换</button><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a>
+        <div class="dep-node" data-node="graph" data-guide="03_compilation.md#partitioning" style="--column:1; --row:3; --mobile-column:0; --mobile-row:8">
+          <button type="button" aria-pressed="false">规范化 FX 图</button><a data-preview="normalize" href="../src/torch_tilelang/fx_graph.py">fx_graph.py</a>
         </div>
-        <div class="dep-node" data-node="ordered" data-guide="03_compilation.md#partitioning" style="--column:1; --row:11.6; --mobile-column:0; --mobile-row:7.6">
+        <div class="dep-node" data-node="ordered" data-guide="03_compilation.md#partitioning" style="--column:1; --row:8; --mobile-column:1; --mobile-row:8">
           <button type="button" aria-pressed="false">有序分区</button><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a>
         </div>
-        <div class="dep-node" data-node="runtime" data-guide="03_compilation.md#partition-plans" style="--column:1; --row:16.7; --mobile-column:0; --mobile-row:17.6">
-          <button type="button" aria-pressed="false">图执行器</button><a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py">runtime.py</a>
+        <div class="dep-node" data-node="partition" data-guide="03_compilation.md#partition-plans" style="--column:0; --row:13; --mobile-column:0; --mobile-row:13">
+          <button type="button" aria-pressed="false">复用分区计划</button><a data-preview="signature" href="../src/torch_tilelang/partition.py">partition.py</a>
         </div>
-        <div class="dep-node" data-node="registry" data-guide="operators.md#operator-registry" style="--column:2; --row:4.6; --mobile-column:1; --mobile-row:12.6">
+        <div class="dep-node" data-node="optimizer" data-guide="03_compilation.md#fusion-candidates" style="--column:0; --row:18; --mobile-column:0; --mobile-row:18">
+          <button type="button" aria-pressed="false">构建与选优</button><a data-preview="optimizer" href="../src/torch_tilelang/optimizer.py">optimizer.py</a>
+        </div>
+        <div class="dep-node" data-node="frontend" data-guide="03_compilation.md#input-contract" style="--column:1; --row:13; --mobile-column:1; --mobile-row:13">
+          <button type="button" aria-pressed="false">FX 图转换</button><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a>
+        </div>
+        <div class="dep-node" data-node="registry" data-guide="operators.md#operator-registry" style="--column:2; --row:3; --mobile-column:1; --mobile-row:18">
           <button type="button" aria-pressed="false">算子准入</button><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">registry.py</a>
         </div>
-        <div class="dep-node check" data-node="fusion" data-guide="03_compilation.md#fusion-candidates" style="--column:2; --row:9.35; --mobile-column:1; --mobile-row:23.3">
-          <button type="button" aria-pressed="false">数值校验与融合</button><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a>
+        <div class="dep-node" data-node="candidates" data-guide="03_compilation.md#fusion-candidates" style="--column:0; --row:23; --mobile-column:0; --mobile-row:23">
+          <button type="button" aria-pressed="false">图改写候选</button><a data-preview="candidates" href="../src/torch_tilelang/candidates.py">candidates.py</a>
         </div>
-        <div class="dep-node" data-node="schedule" data-guide="03_compilation.md#scheduling" style="--column:2; --row:16.7; --mobile-column:0; --mobile-row:23.3">
+        <div class="dep-node" data-node="autotune" data-guide="03_compilation.md#partition-plans" style="--column:0; --row:28; --mobile-column:0; --mobile-row:28">
+          <button type="button" aria-pressed="false">水平调优</button><a data-preview="autotune" href="../src/torch_tilelang/autotune.py">autotune.py</a>
+        </div>
+        <div class="dep-node" data-node="fusion" data-guide="03_compilation.md#fusion-candidates" style="--column:1; --row:18; --mobile-column:1; --mobile-row:23">
+          <button type="button" aria-pressed="false">融合与比较</button><a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a>
+        </div>
+        <div class="dep-node check" data-node="scoring" data-guide="03_compilation.md#selection-timing" style="--column:2; --row:13; --mobile-column:1; --mobile-row:28">
+          <button type="button" aria-pressed="false">收益判定</button><a data-preview="score" href="../src/torch_tilelang/scoring.py">scoring.py</a>
+        </div>
+        <div class="dep-node check" data-node="validation" data-guide="03_compilation.md#fusion-candidates" style="--column:2; --row:18; --mobile-column:1; --mobile-row:33">
+          <button type="button" aria-pressed="false">校验输出</button><a data-preview="validate" href="../src/torch_tilelang/validation.py">validation.py</a>
+        </div>
+        <div class="dep-node" data-node="runtime" data-guide="03_compilation.md#scheduling" style="--column:1; --row:23; --mobile-column:0; --mobile-row:33">
+          <button type="button" aria-pressed="false">编译与执行</button><a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py</a>
+        </div>
+        <div class="dep-node" data-node="plan" data-guide="03_compilation.md#scheduling" style="--column:2; --row:23; --mobile-column:0; --mobile-row:38">
+          <button type="button" aria-pressed="false">执行计划</button><a data-preview="execute-plan" href="../src/torch_tilelang/execution_plan.py">execution_plan.py</a>
+        </div>
+        <div class="dep-node" data-node="schedule" data-guide="03_compilation.md#scheduling" style="--column:2; --row:28; --mobile-column:0; --mobile-row:43">
           <button type="button" aria-pressed="false">调度分派</button><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a>
         </div>
-        <div class="dep-node" data-node="compiler" data-guide="03_compilation.md#compile-targets" style="--column:2; --row:22.8; --mobile-column:1; --mobile-row:17.6">
+        <div class="dep-node" data-node="compiler" data-guide="03_compilation.md#compile-targets" style="--column:1; --row:28; --mobile-column:0; --mobile-row:48">
           <button type="button" aria-pressed="false">内核编译</button><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">tilelang.py</a>
         </div>
-        <div class="dep-node check" data-node="profiler" data-guide="03_compilation.md#selection-timing" style="--column:3; --row:3.1; --mobile-column:1; --mobile-row:29.3">
+        <div class="dep-node check" data-node="profiler" data-guide="03_compilation.md#selection-timing" style="--column:2; --row:8; --mobile-column:1; --mobile-row:38">
           <button type="button" aria-pressed="false">设备计时</button><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">profiler.py</a>
         </div>
-        <div class="dep-node check" data-node="errors" data-guide="03_compilation.md#selection-timing" style="--column:3; --row:7.7; --mobile-column:1; --mobile-row:35.3">
-          <button type="button" aria-pressed="false">计时异常</button><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a>
+        <div class="dep-node check" data-node="errors" data-guide="03_compilation.md#fusion-candidates" style="--column:3; --row:11; --mobile-column:1; --mobile-row:43">
+          <button type="button" aria-pressed="false">异常类型</button><a data-preview="errors" href="../src/torch_tilelang/errors.py">errors.py</a>
         </div>
-        <div class="dep-node" data-node="elementwise" data-guide="operators.md#elementwise" style="--column:3; --row:12.6; --mobile-column:0; --mobile-row:29.3">
+        <div class="dep-node" data-node="elementwise" data-guide="operators.md#elementwise" style="--column:3; --row:23; --mobile-column:1; --mobile-row:48">
           <button type="button" aria-pressed="false">逐元素调度</button><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a>
         </div>
-        <div class="dep-node" data-node="softmax" data-guide="operators.md#reductions" style="--column:3; --row:17.5; --mobile-column:0; --mobile-row:41.2">
+        <div class="dep-node" data-node="softmax" data-guide="operators.md#reductions" style="--column:3; --row:28; --mobile-column:0; --mobile-row:53">
           <button type="button" aria-pressed="false">末轴 Softmax</button><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a>
         </div>
-        <div class="dep-node" data-node="operators" data-guide="operators.md#operators" style="--column:3; --row:22.4; --mobile-column:0; --mobile-row:35.3">
+        <div class="dep-node" data-node="operators" data-guide="operators.md#operators" style="--column:3; --row:33; --mobile-column:1; --mobile-row:53">
           <button type="button" aria-pressed="false">归约与矩阵乘</button><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a>
         </div>
       </div>
@@ -749,17 +789,32 @@
       <div class="dep-group" data-from="backend">
         <h4>后端入口 · <a data-preview="partition" href="../src/torch_tilelang/backend.py">backend.py</a></h4>
         <ul>
-          <li data-to="config" data-wide="across" data-narrow="across"><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a><span>GraphConfig</span></li>
-          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>import_partition</span></li>
-          <li data-to="ordered" data-wide="across" data-narrow="down"><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a><span>partition_in_order</span></li>
-          <li data-to="runtime" data-wide="across" data-narrow="left-rail"><a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">runtime.py</a><span>build_runner</span></li>
-          <li data-to="fusion" data-wide="across" data-narrow="over-right" data-check><a data-preview="validate" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>validate_runner</span></li>
+          <li data-to="config" data-wide="up" data-narrow="across"><a data-preview="config" href="../src/torch_tilelang/config.py">config.py</a><span>GraphConfig</span></li>
+          <li data-to="graph" data-wide="across" data-narrow="down"><a data-preview="normalize" href="../src/torch_tilelang/fx_graph.py">fx_graph.py</a><span>normalize_graph</span></li>
+          <li data-to="ordered" data-wide="across" data-narrow="across"><a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a><span>partition_in_order</span></li>
+          <li data-to="partition" data-wide="down" data-narrow="left-rail"><a data-preview="partition-init" href="../src/torch_tilelang/partition.py">partition.py</a><span>CompiledPartition</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="ordered">
         <h4>有序分区 · <a data-preview="ordered" href="../src/torch_tilelang/ordered.py">ordered.py</a></h4>
         <ul>
-          <li data-to="registry" data-wide="across" data-narrow="across"><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>check_node</span></li>
+          <li data-to="registry" data-wide="across" data-narrow="right-rail"><a data-preview="registry" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>check_node</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="partition">
+        <h4>复用分区计划 · <a data-preview="prepare" href="../src/torch_tilelang/partition.py">partition.py</a></h4>
+        <ul>
+          <li data-to="optimizer" data-wide="down" data-narrow="down"><a data-preview="optimizer" href="../src/torch_tilelang/optimizer.py">optimizer.py</a><span>prepare_partition</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="optimizer">
+        <h4>构建与选优 · <a data-preview="compile-fusion" href="../src/torch_tilelang/optimizer.py">optimizer.py</a></h4>
+        <ul>
+          <li data-to="frontend" data-wide="across" data-narrow="across"><a data-preview="import" href="../src/torch_tilelang/frontend.py">frontend.py</a><span>import_partition</span></li>
+          <li data-to="runtime" data-wide="across" data-narrow="left-rail"><a data-preview="build-runner" href="../src/torch_tilelang/runtime.py">runtime.py</a><span>build_runner</span></li>
+          <li data-to="validation" data-wide="bridge" data-narrow="across" data-check><a data-preview="validate" href="../src/torch_tilelang/validation.py">validation.py</a><span>validate_runner</span></li>
+          <li data-to="fusion" data-wide="across" data-narrow="across"><a data-preview="candidate" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>group_operations → lower_groups</span></li>
+          <li data-to="candidates" data-wide="down" data-narrow="down"><a data-preview="candidates" href="../src/torch_tilelang/candidates.py">candidates.py</a><span>profile_rewrites</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="frontend">
@@ -768,33 +823,48 @@
           <li data-to="registry" data-wide="across" data-narrow="down"><a data-preview="require" href="../src/torch_tilelang/capabilities/registry.py">capabilities/registry.py</a><span>require_supported</span></li>
         </ul>
       </div>
-      <div class="dep-group" data-from="runtime">
-        <h4>图执行器 · <a data-preview="execute-plan" href="../src/torch_tilelang/runtime.py">runtime.py</a></h4>
+      <div class="dep-group" data-from="candidates">
+        <h4>图改写候选 · <a data-preview="candidates" href="../src/torch_tilelang/candidates.py">candidates.py</a></h4>
         <ul>
-          <li data-to="schedule" data-wide="across" data-narrow="down"><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a><span>schedule_primfunc</span></li>
-          <li data-to="compiler" data-wide="across" data-narrow="across"><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py</a><span>compile_kernel</span></li>
-          <li data-to="fusion" data-wide="across" data-narrow="across" data-check><a data-preview="reductions" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>reduction_flags</span></li>
-        </ul>
-      </div>
-      <div class="dep-group" data-from="schedule">
-        <h4>调度分派 · <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedule.py</a></h4>
-        <ul>
-          <li data-to="elementwise" data-wide="across" data-narrow="down"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">elementwise.py</a><span>schedule_elementwise</span></li>
-          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">softmax.py</a><span>try_schedule_softmax</span></li>
-          <li data-to="operators" data-wide="across" data-narrow="left-rail"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">operators.py</a><span>try_schedule_reduction / try_schedule_gemm</span></li>
+          <li data-to="fusion" data-wide="across" data-narrow="across"><a data-preview="finish" href="../src/torch_tilelang/fusion.py">fusion.py</a><span>KernelComparison.finish</span></li>
+          <li data-to="autotune" data-wide="down" data-narrow="down"><a data-preview="autotune" href="../src/torch_tilelang/autotune.py">autotune.py</a><span>tune</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="fusion">
-        <h4>数值校验与融合 · <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a></h4>
+        <h4>融合与比较 · <a data-preview="fusion" href="../src/torch_tilelang/fusion.py">fusion.py</a></h4>
         <ul>
-          <li data-to="profiler" data-wide="across" data-narrow="down" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>capture_kernel_plans</span></li>
-          <li data-to="errors" data-wide="across" data-narrow="right-rail" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>MeasurementUnavailableError</span></li>
+          <li data-to="profiler" data-wide="across" data-narrow="right-rail" data-check><a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a><span>capture_kernel_plans</span></li>
+          <li data-to="scoring" data-wide="across" data-narrow="down" data-check><a data-preview="score" href="../src/torch_tilelang/scoring.py">scoring.py</a><span>kernel_decision</span></li>
+          <li data-to="validation" data-wide="across" data-narrow="right-rail" data-check><a data-preview="validate" href="../src/torch_tilelang/validation.py">validation.py</a><span>validate_runner</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="runtime">
+        <h4>编译与执行 · <a data-preview="execute" href="../src/torch_tilelang/runtime.py">runtime.py</a></h4>
+        <ul>
+          <li data-to="plan" data-wide="across" data-narrow="down"><a data-preview="build-plan" href="../src/torch_tilelang/execution_plan.py">execution_plan.py</a><span>build_execution_plan</span></li>
+          <li data-to="schedule" data-wide="across" data-narrow="left-rail"><a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedules/ascend/schedule.py</a><span>schedule_primfunc</span></li>
+          <li data-to="compiler" data-wide="down" data-narrow="left-rail"><a data-preview="compile" href="../src/torch_tilelang/compat/tilelang.py">compat/tilelang.py</a><span>compile_kernel</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="plan">
+        <h4>执行计划 · <a data-preview="execute-plan" href="../src/torch_tilelang/execution_plan.py">execution_plan.py</a></h4>
+        <ul>
+          <li data-to="validation" data-wide="up" data-narrow="across" data-check><a data-preview="reductions" href="../src/torch_tilelang/validation.py">validation.py</a><span>reduction_flags</span></li>
+        </ul>
+      </div>
+      <div class="dep-group" data-from="schedule">
+        <h4>调度分派 · <a data-preview="schedule" href="../src/torch_tilelang/schedules/ascend/schedule.py">schedules/ascend/schedule.py</a></h4>
+        <ul>
+          <li data-to="errors" data-wide="across" data-narrow="across"><a data-preview="schedule-error" href="../src/torch_tilelang/errors.py">errors.py</a><span>UnsupportedScheduleError</span></li>
+          <li data-to="elementwise" data-wide="across" data-narrow="across"><a data-preview="elementwise" href="../src/torch_tilelang/schedules/ascend/elementwise.py">schedules/ascend/elementwise.py</a><span>schedule_elementwise</span></li>
+          <li data-to="softmax" data-wide="across" data-narrow="left-rail"><a data-preview="softmax" href="../src/torch_tilelang/schedules/ascend/softmax.py">schedules/ascend/softmax.py</a><span>try_schedule_softmax</span></li>
+          <li data-to="operators" data-wide="across" data-narrow="across"><a data-preview="operators" href="../src/torch_tilelang/schedules/ascend/operators.py">schedules/ascend/operators.py</a><span>try_schedule_reduction / try_schedule_gemm</span></li>
         </ul>
       </div>
       <div class="dep-group" data-from="profiler">
         <h4>设备计时 · <a data-preview="measure" href="../src/torch_tilelang/compat/profiler.py">compat/profiler.py</a></h4>
         <ul>
-          <li data-to="errors" data-wide="down" data-narrow="down" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>MeasurementUnavailableError</span></li>
+          <li data-to="errors" data-wide="across" data-narrow="down" data-check><a data-preview="error" href="../src/torch_tilelang/errors.py">errors.py</a><span>MeasurementUnavailableError</span></li>
         </ul>
       </div>
     </details>
@@ -847,8 +917,11 @@
           let d;
           if (route === 'down') {
             d = `M ${a.cx} ${a.bottom} V ${b.top}`;
-          } else if (route === 'over-right') {
-            d = `M ${a.cx} ${a.top} V ${a.top / 2} H ${rail} V ${b.cy - 6} H ${b.right}`;
+          } else if (route === 'up') {
+            d = `M ${a.cx} ${a.top} V ${b.bottom}`;
+          } else if (route === 'bridge') {
+            const y = a.top - (a.cy - a.top) / 4;
+            d = `M ${a.cx + 16} ${a.top} V ${y} H ${b.cx} V ${b.top}`;
           } else if (route === 'right-rail') {
             d = `M ${a.right} ${a.cy + 6} H ${rail} V ${b.cy} H ${b.right}`;
           } else if (route === 'left-rail') {
@@ -954,34 +1027,39 @@
 {
   "partition": {
     "file": "../src/torch_tilelang/backend.py",
-    "symbol": "make_backend",
-    "start": 480,
+    "symbol": "_partition",
+    "start": 45,
     "lines": [
-      "        report = GraphReport()",
-      "        planned = partition_in_order(partitioned, placeholders, validate_inputs, report, sources)",
-      "        if not planned:",
-      "            return publish(_fallback(original, \"Graph has no supported Ascend partitions\", report))",
-      "        for name, (node_names, targets) in planned.items():",
-      "            status = PartitionReport(name, target_backend=context.module.name, node_names=node_names, targets=targets)",
-      "            report.partitions.append(status)",
-      "            region = partitioned.get_submodule(name)",
-      "            reference = sources.reference(region)",
-      "            partitioned.set_submodule(name, _CompiledPartition(region, local_config, status, reference=reference))"
+      "def _partition(gm, example_inputs, config, target, report):",
+      "    if _has_forward_hooks(gm):",
+      "        report.fallback_reason = \"Graph contains forward hooks\"",
+      "        return None, None",
+      "    graph, inputs, sources = normalize_graph(gm, example_inputs)",
+      "    regions = partition_in_order(graph, inputs, validate_inputs, report, sources)",
+      "    if not regions:",
+      "        report.fallback_reason = \"Graph has no supported Ascend partitions\"",
+      "        return None, None",
+      "",
+      "    for name, (nodes, targets) in regions.items():",
+      "        status = PartitionReport(name, target_backend=target, node_names=nodes, targets=targets)",
+      "        report.partitions.append(status)",
+      "        region = graph.get_submodule(name)",
+      "        graph.set_submodule(name, CompiledPartition(region, config, status, reference=sources.reference(region)))",
+      "    return graph, sources"
     ]
   },
   "signature": {
-    "file": "../src/torch_tilelang/backend.py",
-    "symbol": "_CompiledPartition.forward",
-    "start": 346,
+    "file": "../src/torch_tilelang/partition.py",
+    "symbol": "CompiledPartition.forward",
+    "start": 199,
     "lines": [
       "    def forward(self, *args):",
-      "        signature = None if requires_native_dispatch(args, view_inputs=self._view_inputs) else _signature(",
-      "            args, transpose_views=self._has_transpose_views, previous=self._reported_plan",
-      "        )",
+      "        signature = input_signature(args, view_inputs=self._view_inputs, previous=self._reported_plan)",
       "        with self._compile_lock:",
       "            plan, cached = self._select_plan(signature, args)",
       "            if plan is not self._reported_plan:",
-      "                self._publish_plan(plan)",
+      "                self.report.publish(plan, self._target_backend)",
+      "                self._reported_plan = plan",
       "            if self.report.compiled:",
       "                self.report.compiled_calls += 1",
       "            elif self.report.fallback_reason is None:",
@@ -998,38 +1076,76 @@
   "import": {
     "file": "../src/torch_tilelang/frontend.py",
     "symbol": "import_partition",
-    "start": 764,
+    "start": 268,
     "lines": [
       "def import_partition(gm, example_inputs, **options):",
       "    \"\"\"Import a baseline or rewrite with the Ascend scheduling contract enabled.\"\"\"",
-      "    return _import_fx(gm, example_inputs, matrix_matmul_only=True, for_partition=True, **options)"
+      "    return _import_fx(gm, example_inputs, matrix_matmul_only=True, for_partition=True, **options)",
+      "",
+      "",
+      "def _import_fx(",
+      "    gm, example_inputs, *, matrix_matmul_only, for_partition, require_npu=False, fuse_bags=False, fuse_gather=False, fuse_normalization=False,",
+      "    horizontal_capacity=_ScheduleConfig.num_cores,",
+      "):",
+      "    transpose_views = any(transpose_view_input(node) is not None for node in gm.graph.nodes)",
+      "    device = validate_inputs(",
+      "        example_inputs, require_npu=require_npu, allow_storage_offset=True, allow_transpose=True, transpose_views=transpose_views",
+      "    )",
+      "    amp_dtype = autocast_dtype(device)",
+      "",
+      "    if _has_forward_hooks(gm):",
+      "        raise UnsupportedGraphError(\"Graph conversion does not support modules with forward hooks\")",
+      "    gm, inputs = _prepare_graph(gm, example_inputs, horizontal=fuse_bags)",
+      "    options = {\"fuse_bags\": fuse_bags, \"fuse_gather\": fuse_gather, \"fuse_normalization\": fuse_normalization}",
+      "    rules = rewrites.converters(gm, inputs, **options, horizontal_capacity=horizontal_capacity)",
+      "    importer = _Importer(matrix_matmul_only=matrix_matmul_only, for_partition=for_partition, rules=rules)",
+      "    mod = importer.convert(gm, inputs, amp_dtype)",
+      "    attrs = _precision_attrs(importer, inputs, device, amp_dtype) | views.layout_attrs(gm, inputs, importer)",
+      "    mod = tvm.transform.Sequential([",
+      "        relax.transform.LegalizeOps(elementwise.LEGALIZERS),",
+      "        relax.transform.AnnotateTIROpPattern(),",
+      "        relax.transform.DeadCodeElimination(),",
+      "    ])(mod)",
+      "    if attrs:",
+      "        mod[\"main\"] = mod[\"main\"].with_attrs(attrs)",
+      "    record(\"lowered\", mod, importer.env, [key for key, enabled in options.items() if enabled])",
+      "    return mod"
     ]
   },
   "execute-plan": {
-    "file": "../src/torch_tilelang/runtime.py",
-    "symbol": "TorchGraphRunner._build_execution_plan",
-    "start": 563,
+    "file": "../src/torch_tilelang/execution_plan.py",
+    "symbol": "_PlanBuilder.build",
+    "start": 292,
     "lines": [
-      "            read = _read_operands(operands, transposed_inputs)",
-      "            if not returns_tuple:",
-      "                shape, dtype = allocations[0]",
-      "",
-      "            def launch(values, device):",
-      "                if not returns_tuple:",
-      "                    output = torch.empty(shape, dtype=dtype, device=device)",
-      "                    kernels[key](*(read(values) + (output,)))",
-      "                    return output.t() if transposed_outputs else output",
-      "                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)",
-      "                kernels[key](*(read(values) + outputs))",
-      "                if transposed_outputs:",
-      "                    outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))",
-      "                return outputs"
+      "    def build(self):",
+      "        result = self.visit(self.main.body)",
+      "        # A packed tuple or view takes ownership before its source slot expires.",
+      "        releases = [[] for _ in self.steps]",
+      "        for slot, index in enumerate(self.last_use):",
+      "            if slot != result and index >= 0:",
+      "                releases[index].append(slot)",
+      "        steps = tuple((dest, run, tuple(dead)) for (dest, run), dead in zip(self.steps, releases, strict=True))",
+      "        functions = {key: key.specialize(self.mod[key.name], width) for key, width in self.widths.items()}",
+      "        has_reduction, output_reductions = reduction_flags(self.mod)",
+      "        return ExecutionPlan(",
+      "            input_specs=self.inputs,",
+      "            input_layouts=tuple(self.layouts[:len(self.inputs)]),",
+      "            reshape_inputs=tuple(sorted(self.reshape_inputs)),",
+      "            constants=self.constants,",
+      "            output_specs=self.output_specs,",
+      "            functions=functions,",
+      "            launches=tuple(self.launches),",
+      "            steps=steps,",
+      "            result_slot=result,",
+      "            has_reduction=has_reduction,",
+      "            output_reductions=output_reductions,",
+      "        )"
     ]
   },
   "execute": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "TorchGraphRunner._execute_validated",
-    "start": 727,
+    "start": 387,
     "lines": [
       "    def _execute_validated(self, args, device):",
       "        \"\"\"Run after direct validation or an exact partition plan match.",
@@ -1042,11 +1158,12 @@
       "        # The existing kernel adapter supplies Torch's current NPU stream to",
       "        # TVM-FFI. Keep raw Torch tensors at this boundary instead of wrapping",
       "        # them in TVM tensors, which would bypass that exchange hook.",
-      "        context = torch.npu.device(device) if device.type == \"npu\" else torch.device(device)",
+      "        context = torch.npu.device(device.index) if device.type == \"npu\" else torch.device(device)",
       "        with context:",
       "            _record_input_stream(args, device)",
+      "            launches = self._launches",
       "            for destination, execute, releases in self._execution_plan:",
-      "                values[destination] = execute(values, device)",
+      "                values[destination] = execute(values, device, launches)",
       "                for slot in releases:",
       "                    values[slot] = None",
       "            return values[self._result_slot]"
@@ -1055,7 +1172,7 @@
   "build-runner": {
     "file": "../src/torch_tilelang/runtime.py",
     "symbol": "build_runner",
-    "start": 748,
+    "start": 409,
     "lines": [
       "def build_runner(",
       "    mod: tvm.IRModule,",
@@ -1079,10 +1196,17 @@
     ]
   },
   "validate": {
-    "file": "../src/torch_tilelang/fusion.py",
+    "file": "../src/torch_tilelang/validation.py",
     "symbol": "validate_runner",
-    "start": 203,
+    "start": 114,
     "lines": [
+      "def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]) -> None:",
+      "    \"\"\"Check output values, layout and storage aliasing on real inputs.",
+      "",
+      "    Runtime/device errors intentionally escape. Only numerical or output-contract",
+      "    mismatches become GraphValidationError. Only optional candidates may be discarded.",
+      "    \"\"\"",
+      "    with torch.no_grad():",
       "        expected = reference(*inputs)",
       "        # Even a plan with no view instructions can accidentally expose an",
       "        # input or reuse an output. Cloning loses those aliases and may also",
@@ -1105,62 +1229,47 @@
   },
   "candidate": {
     "file": "../src/torch_tilelang/fusion.py",
-    "symbol": "make_fusion_candidate",
-    "start": 50,
+    "symbol": "group_operations → lower_groups",
+    "start": 29,
     "lines": [
+      "def group_operations(mod: tvm.IRModule) -> tvm.IRModule:",
+      "    \"\"\"Return the original module by identity when FuseOps found no work.\"\"\"",
       "    grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)",
-      "    # FuseTIR can simplify aliases even without a fusion group. Check what",
-      "    # FuseOps grouped before those changes disguise a duplicate plan.",
-      "    if not any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get(\"Primitive\")",
-      "               for fn in grouped.functions.values()):",
-      "        return mod",
+      "    # FuseTIR may simplify aliases even without a group. Avoid timing duplicates.",
+      "    if any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get(\"Primitive\") for fn in grouped.functions.values()):",
+      "        return grouped",
+      "    return mod",
+      "",
+      "",
+      "def lower_groups(original, grouped, label=\"FuseOps + FuseTIR\") -> tvm.IRModule:",
+      "    \"\"\"Lower a grouping to TIR. Target scheduling still has to prove it legal.\"\"\"",
       "    fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)",
-      "    record(\"fused\", mod, grouped, fused, \"FuseOps + FuseTIR\")",
+      "    record(\"fused\", original, grouped, fused, label)",
       "    return fused"
     ]
   },
   "fusion": {
     "file": "../src/torch_tilelang/fusion.py",
     "symbol": "KernelComparison.measure",
-    "start": 367,
+    "start": 224,
     "lines": [
       "    def measure(self, trials, args, measure):",
-      "        runners = [self.selected.runner]",
-      "        if self.candidate is not None:",
-      "            runners.append(self.candidate)",
+      "        runners = self._graphs()",
       "        plans = [*runners, *(runner for _, runner in self.alternatives)]",
       "        all_plans = [*plans, *trials]",
       "        samples = self.selected.measure(all_plans, args, measure)",
       "        record(\"samples\", all_plans, samples)",
-      "        # All variants compete against the same starting plan. Comparing",
-      "        # against the last winner would compound the threshold at every step.",
-      "        times = list(samples[:len(runners)])",
-      "        for offset, (index, runner) in enumerate(self.alternatives, len(runners)):",
-      "            decision = _kernel_decision(samples[index], samples[offset], same_graph=True)",
-      "            record(\"event\", \"elementwise schedule\", runner=runner, decision=decision)",
-      "            if decision.accepted and statistics.median(samples[offset]) \u003c statistics.median(times[index]):",
-      "                runners[index], times[index] = runner, samples[offset]",
+      "        winners = _best_schedules(runners, self.alternatives, samples)",
+      "        base = self._select_graph(winners)",
+      "        self.fusions.clear()",
       "        self.alternatives.clear()",
-      "        self.selected.runner = runners[0]",
-      "        base = times[0]",
-      "        if self.candidate is not None:",
-      "            self.candidate = runners[1]",
-      "            decision = _kernel_decision(base, times[1])",
-      "            if self.retry_reason:",
-      "                decision = replace(decision, reason=f\"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})\")",
-      "            record(\"event\", \"initial fusion\", runner=self.candidate, decision=decision)",
-      "            self.selected.fusion_decision = decision",
-      "            if decision.accepted:",
-      "                base = times[1]",
-      "                self.selected.runner = self.candidate",
-      "            self.candidate = None",
       "        return base, *samples[len(plans):]"
     ]
   },
   "reductions": {
-    "file": "../src/torch_tilelang/fusion.py",
+    "file": "../src/torch_tilelang/validation.py",
     "symbol": "reduction_flags",
-    "start": 115,
+    "start": 33,
     "lines": [
       "def reduction_flags(mod: tvm.IRModule) -> tuple[bool, tuple[bool, ...]]:",
       "    \"\"\"Scan each PrimFunc once for the module and per-output reduction flags.",
@@ -1211,13 +1320,21 @@
       "",
       "    target: str = field(default_factory=lambda: os.environ.get(\"TILELANG_DEFAULT_TARGET\", DEFAULT_ASCEND_TARGET))",
       "    debug: bool | str = field(default=False, compare=False)",
-      "    compare_native: bool = field(default=False, compare=False, kw_only=True)"
+      "    compare_native: bool = field(default=False, compare=False, kw_only=True)",
+      "",
+      "    def __post_init__(self) -> None:",
+      "        if not isinstance(self.target, str) or not self.target.strip():",
+      "            raise ValueError(\"target must be a nonempty target name or JSON string\")",
+      "        if not isinstance(self.debug, (bool, str)) or isinstance(self.debug, str) and not self.debug.strip():",
+      "            raise ValueError(\"debug must be a bool or a nonempty output directory\")",
+      "        if type(self.compare_native) is not bool:",
+      "            raise ValueError(\"compare_native must be a bool\")"
     ]
   },
   "schedule": {
     "file": "../src/torch_tilelang/schedules/ascend/schedule.py",
     "symbol": "schedule_primfunc",
-    "start": 65,
+    "start": 62,
     "lines": [
       "    for schedule in (",
       "        try_schedule_concat,",
@@ -1250,8 +1367,27 @@
   "elementwise": {
     "file": "../src/torch_tilelang/schedules/ascend/elementwise.py",
     "symbol": "schedule_elementwise",
-    "start": 636,
+    "start": 617,
     "lines": [
+      "def schedule_elementwise(func: tirx.PrimFunc, config=None, *, alternatives=None) -> tirx.PrimFunc:",
+      "    \"\"\"Schedule one pure injective function, including inlined producer chains.\"\"\"",
+      "    if len(func.params) \u003c 2 or any(param not in func.buffer_map for param in func.params):",
+      "        raise ElementwiseScheduleError(\"Expected tensor inputs and one tensor output\")",
+      "    buffers = [func.buffer_map[param] for param in func.params]",
+      "    for buffer in buffers:",
+      "        static_shape(buffer)",
+      "    output = buffers[-1]",
+      "    _validate_unscheduled_structure(func, output)",
+      "    inlined = _prepare_elementwise(func, output)",
+      "    output = inlined.buffer_map[inlined.params[-1]]",
+      "    shape = static_shape(output)",
+      "    inputs = [inlined.buffer_map[param] for param in inlined.params[:-1]]",
+      "    coordinates, expression = _scalar_output(inlined, output)",
+      "    _validate_scalar(expression, coordinates, shape, inputs)",
+      "    inlined = preserve_product_rounding(inlined, expression)",
+      "    expression = legalize_scalar_arithmetic(expression)",
+      "",
+      "    size = math.prod(shape)",
       "    (tile_size, threads, num_cores), other = _launch_options(expression, size, config)",
       "    if other is not None and alternatives is not None:",
       "        tile, group, cores = other",
@@ -1261,30 +1397,44 @@
       "    if func.attrs is not None and KERNEL_ALIGNMENT_ATTR in func.attrs:",
       "        vector_width = min(vector_width, int(func.attrs[KERNEL_ALIGNMENT_ATTR]))",
       "    num_tiles = (size + tile_size - 1) // tile_size",
-      "    grid = min(num_cores, num_tiles)",
-      "    tiles_per_core = (num_tiles + grid - 1) // grid",
-      "    lanes_per_step = threads * vector_width",
-      "    lane_steps = (tile_size + lanes_per_step - 1) // lanes_per_step"
+      "    grid = min(num_cores, num_tiles)"
     ]
   },
   "operators": {
     "file": "../src/torch_tilelang/schedules/ascend/operators.py",
     "symbol": "try_schedule_reduction",
-    "start": 401,
+    "start": 278,
     "lines": [
-      "    outer = math.prod(source_shape[:axis])",
-      "    inner = math.prod(source_shape[axis + 1:])",
-      "    rows = outer * inner",
-      "    chunk_size = min(extent, 16384)",
-      "    num_chunks = (extent + chunk_size - 1) // chunk_size",
-      "    # Flattening the padded loop domain can produce an extent of 2**31.",
-      "    column_dtype = \"uint32\" if num_chunks * chunk_size * inner >= 2**31 else \"int32\""
+      "def try_schedule_reduction(func, config=None):",
+      "    \"\"\"Schedule last-axis and rank-three middle reductions, plus higher-rank penultimate sums.",
+      "",
+      "    Float16 and bfloat16 inputs are accumulated in float32. Max also tracks",
+      "    NaNs and all-negative-infinity rows explicitly instead of relying on",
+      "    target-specific physical identities and NaN handling.",
+      "    \"\"\"",
+      "    if len(func.params) != 2:",
+      "        return None",
+      "    prepared = _prepare(func)",
+      "    if prepared is None:",
+      "        return None",
+      "    normalized, blocks, block = prepared",
+      "    source, output = (normalized.buffer_map[param] for param in normalized.params)",
+      "    source_shape, output_shape = _shape(source), _shape(output)",
+      "    if not source_shape or output_shape is None:",
+      "        return None",
+      "    update, initial = block.body, block.init",
+      "    if (",
+      "        not isinstance(initial, tirx.BufferStore)",
+      "        or not _same(initial.buffer, update.buffer)",
+      "        or len(initial.indices) != len(update.indices)",
+      "        or not all(_equal(a, b) for a, b in zip(initial.indices, update.indices))",
+      "    ):"
     ]
   },
   "measure": {
     "file": "../src/torch_tilelang/compat/profiler.py",
     "symbol": "capture_kernel_plans",
-    "start": 385,
+    "start": 453,
     "lines": [
       "def capture_kernel_plans(runners, inputs, device, repeats, *, accept_short=None, raw=False) -> KernelCapture:",
       "    \"\"\"Collect comparable device times for all plans in one hardware capture.\"\"\"",
@@ -1468,6 +1618,397 @@
       "        _check(Call(node, name, module, inputs))",
       "    except UnsupportedGraphError as error:",
       "        raise UnsupportedGraphError(f\"{node.name} ({node.target}): {error}\") from error"
+    ]
+  },
+  "normalize": {
+    "file": "../src/torch_tilelang/fx_graph.py",
+    "symbol": "normalize_graph",
+    "start": 18,
+    "lines": [
+      "def normalize_graph(gm, example_inputs):",
+      "    \"\"\"Copy only graph structure. The source graph owns the live parameters.\"\"\"",
+      "    working = fx.GraphModule(gm, deepcopy(gm.graph))",
+      "    sources = PartitionSources(gm, working)",
+      "    placeholders = dict(zip((n for n in working.graph.nodes if n.op == \"placeholder\"), example_inputs))",
+      "    discard_unreliable_cast_metadata(working)",
+      "    rewrite_bmm_transposes(working, placeholders)",
+      "    materialize_views(working, placeholders)",
+      "    materialize_embedding_bag_outputs(working)",
+      "    _normalize_paired_indexing(working)",
+      "    _expand_rms_norm_modules(working)",
+      "    return working, placeholders, sources"
+    ]
+  },
+  "prepare": {
+    "file": "../src/torch_tilelang/partition.py",
+    "symbol": "CompiledPartition._prepare",
+    "start": 152,
+    "lines": [
+      "    def _prepare(self, args, signature, previous=None):",
+      "        session = self.debug_session",
+      "        debug = session is not None and not session.closed",
+      "        with session.capture(self.report.name, args) if debug else nullcontext():",
+      "            if signature is None:",
+      "                result = optimizer.PreparedPartition(self.reference.forward, \"Custom tensor dispatch requires native Torch\")",
+      "            else:",
+      "                result = optimizer.prepare_partition(self.original, self.reference, args, self.config, debug=debug)",
+      "            if debug:",
+      "                runner = result.runner",
+      "                record(\"event\", \"final\", fallback=result.fallback_reason, execution=getattr(runner, \"execution_backend\", None),",
+      "                       decision=getattr(runner, \"backend_decision\", None) or getattr(runner, \"fusion_decision\", None))",
+      "                record(\"finish\", runner)",
+      "                if result.fallback_reason is None:",
+      "                    session.benchmark(self.reference, runner, args)",
+      "        return _Plan.bind(signature, result, args, previous)"
+    ]
+  },
+  "convert": {
+    "file": "../src/torch_tilelang/frontend.py",
+    "symbol": "_Importer._converter",
+    "start": 151,
+    "lines": [
+      "    def _converter(self, key):",
+      "        ordinary = partial(_CONVERTERS[key], self) if key in _CONVERTERS else self.defaults.get(key)",
+      "        if ordinary is None:",
+      "            raise UnsupportedGraphError(f\"No Relax conversion for {key}\")",
+      "        rewrite = self.rules.get(key)",
+      "",
+      "        def lower(node):",
+      "            if self.for_partition:",
+      "                require_supported(node, self.named_modules, self.env)",
+      "            else:",
+      "                require_positional_operands(node, MODULES.get(key, key))",
+      "            if rewrite is not None:",
+      "                result = rewrite(self, node)",
+      "                if result is not None:",
+      "                    return result",
+      "            return ordinary(node)",
+      "",
+      "        return lower"
+    ]
+  },
+  "rewrite-rules": {
+    "file": "../src/torch_tilelang/lowering/rewrites.py",
+    "symbol": "converters",
+    "start": 85,
+    "lines": [
+      "def converters(gm, inputs, *, fuse_bags, fuse_gather, fuse_normalization, horizontal_capacity):",
+      "    \"\"\"Map the terminal call of each enabled pattern to its optional lowering.\"\"\"",
+      "    groups = HorizontalGroups(horizontal_capacity)",
+      "    rules = {}",
+      "    if fuse_bags:",
+      "        rules.update(dict.fromkeys(BAGS, partial(_group_bags, groups)))",
+      "    if fuse_gather:",
+      "        rules.update(dict.fromkeys(GETITEMS, partial(_indexed_dot, _indexed_products(gm, inputs))))",
+      "    if fuse_normalization:",
+      "        rules.update(dict.fromkeys(DIVISIONS, partial(_normalize, normalization.ChainMatcher())))",
+      "    return rules"
+    ]
+  },
+  "compile-fusion": {
+    "file": "../src/torch_tilelang/optimizer.py",
+    "symbol": "_fusion_runners",
+    "start": 30,
+    "lines": [
+      "def _fusion_runners(mod, config, pool):",
+      "    \"\"\"Build the full grouping or independently try narrower legal groupings.\"\"\"",
+      "    def build(graph):",
+      "        return build_runner(graph, config, kernel_pool=pool)",
+      "",
+      "    grouped = None",
+      "    try:",
+      "        grouped = fusion.group_operations(mod)",
+      "        if grouped is mod:",
+      "            return []",
+      "        return [(build(fusion.lower_groups(mod, grouped)), None)]",
+      "    except Exception as error:",
+      "        failure = f\"{type(error).__name__}: {error}\"",
+      "        record(\"event\", \"FuseOps + FuseTIR\", error=failure)",
+      "        retries = [(\"Linear + ReLU\", partial(fusion.linear_relu_candidate, mod))]",
+      "        if isinstance(error, UnsupportedScheduleError) and grouped is not None:",
+      "            retries.append((\"Partial fusion\", partial(fusion.partial_fusion_candidate, mod, grouped, error.symbols)))",
+      "",
+      "        runners = []",
+      "        for label, rewrite in retries:",
+      "            try:",
+      "                graph = rewrite()",
+      "                if graph is None or any(tvm.ir.structural_equal(graph, runner.mod) for runner, _ in runners):",
+      "                    continue",
+      "                runners.append((build(graph), f\"{label} retry (full fusion failed: {failure})\"))",
+      "            except Exception as retry_error:",
+      "                record(\"event\", label, error=f\"{type(retry_error).__name__}: {retry_error}\")",
+      "        if not runners:",
+      "            raise",
+      "        return runners"
+    ]
+  },
+  "submit": {
+    "file": "../src/torch_tilelang/runtime.py",
+    "symbol": "TorchGraphRunner._submit",
+    "start": 270,
+    "lines": [
+      "    def _submit(self, pool):",
+      "        \"\"\"Collect target rejections in one pass over layout-specialized functions.\"\"\"",
+      "        pending, rejected = {}, {}",
+      "        for key, func in self._plan.functions.items():",
+      "            with self._compiling(key):",
+      "                try:",
+      "                    pending[key] = pool.submit(func, self.config)",
+      "                except UnsupportedScheduleError as error:",
+      "                    rejected[key.name] = str(error)",
+      "        if rejected:",
+      "            reason = \", \".join(f\"{name}: {error}\" for name, error in rejected.items())",
+      "            self._report_binding(failed=\", \".join(rejected), error=reason)",
+      "            raise UnsupportedScheduleError(reason, symbols=rejected)",
+      "        return pending"
+    ]
+  },
+  "schedule-error": {
+    "file": "../src/torch_tilelang/errors.py",
+    "symbol": "UnsupportedScheduleError",
+    "start": 14,
+    "lines": [
+      "class UnsupportedScheduleError(ValueError):",
+      "    \"\"\"A target declined a schedule, optionally identifying all rejected functions.\"\"\"",
+      "",
+      "    def __init__(self, message, *, symbols=()):",
+      "        super().__init__(message)",
+      "        self.symbols = frozenset(symbols)"
+    ]
+  },
+  "partial": {
+    "file": "../src/torch_tilelang/fusion.py",
+    "symbol": "partial_fusion_candidate",
+    "start": 50,
+    "lines": [
+      "def partial_fusion_candidate(mod, grouped, rejected):",
+      "    \"\"\"Inline only the groups the target rejected after layout specialization.\"\"\"",
+      "    # FuseTIR preserves each primitive function's symbol. Use it to identify",
+      "    # the group in this very same IR, never to classify the computation.",
+      "    groups = {",
+      "        gv: fn for gv, fn in grouped.functions.items()",
+      "        if isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get(\"Primitive\")",
+      "    }",
+      "    if not rejected or not rejected \u003c {gv.name_hint for gv in groups}:",
+      "        return None",
+      "    split = {gv: fn for gv, fn in groups.items() if gv.name_hint in rejected}",
+      "    grouped[\"main\"] = grouped[\"main\"].inline_functions(split)",
+      "    remaining = relax.transform.DeadCodeElimination()(grouped)",
+      "    return lower_groups(mod, remaining, \"Partial fusion\")"
+    ]
+  },
+  "optimizer": {
+    "file": "../src/torch_tilelang/optimizer.py",
+    "symbol": "prepare_partition",
+    "start": 105,
+    "lines": [
+      "def prepare_partition(original, reference, args, config, *, debug=False):",
+      "    \"\"\"Only capability rejection permits fallback to the original FX operations.\"\"\"",
+      "    try:",
+      "        with phase(\"import\"):",
+      "            mod = import_partition(original, args, require_npu=True)",
+      "    except UnsupportedGraphError as error:",
+      "        mode = error.mode if isinstance(error, UnsupportedMatmulMode) else None",
+      "        return PreparedPartition(reference.forward, str(error), mode)",
+      "",
+      "    device = compute_device(args)",
+      "    pool = KernelPool(device)",
+      "    with phase(\"baseline\", pool):",
+      "        baseline = build_runner(mod, config, kernel_pool=pool)",
+      "    try:",
+      "        baseline.check_context(args, device)",
+      "    except UnsupportedGraphError as error:",
+      "        return PreparedPartition(reference.forward, str(error))",
+      "    validate_runner(baseline, reference, args)",
+      "    record(\"event\", \"baseline\", runner=baseline, validation=\"passed\", kernels=baseline.kernel_count)",
+      "    mode = \"FP32\" if baseline.requires_fp32_matmul else None",
+      "    if not baseline.kernel_count:",
+      "        return PreparedPartition(baseline, matmul_mode=mode)",
+      "",
+      "    selected = optimize(original, baseline, reference, args, config, pool, device)",
+      "    if debug:",
+      "        report_timing(baseline, getattr(selected, \"runner\", selected), args)",
+      "    return PreparedPartition(selected, matmul_mode=mode)"
+    ]
+  },
+  "candidates": {
+    "file": "../src/torch_tilelang/candidates.py",
+    "symbol": "profile_rewrites",
+    "start": 111,
+    "lines": [
+      "def profile_rewrites(original, selected, args, config: GraphConfig, *, reference=None, rules=REWRITES, pool=None, comparison=None):",
+      "    \"\"\"Test the composition first, then individual changes against the best plan.\"\"\"",
+      "    reference = original if reference is None else reference",
+      "    comparison = comparison or KernelComparison(selected)",
+      "    nodes = tuple(original.graph.nodes)",
+      "    active = tuple(rule for rule in rules if rule.applicable(nodes))",
+      "    if not active:",
+      "        return comparison.finish(args)",
+      "    plans = [active]",
+      "    if len(active) > 1:",
+      "        plans.extend((rule,) for rule in active)",
+      "    attempts = []",
+      "    pool = pool or KernelPool()",
+      "    for plan in plans:",
+      "        compile_plan = partial(_compile_plan, original, args, config, plan, pool=pool)",
+      "        try:",
+      "            candidate, labels = compile_plan()",
+      "            if candidate is None:",
+      "                record(\"event\", \"rewrite\", rules=[r.option for r in plan], result=\"no applicable lowering\")",
+      "                continue",
+      "        except Exception as error:",
+      "            logger.debug(\"Rewrite compilation failed\", exc_info=True)",
+      "            name = \"+\".join(rule.option for rule in plan)",
+      "            record(\"event\", \"rewrite\", rules=name, error=str(error))",
+      "            attempts.append(f\"{name} compilation failed: {error}\")",
+      "            continue",
+      "",
+      "        # Never catch device execution errors as candidate compilation failures.",
+      "        if isinstance(candidate, LoweredPlan):",
+      "            compile_variant = partial(_build_variant, candidate, labels, _horizontal_rules(plan), pool, compile_plan)",
+      "            result, applied = tune(candidate, comparison, args, reference, compile_variant, pool=pool)",
+      "            labels = applied or labels",
+      "            selected = comparison.finish(args)"
+    ]
+  },
+  "autotune": {
+    "file": "../src/torch_tilelang/autotune.py",
+    "symbol": "tune",
+    "start": 255,
+    "lines": [
+      "def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant, *, pool=None):",
+      "    \"\"\"Measure a cache hit against the default, then search if the hit failed.\"\"\"",
+      "    default = plan.default",
+      "    regular = tuple(search_space(default))",
+      "    recovery = tuple(_recovery_schedules(default))",
+      "    key = (schedule_cache.cache_path(), _key(plan, args))",
+      "    cached, source = _lookup(key, (*regular, *recovery))",
+      "    search = _Search(comparison, args, reference, compile_variant, pool)",
+      "    winner = None",
+      "    try:",
+      "        if cached is not None:",
+      "            # Regular hits must also compete with the default. A recovery hit",
+      "            # already exhausted regular resource budgets in a previous search.",
+      "            probe = (default, cached) if cached != default and cached in regular else (cached,)",
+      "            winner = search.rank(search.prepare(probe), cached=cached, source=source)",
+      "            if winner is None:",
+      "                _discard(key, cached)",
+      "                cached = None",
+      "        if winner is None:",
+      "            trials = search.prepare(regular)",
+      "            for choice in recovery:",
+      "                if trials:",
+      "                    break",
+      "                trials = search.prepare((choice,))",
+      "            winner = search.rank(trials)",
+      "    except MeasurementUnavailableError as error:",
+      "        search.notes.append(f\"measurement unavailable: {error}\")",
+      "",
+      "    notes = \", \".join(search.notes)",
+      "    if winner is None:",
+      "        return SelectedRunner(comparison.selected.runner, FusionDecision(False, f\"autotune rejected: {notes}\")), ()",
+      "    trial, decision = winner",
+      "    record(\"event\", \"winner\", runner=trial.runner, schedule=trial.schedule)",
+      "    _remember(key, trial.schedule)",
+      "    path, digest = key",
+      "    if path is not None and trial.schedule != cached:",
+      "        schedule_cache.store(path, digest, astuple(trial.schedule))",
+      "    mode = \"search\" if cached is None else f\"{source} cache hit\"",
+      "    reason = f\"autotune {mode} chose {trial.schedule}, {notes}\"",
+      "    return SelectedRunner(trial.runner, replace(decision, reason=reason)), trial.labels"
+    ]
+  },
+  "score": {
+    "file": "../src/torch_tilelang/scoring.py",
+    "symbol": "kernel_decision",
+    "start": 47,
+    "lines": [
+      "def kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP, aggregate=statistics.median):",
+      "    \"\"\"Compare paired ratios so a common clock change cannot move the result.\"\"\"",
+      "    if (len(base) != len(candidate) or len(base) \u003c MEASUREMENT_ROUNDS",
+      "            or any(not math.isfinite(t) or t \u003c= 0 for t in (*base, *candidate))):",
+      "        return FusionDecision(False, \"missing or invalid kernel samples\")",
+      "",
+      "    # Comparing ratios directly avoids rounding a gain of 1 - 0.98 above 2%.",
+      "    ratios = [new / old for old, new in zip(base, candidate)]",
+      "    worst = max(ratios)",
+      "    if worst >= 1:",
+      "        return FusionDecision(False, \"kernel speedup is not repeatable\", base, candidate)",
+      "    if same_graph:",
+      "        if worst >= 1 - TIMING_TOLERANCE:",
+      "            return FusionDecision(False, \"schedule improvement within timing noise\", base, candidate)",
+      "    elif aggregate(ratios) > 1 - min_speedup or worst > 1 - (min_speedup - TIMING_TOLERANCE):",
+      "        return FusionDecision(False, \"paired kernel improvement below threshold\", base, candidate)",
+      "    return FusionDecision(True, \"repeatable reduction in total NPU kernel time\", base, candidate)"
+    ]
+  },
+  "errors": {
+    "file": "../src/torch_tilelang/errors.py",
+    "symbol": "MeasurementUnavailableError / UnsupportedScheduleError",
+    "start": 8,
+    "lines": [
+      "class MeasurementUnavailableError(RuntimeError):",
+      "    \"\"\"Profiling produced no usable measurements; device failures are separate.\"\"\"",
+      "",
+      "    retryable = True",
+      "",
+      "",
+      "class UnsupportedScheduleError(ValueError):",
+      "    \"\"\"A target declined a schedule, optionally identifying all rejected functions.\"\"\"",
+      "",
+      "    def __init__(self, message, *, symbols=()):",
+      "        super().__init__(message)",
+      "        self.symbols = frozenset(symbols)"
+    ]
+  },
+  "finish": {
+    "file": "../src/torch_tilelang/fusion.py",
+    "symbol": "KernelComparison.finish",
+    "start": 236,
+    "lines": [
+      "    def finish(self, args):",
+      "        \"\"\"No horizontal trial reached measurement. Resolve the first stage alone.\"\"\"",
+      "        if self.fusions or self.alternatives:",
+      "            try:",
+      "                self.measure([], args, profiler.measure_kernel_plans)",
+      "            except MeasurementUnavailableError as error:",
+      "                self.selected.fusion_decision = FusionDecision(False, f\"measurement unavailable: {error}\")",
+      "                self.fusions.clear()",
+      "                self.alternatives.clear()",
+      "        return self.selected"
+    ]
+  },
+  "build-plan": {
+    "file": "../src/torch_tilelang/execution_plan.py",
+    "symbol": "build_execution_plan",
+    "start": 420,
+    "lines": [
+      "def build_execution_plan(mod: tvm.IRModule, *, native: bool) -> ExecutionPlan:",
+      "    return _PlanBuilder(mod, native).build()"
+    ]
+  },
+  "partition-init": {
+    "file": "../src/torch_tilelang/partition.py",
+    "symbol": "CompiledPartition",
+    "start": 134,
+    "lines": [
+      "class CompiledPartition(torch.nn.Module):",
+      "    \"\"\"Publish complete plans under the lock, then run on the caller's stream.\"\"\"",
+      "",
+      "    _PLAN_LIMIT = 16",
+      "",
+      "    def __init__(self, original: fx.GraphModule, config: GraphConfig, report: PartitionReport, *, reference=None):",
+      "        super().__init__()",
+      "        self.original = original",
+      "        self.reference = original if reference is None else reference",
+      "        self.config = config",
+      "        self.report = report",
+      "        self._view_inputs = _view_dependencies(original.graph)",
+      "        self._plans: list[_Plan] = []",
+      "        self._reported_plan = None",
+      "        self._target_backend = report.target_backend",
+      "        self.debug_session: DebugSession | None = None",
+      "        self._compile_lock = threading.Lock()"
     ]
   }
 }

@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import torch
 from torch_tilelang import GraphConfig, build_runner, make_backend
-from torch_tilelang.backend import _CompiledPartition, _signature
+from torch_tilelang.partition import CompiledPartition, input_signature
 from torch_tilelang.fusion import make_fusion_candidate
 from torch_tilelang.runtime import TorchGraphRunner
 
@@ -70,7 +70,7 @@ def prepare(name, target, device):
         return build_runner(make_fusion_candidate(mod), config, **kwargs)
 
     fused = name == "transpose_add_relu"
-    with patch("torch_tilelang.backend.build_runner", build_fused) if fused else nullcontext():
+    with patch("torch_tilelang.optimizer.build_runner", build_fused) if fused else nullcontext():
         compiled = torch.compile(model, backend=capture, fullgraph=True, dynamic=False)
         for args in batches:
             expected = model(*args)
@@ -91,7 +91,7 @@ def prepare(name, target, device):
 def capture_partition(fn):
     """Capture the actual cached signature and argument slots used for this call."""
     plans = []
-    select = _CompiledPartition._select_plan
+    select = CompiledPartition._select_plan
 
     def capture(partition, signature, args):
         plan, cached = select(partition, signature, args)
@@ -99,7 +99,7 @@ def capture_partition(fn):
             plans.append((plan, args))
         return plan, cached
 
-    with patch.object(_CompiledPartition, "_select_plan", capture):
+    with patch.object(CompiledPartition, "_select_plan", capture):
         launches, _ = kernel_replay.capture_launches(fn)
     if len(plans) != 1:
         raise RuntimeError(f"Expected one warmed partition execution, captured {len(plans)}")
@@ -132,7 +132,7 @@ def host_probes(launches, runner, inputs, plan, rounds):
         return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype, device in allocations]
 
     def signature():
-        return _signature(inputs, transpose_views=runner.has_transpose_views, previous=plan)
+        return input_signature(inputs, previous=plan)
 
     probes = {"partition_signature": signature, "fresh_outputs": allocate, "preallocated_submission": kernel_replay.preallocated(launches)}
     results = {name: [host_round(fn) for _ in range(rounds)] for name, fn in probes.items()}

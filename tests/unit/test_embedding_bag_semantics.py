@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from torch_tilelang import UnsupportedGraphError, build_runner, fx_to_relax
-from torch_tilelang.backend import _materialize_embedding_bag_outputs
+from torch_tilelang.fx_embedding_bag import materialize_embedding_bag_outputs
 from torch_tilelang.fusion import kernel_count
 from torch_tilelang.fx_ops import embedding_bag_sum
 
@@ -22,7 +22,7 @@ def _inputs(*, last=False):
 
 def _assert_native(gm, args):
     original = str(gm.graph)
-    _materialize_embedding_bag_outputs(gm)
+    materialize_embedding_bag_outputs(gm)
     assert str(gm.graph) == original
     for grouped in (False, True):
         with pytest.raises(UnsupportedGraphError):
@@ -80,7 +80,7 @@ def test_safe_aten_primary_lowers_by_overload(model):
     mod = fx_to_relax(gm, args)
     assert str(gm.graph) == original
     assert tuple(map(int, mod["main"].ret_struct_info.shape.values)) == (1, 1)
-    _materialize_embedding_bag_outputs(gm)
+    materialize_embedding_bag_outputs(gm)
     (call,) = [n for n in gm.graph.nodes if n.op == "call_function"]
     assert call.target is embedding_bag_sum
     torch.testing.assert_close(gm(*args), torch.tensor([[6.0]]))
@@ -96,7 +96,7 @@ def test_repeated_primary_projections_share_a_single_bag():
     mod = fx_to_relax(gm, args)
     assert kernel_count(mod) == 1
     assert [tuple(map(int, f.shape.values)) for f in mod["main"].ret_struct_info.fields] == [(1, 1), (1, 1)]
-    _materialize_embedding_bag_outputs(gm)
+    materialize_embedding_bag_outputs(gm)
     a, b = gm(*args)
     assert a is b
     torch.testing.assert_close(a, torch.tensor([[6.0]]))
@@ -215,7 +215,7 @@ def test_functional_keywords_and_aten_primary_can_share_a_group():
     args = _inputs()
     gm = _trace(model, *args)
     assert kernel_count(fx_to_relax(gm, args, fuse_bags=True)) == 1
-    _materialize_embedding_bag_outputs(gm)
+    materialize_embedding_bag_outputs(gm)
     torch.testing.assert_close(gm(*args), model(*args))
 
 

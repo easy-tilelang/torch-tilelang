@@ -7,6 +7,7 @@ import tilelang.testing
 from scripts.benchmarks.workloads import make_workload
 from tests.ascend._targets import runtime_targets
 from torch_tilelang import GraphConfig
+from torch_tilelang.compat.tilelang import describe_kernel
 from tests.ascend._helpers import _assert_graph_kernels, _capture_backend, _capture_kernels
 
 
@@ -69,11 +70,21 @@ def test_attention_keeps_two_compiled_bmms_and_one_softmax(target, monkeypatch):
 
     _assert_graph_kernels(reports, kernels, target, {"batched_gemm", "last_axis_softmax"})
     (partition,) = reports[0].partitions
-    assert partition.kernel_count == 8
     targets = [name.rsplit(".", 1)[-1] for name in partition.targets]
-    assert targets.count("bmm") == 2 and targets.count("softmax") == 1
-    rules = [kernel.prim_func.attrs.get("tl.graph_schedule") for kernel in kernels]
-    assert rules.count("last_axis_softmax") == 1 and rules.count("batched_gemm") == 2
+    assert targets == ["bmm", "mul", "softmax", "bmm"]
+
+    # Compilation also captures rejected candidates. Check the actual launch
+    # order and whether the second BMM absorbed its final BF16 cast.
+    schedules = {describe_kernel(k): k.prim_func.attrs.get("tl.graph_schedule") for k in kernels}
+    launches = partition.kernels
+    fused = partition.fusion_decision.accepted
+    assert partition.kernel_count == len(launches) == (7 if fused else 8)
+    rules = [schedules[k] for k in launches]
+    assert [i for i, rule in enumerate(rules) if rule == "batched_gemm"] == [0, 6]
+    assert [i for i, rule in enumerate(rules) if rule == "last_axis_softmax"] == [5]
+    assert launches[6].buffer_dtypes == ("bfloat16", "bfloat16", "bfloat16" if fused else "float32")
+    if not fused:
+        assert launches[7].buffer_dtypes == ("float32", "bfloat16")
 
 
 @tilelang.testing.requires_ascend

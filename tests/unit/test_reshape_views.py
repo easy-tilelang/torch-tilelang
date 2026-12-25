@@ -258,6 +258,19 @@ def test_cached_input_view_rejects_changed_tensor_dispatch():
         runner(x)
 
 
+def test_input_view_rejects_tensor_subclass_before_reading_metadata():
+    class CustomTensor(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            raise AssertionError(f"Unexpected tensor dispatch to {func}")
+
+    x = _data()
+    gm = torch.fx.symbolic_trace(lambda x: x.view(2, -1))
+    runner = build_runner(fx_to_relax(gm, (x,)), kernel_compiler=_cpu_kernel_compiler)
+    with pytest.raises(UnsupportedGraphError, match="standard tensor dispatch"):
+        runner(x.as_subclass(CustomTensor))
+
+
 @pytest.mark.parametrize("target", [aten.view_copy.out, aten._unsafe_view.out, aten.view_copy.dtype_out])
 def test_out_overloads_keep_explicit_destination(target):
     graph = torch.fx.Graph()

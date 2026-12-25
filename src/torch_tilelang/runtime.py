@@ -1,35 +1,28 @@
-"""A small Relax executor whose GM tensor allocations belong to Torch.
-
-This executes a statically legalized graph. It deliberately does not use a VM
-storage allocator or convert live NPU tensors through TVM's DeviceAPI.
-"""
+"""Compile kernel variants and execute static plans with Torch-owned tensors."""
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import cached_property, partial
-from operator import itemgetter
+from copy import copy
+from functools import partial
 
 import torch
 
 from tilelang import tvm
-from tvm import relax, tirx
+from tvm import tirx
 
 from .compile_stats import phase
 from .debug import record
 from .config import GraphConfig, _DeviceConfig, device_vector_cores
-from .frontend import ASCEND_SCALAR_ROUNDING_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, UnsupportedGraphError
+from .errors import UnsupportedGraphError, UnsupportedScheduleError
+from .execution_plan import build_execution_plan
 from .fx_ops import autocast_dtype, check_fp32_matmul, is_plain_reshape_source, is_plain_tensor
 from .layout import (
-    CPU_TRANSPOSE_OUTPUTS_ATTR, KERNEL_ALIGNMENT_ATTR, OFFSET_ALIGNMENT_ATTR, TIR_TRANSPOSE_ATTR, TRANSPOSE_INPUTS_ATTR,
-    TRANSPOSE_LAYOUT_ERROR_ATTR, TRANSPOSE_OUTPUTS_ATTR,
-    RESHAPE_OUTPUT_SYMBOL, RESHAPE_SYMBOLS, STORAGE_SYMBOLS, TRANSPOSE_VIEWS_ATTR, TRANSPOSE_VIEW_SYMBOL,
-    accepts_input_device, compute_device, input_layout_reason, input_offset_alignment, is_dense_transpose, storage_op,
+    ASCEND_SCALAR_ROUNDING_ATTR, CPU_TRANSPOSE_OUTPUTS_ATTR, FP32_MATMUL_ATTR, NPU_AUTOCAST_ATTR, TRANSPOSE_VIEWS_ATTR,
+    accepts_input_device, compute_device, input_layout_reason, input_offset_alignment, is_dense_transpose,
 )
 from .compat.tilelang import (
     compile_kernel as compile_scheduled_kernel,
@@ -37,102 +30,6 @@ from .compat.tilelang import (
     resolve_graph_context as _resolve_graph_context,
     resolved_config as _resolved_config,
 )
-
-
-def _shape(shape) -> tuple[int, ...]:
-    if not isinstance(shape, relax.ShapeExpr):
-        raise UnsupportedGraphError("Graph tensors require static shapes")
-    result = []
-    for extent in shape.values:
-        if not isinstance(extent, tirx.IntImm) or extent.value <= 0:
-            raise UnsupportedGraphError("Graph tensors require positive static dimensions")
-        result.append(int(extent.value))
-    return tuple(result)
-
-
-def _torch_dtype(dtype: str) -> torch.dtype:
-    dtype_map = {
-        "float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32,
-        "int32": torch.int32, "int64": torch.int64,
-    }
-    if dtype not in dtype_map:
-        raise UnsupportedGraphError(f"Unsupported graph tensor dtype {dtype}")
-    return dtype_map[dtype]
-
-
-@dataclass(frozen=True)
-class _TensorSpec:
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-
-    @classmethod
-    def from_struct_info(cls, info):
-        if not isinstance(info, relax.TensorStructInfo):
-            raise UnsupportedGraphError("Graph kernel arguments and outputs must be tensors")
-        return cls(_shape(info.shape), _torch_dtype(info.dtype))
-
-
-@dataclass(frozen=True)
-class _BufferLayout:
-    alignment: int = 0
-    transposed: bool = False
-
-
-_DENSE = _BufferLayout()
-
-
-def _layout_indices(attrs, name, count):
-    if attrs is None or name not in attrs:
-        return set()
-    indices = tuple(map(int, attrs[name]))
-    if len(set(indices)) != len(indices) or any(i < 0 or i >= count for i in indices):
-        raise UnsupportedGraphError(f"Invalid graph layout indices for {name}")
-    return set(indices)
-
-
-def _transposed_return_buffers(main, *, native):
-    """Resolve flattened result indices to their producing call_tir buffers."""
-    attrs = main.attrs
-    if attrs is None:
-        return set()
-    device = "npu" if native else "cpu"
-    error = attrs.get(TRANSPOSE_LAYOUT_ERROR_ATTR, {}).get(device)
-    if error is not None:
-        raise UnsupportedGraphError(str(error))
-    layout_attr = CPU_TRANSPOSE_OUTPUTS_ATTR if not native and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs else TRANSPOSE_OUTPUTS_ATTR
-    if layout_attr not in attrs and not attrs.get(TRANSPOSE_VIEWS_ATTR):
-        return set()
-    bindings = relax.analysis.get_var2val(main)
-
-    def paths(info, prefix=()):
-        if isinstance(info, relax.TupleStructInfo):
-            for i, field in enumerate(info.fields):
-                yield from paths(field, (*prefix, i))
-        else:
-            yield prefix
-
-    def producer(expr, path, flipped=False):
-        if isinstance(expr, relax.SeqExpr):
-            return producer(expr.body, path, flipped)
-        if isinstance(expr, relax.Var) and expr in bindings:
-            return producer(bindings[expr], path, flipped)
-        if isinstance(expr, relax.TupleGetItem):
-            return producer(expr.tuple_value, (int(expr.index), *path), flipped)
-        if isinstance(expr, relax.Tuple):
-            return producer(expr.fields[path[0]], path[1:], flipped)
-        if storage_op(expr) == TRANSPOSE_VIEW_SYMBOL:
-            return producer(expr.args[1], path, not flipped)
-        return (expr, path[0] if path else 0), flipped
-
-    leaves = list(paths(main.ret_struct_info))
-    selected = _layout_indices(attrs, layout_attr, len(leaves))
-    layouts = {}
-    for i, path in enumerate(leaves):
-        key, flipped = producer(main.body, path)
-        transposed = (i in selected) != flipped
-        if layouts.setdefault(key, transposed) != transposed:
-            raise UnsupportedGraphError("Aliased graph outputs require identical layouts")
-    return {key for key, transposed in layouts.items() if transposed}
 
 
 def _compile_kernel(func: tirx.PrimFunc, config: GraphConfig, *, alternatives=None) -> Callable:
@@ -146,6 +43,26 @@ def _compile_scheduled(scheduled, config):
     symbol = scheduled.attrs.get("global_symbol", "main") if scheduled.attrs else "main"
     with phase(f"kernel {symbol}"):
         return compile_scheduled_kernel(scheduled, config)
+
+
+class _KernelKey:
+    """Hash once per request and compare IR structurally even on collisions."""
+
+    def __init__(self, scope, func):
+        self.scope = scope
+        self.func = func
+        self.digest = hash((scope, tvm.ir.structural_hash(func)))
+
+    def __hash__(self):
+        return self.digest
+
+    def __eq__(self, other):
+        return isinstance(other, _KernelKey) and self.scope == other.scope and tvm.ir.structural_equal(self.func, other.func)
+
+
+def _reusable(future):
+    # A failed submission may have been abandoned before assembly.
+    return not future.done() or future.exception() is None
 
 
 class KernelPool:
@@ -213,16 +130,11 @@ class KernelPool:
 
         if self._vector_cores is not None and type(config) is GraphConfig:
             config = _DeviceConfig(**vars(config), vector_cores=self._vector_cores)
-        key = (config, tvm.ir.structural_hash(func))
-        bucket = self._entries.setdefault(key, [])
-        for previous, future, alternatives in bucket:
-            if tvm.ir.structural_equal(previous, func):
-                if future.done() and future.exception() is not None:
-                    # A failed submission may have been abandoned before assembly.
-                    bucket[:] = [entry for entry in bucket if entry[1] is not future]
-                    break
-                self.hits += 1
-                return partial(self._resolve, future, alternatives)
+        key = _KernelKey(config, func)
+        entry = self._entries.get(key)
+        if entry is not None and _reusable(entry[0]):
+            self.hits += 1
+            return partial(self._resolve, *entry)
         self.misses += 1
         alternatives = [] if isinstance(config, _DeviceConfig) else None
         if self._executor is None:
@@ -234,23 +146,19 @@ class KernelPool:
             with phase("schedule"):
                 scheduled = schedule_primfunc(func, config, alternatives=alternatives)
             future = self._submit_scheduled(scheduled, config)
-        bucket.append((func, future, alternatives))
+        self._entries[key] = future, alternatives
         return partial(self._resolve, future, alternatives)
 
     def _submit_scheduled(self, scheduled, config):
         # Different tuning parameters can lower to the same kernel. Only the
         # target and scheduled IR are passed on to the TileLang compiler.
-        key = (config.target, tvm.ir.structural_hash(scheduled))
-        bucket = self._scheduled.setdefault(key, [])
-        for previous, future in bucket:
-            if tvm.ir.structural_equal(previous, scheduled):
-                if not future.done() or future.exception() is None:
-                    return future
-                bucket[:] = [entry for entry in bucket if entry[1] is not future]
-                break
+        key = _KernelKey(config.target, scheduled)
+        future = self._scheduled.get(key)
+        if future is not None and _reusable(future):
+            return future
         self.submissions += 1
         future = self._executor.submit(_compile_scheduled, scheduled, config)
-        bucket.append((scheduled, future))
+        self._scheduled[key] = future
         return future
 
     def _resolve(self, future, alternatives):
@@ -275,14 +183,13 @@ class KernelPool:
         if not self._alternatives or not (choices or self.schedule_groups(runner)):
             return None
 
-        def compile_variant(func, config):
-            kernel = self.compile(func, config)
+        def compile_variant(kernel, func):
             key = id(kernel)
             if key in self._alternatives and (choices is None or key in choices):
                 return self.compile(func, self._alternatives[key])
             return kernel
 
-        return TorchGraphRunner(runner.mod, runner.config, native_compiler=compile_variant)
+        return runner.rebind(compile_variant)
 
 
 def _record_input_stream(inputs, device):
@@ -293,22 +200,6 @@ def _record_input_stream(inputs, device):
             # Both plans admit only same-device tensors and CPU index vectors.
             if not value.is_cpu:
                 value.record_stream(stream)
-
-
-def _read_operands(slots, transposed):
-    """Bind slot positions, never the tensors supplied by a particular invocation."""
-    if transposed:
-        def read(values):
-            buffers = [values[i] for i in slots]
-            for i in transposed:
-                buffers[i] = buffers[i].t()
-            return tuple(buffers)
-        return read
-    if len(slots) > 1:
-        return itemgetter(*slots)
-    if slots:
-        return lambda values: (values[slots[0]],)
-    return lambda values: ()
 
 
 class NativeRunner:
@@ -347,149 +238,87 @@ class TorchGraphRunner:
         self._requires_npu = kernel_compiler is None
         self.backend_context = _resolve_graph_context(config) if self._requires_npu else None
         self.config = _resolved_config(config, self.backend_context) if self.backend_context is not None else config
+        self._plan = plan = build_execution_plan(mod, native=self._requires_npu)
         self.main = mod["main"]
-        if not isinstance(self.main, relax.Function):
-            raise UnsupportedGraphError("A graph requires a Relax main function")
-
-        def check_return(info):
-            if isinstance(info, relax.TupleStructInfo):
-                for field in info.fields:
-                    check_return(field)
-            else:
-                _TensorSpec.from_struct_info(info)
-
-        check_return(self.main.ret_struct_info)
-        self.input_specs = tuple(_TensorSpec.from_struct_info(param.struct_info) for param in self.main.params)
-        attrs = self.main.attrs
-        self.input_alignments = (
-            tuple(map(int, attrs[OFFSET_ALIGNMENT_ATTR]))
-            if attrs is not None and OFFSET_ALIGNMENT_ATTR in attrs else (0,) * len(self.input_specs)
-        )
-        if len(self.input_alignments) != len(self.input_specs) or any(a not in (0, 1, 4) for a in self.input_alignments):
-            raise UnsupportedGraphError("Invalid graph input alignment metadata")
-        transposed = _layout_indices(attrs, TRANSPOSE_INPUTS_ATTR, len(self.input_specs))
-        self._input_layouts = tuple(_BufferLayout(width, i in transposed) for i, width in enumerate(self.input_alignments))
-        self.has_transposed_inputs = bool(transposed)
-        self.has_transpose_views = bool(attrs is not None and attrs.get(TRANSPOSE_VIEWS_ATTR))
-        self._requires_ascend_scalar_rounding = bool(attrs is not None and attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
-        self._npu_autocast = attrs.get(NPU_AUTOCAST_ATTR) if attrs is not None else None
-        self.requires_fp32_matmul = bool(attrs is not None and attrs.get(FP32_MATMUL_ATTR))
-        self._uses_cpu_output_layout = not self._requires_npu and attrs is not None and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
+        self.input_specs = plan.input_specs
+        self._input_layouts = plan.input_layouts
+        self.input_alignments = tuple(layout.alignment for layout in plan.input_layouts)
+        self.has_transposed_inputs = any(layout.transposed for layout in plan.input_layouts)
+        self.reshape_inputs = plan.reshape_inputs
+        self.has_reduction = plan.has_reduction
+        self.output_reductions = plan.output_reductions
+        self.constants = plan.constants
+        self.output_specs = plan.output_specs
+        self._execution_plan = plan.steps
+        self._num_slots = len(plan.steps) + len(self.input_specs)
+        self._result_slot = plan.result_slot
+        attrs = self.main.attrs if self.main.attrs is not None else {}
+        self.has_transpose_views = bool(attrs.get(TRANSPOSE_VIEWS_ATTR))
+        self._requires_ascend_scalar_rounding = bool(attrs.get(ASCEND_SCALAR_ROUNDING_ATTR))
+        self._npu_autocast = attrs.get(NPU_AUTOCAST_ATTR)
+        self.requires_fp32_matmul = bool(attrs.get(FP32_MATMUL_ATTR))
+        self._uses_cpu_output_layout = not self._requires_npu and CPU_TRANSPOSE_OUTPUTS_ATTR in attrs
         self._requires_compact_inputs = any(self.input_alignments) or self.has_transposed_inputs or self.has_transpose_views
-        self.kernels = {}
-        self.output_specs = {}
-        self.constants = {}
-        from .fusion import reduction_flags
-
-        self.has_reduction, self.output_reductions = reduction_flags(mod)
-        compiler = kernel_compiler
-        if compiler is None:
-            compiler = native_compiler if native_compiler is not None else _compile_kernel
-        pending_kernels = {}
-
-        def check(expr):
-            if isinstance(expr, relax.Call):
-                op = storage_op(expr)
-                if op in RESHAPE_SYMBOLS:
-                    source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
-                    result = _TensorSpec.from_struct_info(expr.struct_info)
-                    if source.dtype != result.dtype or math.prod(source.shape) != math.prod(result.shape):
-                        raise UnsupportedGraphError("Reshape view requires matching element count and dtype")
-                    return
-                if op == TRANSPOSE_VIEW_SYMBOL:
-                    if not self.has_transpose_views:
-                        raise UnsupportedGraphError("Transpose view instruction requires graph layout metadata")
-                    source = _TensorSpec.from_struct_info(expr.args[1].struct_info)
-                    result = _TensorSpec.from_struct_info(expr.struct_info)
-                    if len(source.shape) != 2 or min(source.shape) <= 1 or result != _TensorSpec(source.shape[::-1], source.dtype):
-                        raise UnsupportedGraphError("Transpose view requires a non-degenerate matrix with swapped output dimensions")
-                    return
-                if not isinstance(expr.op, tvm.ir.Op) or expr.op.name != "relax.call_tir":
-                    raise UnsupportedGraphError(f"Unsupported graph runtime call {expr.op}")
-                if len(expr.args) != 2 or not isinstance(expr.args[0], tvm.ir.GlobalVar):
-                    raise UnsupportedGraphError("Graph call_tir requires tensor-only arguments")
-                if not isinstance(expr.args[1], relax.Tuple):
-                    raise UnsupportedGraphError("Graph call_tir arguments must be a tuple")
-                name = expr.args[0].name_hint
-                func = mod[expr.args[0]]
-                if not isinstance(func, tirx.PrimFunc):
-                    raise UnsupportedGraphError("Graph call_tir must reference a PrimFunc")
-                info = expr.struct_info
-                infos = list(info.fields) if isinstance(info, relax.TupleStructInfo) else [info]
-                specs = tuple(_TensorSpec.from_struct_info(item) for item in infos)
-                if len(func.params) != len(expr.args[1].fields) + len(specs):
-                    raise UnsupportedGraphError("Graph kernel ABI must contain input buffers followed by output buffers")
-                if any(param not in func.buffer_map for param in func.params):
-                    raise UnsupportedGraphError("Graph kernels with scalar parameters are not supported")
-                self.output_specs[expr] = specs
-                if name not in pending_kernels:
-                    if func.attrs is None or "global_symbol" not in func.attrs:
-                        func = func.with_attr("global_symbol", name)
-                    pending_kernels[name] = func
-            elif isinstance(expr, relax.ExternFunc) and expr.global_symbol in STORAGE_SYMBOLS:
-                pass  # Validated together with its call.
-            elif isinstance(expr, relax.Constant):
-                _TensorSpec.from_struct_info(expr.struct_info)
-                self.constants[expr] = torch.from_dlpack(expr.data)
-            elif isinstance(expr, relax.ShapeExpr):
-                _shape(expr)
-            elif isinstance(expr, relax.SeqExpr):
-                for block in expr.blocks:
-                    for binding in block.bindings:
-                        if not isinstance(binding, relax.VarBinding):
-                            raise UnsupportedGraphError("Graph runtime does not support MatchCast bindings")
-            elif not isinstance(expr, relax.Var | relax.Tuple | relax.TupleGetItem | relax.Function | tvm.ir.Op | tvm.ir.GlobalVar):
-                raise UnsupportedGraphError(f"Unsupported graph runtime expression {type(expr).__name__}")
-
-        relax.analysis.post_order_visit(self.main.body, check)
-        compiled_kernels = {}
-        transposed_returns = _transposed_return_buffers(self.main, native=self._requires_npu)
-        variants, launches = self._build_execution_plan(compiled_kernels, transposed_returns)
-        self.kernel_count = len(launches)
-        # Compile outside the FFI visitor callback: this preserves the Python
-        # exception type and keeps toolchain invocation outside IR traversal.
-        pending = []
-        for (name, transpose_indices), alignment in variants.items():
-            func = pending_kernels[name]
-            if alignment:
-                func = func.with_attr(KERNEL_ALIGNMENT_ATTR, alignment)
-            if transpose_indices:
-                func = func.with_attr(TIR_TRANSPOSE_ATTR, transpose_indices)
-            try:
-                if pool is None:
-                    kernel = compiler(func, self.config)
-                    pending.append(lambda value=kernel: value)
-                else:
-                    pending.append(pool.submit(func, self.config))
-            except Exception as exc:
-                record("candidate", self, failed=name, error=f"{type(exc).__name__}: {exc}")
-                raise
-
-        def finish():
-            for (name, transpose_indices), resolve in zip(variants, pending, strict=True):
-                try:
-                    kernel = resolve()
-                except Exception as exc:
-                    record("candidate", self, failed=name, error=f"{type(exc).__name__}: {exc}")
-                    raise
-                actual_context = getattr(kernel, "backend_context", None)
-                if actual_context is not None:
-                    if self.backend_context is not None and actual_context.module.name != self.target_backend:
-                        raise UnsupportedGraphError(
-                            f"Expected graph target {self.target_backend!r}, got {actual_context.module.name!r} for kernel {name!r}"
-                        )
-                    self.backend_context = actual_context
-                compiled_kernels[name, transpose_indices] = kernel
-                label = f"{name}[T{','.join(map(str, transpose_indices))}]" if transpose_indices else name
-                self.kernels[label] = kernel
-            # One compiled variant can be launched repeatedly. Keep plan order.
-            self._launches = tuple(compiled_kernels[key] for key in launches)
-            record("candidate", self)
-
+        self.kernel_count = len(plan.launches)
         if pool is None:
-            finish()
+            compiler = kernel_compiler if kernel_compiler is not None else native_compiler or _compile_kernel
+            self._bind(lambda key: compiler(plan.functions[key], self.config))
         else:
-            pool.assemble(finish)
+            pending = self._submit(pool)
+            pool.assemble(lambda: self._bind(lambda key: pending[key]()))
+
+    def _submit(self, pool):
+        """Collect target rejections in one pass over layout-specialized functions."""
+        pending, rejected = {}, {}
+        for key, func in self._plan.functions.items():
+            with self._compiling(key):
+                try:
+                    pending[key] = pool.submit(func, self.config)
+                except UnsupportedScheduleError as error:
+                    rejected[key.name] = str(error)
+        if rejected:
+            reason = ", ".join(f"{name}: {error}" for name, error in rejected.items())
+            self._report_binding(failed=", ".join(rejected), error=reason)
+            raise UnsupportedScheduleError(reason, symbols=rejected)
+        return pending
+
+    def rebind(self, select):
+        """Create a schedule trial with the same plan and an independent kernel table."""
+        trial = copy(self)
+        trial._bind(lambda key: select(self.kernels[key.label], self._plan.functions[key]))
+        return trial
+
+    def _report_binding(self, **fields):
+        for _, expr in self._plan.launches:
+            record("launch", self, expr)
+        record("candidate", self, **fields)
+
+    @contextmanager
+    def _compiling(self, key):
+        try:
+            yield
+        except Exception as exc:
+            self._report_binding(failed=key.name, error=f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _bind(self, resolve):
+        """Bind all variants, keeping repeated launches in graph order."""
+        compiled = {}
+        self.kernels = {}
+        self._kernel_reports = None
+        for key in self._plan.functions:
+            with self._compiling(key):
+                kernel = resolve(key)
+                actual = getattr(kernel, "backend_context", None)
+                if actual is not None:
+                    if self.backend_context is not None and actual.module.name != self.target_backend:
+                        raise UnsupportedGraphError(
+                            f"Expected graph target {self.target_backend!r}, got {actual.module.name!r} for kernel {key.name!r}"
+                        )
+                    self.backend_context = actual
+                compiled[key] = self.kernels[key.label] = kernel
+        self._launches = tuple(compiled[key] for key, _ in self._plan.launches)
+        self._report_binding()
 
     @property
     def target_backend(self) -> str | None:
@@ -499,188 +328,19 @@ class TorchGraphRunner:
     def execution_backend(self) -> str | None:
         return self.backend_context.execution_backend.name if self.backend_context is not None else None
 
-    @cached_property
+    @property
     def kernel_reports(self):
         """Read ABI metadata only when the backend reports the selected plan."""
-        return tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
+        if self._kernel_reports is None:
+            self._kernel_reports = tuple(report for kernel in self._launches if (report := describe_kernel(kernel)) is not None)
+        return self._kernel_reports
 
-    def _build_execution_plan(self, kernels, transposed_returns):
-        """Resolve IR once into Python operations and integer value slots."""
-        variables = {param: index for index, param in enumerate(self.main.params)}
-        reshape_inputs = set()
-        kernel_outputs = set()
-        constants = {}
-        staged = {}
-        steps = []
-        # Internal temporaries may use row-major storage. Observable outputs
-        # retain their Torch layout through subsequent uses and tuple aliases.
-        slot_layouts = {i: layout for i, layout in enumerate(self._input_layouts) if layout != _DENSE}
-        variants = {}
-        launches = []
-
-        def emit(reads, execute):
-            destination = len(self.input_specs) + len(steps)
-            steps.append((destination, reads, execute))
-            return destination
-
-        def kernel_operand(source, field):
-            # Only kernel reads need a device copy. Keep the original slot for
-            # host views and returns, and share one copy per invocation.
-            if field.struct_info.dtype not in ("int32", "int64"):
-                return source
-            if source not in staged:
-                def stage(values, device):
-                    value = values[source]
-                    return value if value.device == device else value.to(device)
-
-                staged[source] = emit((source,), stage)
-            return staged[source]
-
-        def compile_call(expr, inputs):
-            specs = self.output_specs[expr]
-            input_layouts = tuple(slot_layouts.get(index, _DENSE) for index in inputs)
-            transposed_inputs = tuple(i for i, layout in enumerate(input_layouts) if layout.transposed)
-            transposed_outputs = tuple(i for i in range(len(specs)) if (expr, i) in transposed_returns)
-            buffer_indices = transposed_inputs + tuple(len(inputs) + i for i in transposed_outputs)
-            key = (expr.args[0].name_hint, buffer_indices)
-            launches.append(key)
-            record("launch", self, expr)
-            width = variants.get(key, 0)
-            for layout in input_layouts:
-                if layout.alignment:
-                    width = min(width or 4, layout.alignment)
-            variants[key] = width
-
-            operands = tuple(kernel_operand(index, field) for index, field in zip(inputs, expr.args[1].fields))
-            allocations = []
-            for i, spec in enumerate(specs):
-                shape = spec.shape
-                if i in transposed_outputs:
-                    if len(shape) != 2 or min(shape) <= 1:
-                        raise UnsupportedGraphError("Transposed graph outputs require a non-degenerate matrix")
-                    shape = shape[::-1]
-                allocations.append((shape, spec.dtype))
-            returns_tuple = isinstance(expr.struct_info, relax.TupleStructInfo)
-            read = _read_operands(operands, transposed_inputs)
-            if not returns_tuple:
-                shape, dtype = allocations[0]
-
-            def launch(values, device):
-                if not returns_tuple:
-                    output = torch.empty(shape, dtype=dtype, device=device)
-                    kernels[key](*(read(values) + (output,)))
-                    return output.t() if transposed_outputs else output
-                outputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in allocations)
-                kernels[key](*(read(values) + outputs))
-                if transposed_outputs:
-                    outputs = tuple(out.t() if i in transposed_outputs else out for i, out in enumerate(outputs))
-                return outputs
-
-            slot = emit(operands, launch)
-            if not returns_tuple:
-                kernel_outputs.add(slot)
-            if transposed_outputs:
-                layouts = tuple(_BufferLayout(transposed=i in transposed_outputs) for i in range(len(specs)))
-                slot_layouts[slot] = layouts if returns_tuple else layouts[0]
-            return slot
-
-        def compile_expr(expr):
-            if isinstance(expr, relax.Var):
-                return variables[expr]
-            if isinstance(expr, relax.Constant):
-                if expr not in constants:
-                    source = self.constants[expr]
-
-                    def load(values, device):
-                        return source.to(device=device)
-
-                    constants[expr] = emit((), load)
-                return constants[expr]
-            if isinstance(expr, relax.Tuple):
-                fields = tuple(compile_expr(field) for field in expr.fields)
-
-                def pack(values, device):
-                    return tuple(values[index] for index in fields)
-
-                slot = emit(fields, pack)
-                if any(index in slot_layouts for index in fields):
-                    slot_layouts[slot] = tuple(slot_layouts.get(index, _DENSE) for index in fields)
-                return slot
-            if isinstance(expr, relax.TupleGetItem):
-                source = compile_expr(expr.tuple_value)
-                index = int(expr.index)
-
-                def getitem(values, device):
-                    return values[source][index]
-
-                slot = emit((source,), getitem)
-                if source in slot_layouts:
-                    layout = slot_layouts[source][index]
-                    if layout != _DENSE:
-                        slot_layouts[slot] = layout
-                return slot
-            if isinstance(expr, relax.Call):
-                op = storage_op(expr)
-                if op in RESHAPE_SYMBOLS:
-                    source = compile_expr(expr.args[1])
-                    if slot_layouts.get(source, _DENSE) != _DENSE:
-                        raise UnsupportedGraphError("Reshape view requires a dense contiguous input")
-                    shape = _TensorSpec.from_struct_info(expr.struct_info).shape
-                    if op == RESHAPE_OUTPUT_SYMBOL:
-                        if source not in kernel_outputs:
-                            raise UnsupportedGraphError("Output reshape requires a fresh kernel result")
-                        # Only the restored tensor is visible to Torch. Keep the
-                        # kernel's storage without exposing its private 2-D base.
-                        return emit((source,), lambda values, device: values[source].view(shape).detach())
-                    if source < len(self.input_specs):
-                        reshape_inputs.add(source)
-                    return emit((source,), lambda values, device: values[source].view(shape))
-                if op == TRANSPOSE_VIEW_SYMBOL:
-                    source = compile_expr(expr.args[1])
-                    layout = slot_layouts.get(source, _DENSE)
-
-                    def transpose(values, device):
-                        value = values[source]
-                        if value.storage_offset() != 0:
-                            raise ValueError("Transpose view source requires zero storage offset")
-                        return value.t()
-
-                    slot = emit((source,), transpose)
-                    slot_layouts[slot] = _BufferLayout(layout.alignment, not layout.transposed)
-                    return slot
-                inputs = tuple(compile_expr(field) for field in expr.args[1].fields)
-                return compile_call(expr, inputs)
-            if isinstance(expr, relax.SeqExpr):
-                for block in expr.blocks:
-                    for binding in block.bindings:
-                        variables[binding.var] = compile_expr(binding.value)
-                return compile_expr(expr.body)
-            raise UnsupportedGraphError(f"Unsupported graph expression {type(expr).__name__}")
-
-        self._result_slot = compile_expr(self.main.body)
-        self.reshape_inputs = tuple(sorted(reshape_inputs))
-        # Aliases share slots. A value survives through its final instruction
-        # consumer, including tuple packing/projection and the graph return.
-        last_use = {}
-        for index, (destination, reads, _) in enumerate(steps):
-            last_use[destination] = index
-            for slot in reads:
-                last_use[slot] = index
-        last_use[self._result_slot] = len(steps)
-        releases = [[] for _ in steps]
-        for slot, index in last_use.items():
-            if index < len(steps):
-                releases[index].append(slot)
-        self._execution_plan = tuple((destination, execute, tuple(releases[index]))
-                                     for index, (destination, _, execute) in enumerate(steps))
-        self._num_slots = len(self.input_specs) + len(steps)
-        return variants, launches
-
-    def _check_reshape_inputs(self, args):
+    def check_context(self, args, device=None) -> torch.device:
+        """Check view dispatch before device discovery can read tensor metadata."""
         if self.reshape_inputs and any(not is_plain_reshape_source(args[i]) for i in self.reshape_inputs):
             raise UnsupportedGraphError("Reshape views require standard tensor dispatch")
-
-    def _check_device(self, device):
+        if device is None:
+            device = compute_device(args)
         if self._requires_npu and device.type != "npu":
             raise UnsupportedGraphError("Native Ascend graph execution requires NPU tensors")
         if self._uses_cpu_output_layout and device.type == "npu":
@@ -693,6 +353,7 @@ class TorchGraphRunner:
             amp_dtype = autocast_dtype(device)
             if amp_dtype is not None and str(amp_dtype).removeprefix("torch.") != self._npu_autocast:
                 raise UnsupportedGraphError(f"This graph is incompatible with NPU autocast to {amp_dtype}")
+        return device
 
     def __call__(self, *args):
         linear_storage_by_id = {}
@@ -702,11 +363,9 @@ class TorchGraphRunner:
             raise UnsupportedGraphError("Graph execution requires at least one tensor input")
         if self.has_transpose_views and not all(is_plain_tensor(value) for value in args):
             raise ValueError("Transpose views require graph inputs with standard tensor dispatch")
-        self._check_reshape_inputs(args)
         if not isinstance(args[0], torch.Tensor):
             raise ValueError("Graph inputs must be tensors")
-        device = compute_device(args)
-        self._check_device(device)
+        device = self.check_context(args)
         for value, spec, layout in zip(args, self.input_specs, self._input_layouts):
             if (
                 not isinstance(value, torch.Tensor)
@@ -739,8 +398,9 @@ class TorchGraphRunner:
         context = torch.npu.device(device.index) if device.type == "npu" else torch.device(device)
         with context:
             _record_input_stream(args, device)
+            launches = self._launches
             for destination, execute, releases in self._execution_plan:
-                values[destination] = execute(values, device)
+                values[destination] = execute(values, device, launches)
                 for slot in releases:
                     values[slot] = None
             return values[self._result_slot]

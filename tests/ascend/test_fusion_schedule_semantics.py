@@ -163,3 +163,71 @@ def test_profile_preserves_relu_after_positive_warmup(producer, kernel_count_tim
     (part,) = report.partitions
     assert part.compiled and part.compiled_calls == 2 and not part.fallback_calls
     assert part.kernel_count == 2 and not part.fusion_decision.accepted
+
+
+def _independent_groups(x, y):
+    return torch.relu(torch.cat((x, y), dim=1)), torch.relu(x + y) * y
+
+
+def _scheduled_retries(baseline):
+    from torch_tilelang.optimizer import _fusion_runners
+    from torch_tilelang.runtime import KernelPool
+
+    # Use the real target scheduler but stop before code generation.
+    class SchedulingPool(KernelPool):
+        def submit(self, func, config):
+            schedule_primfunc(func, config)
+            return lambda: func
+
+    return _fusion_runners(baseline, GraphConfig(), SchedulingPool())
+
+
+def test_partial_fusion_preserves_only_schedulable_groups():
+    inputs = (torch.ones(7, 65), torch.ones(7, 65))
+    baseline = fx_to_relax(torch.fx.symbolic_trace(_independent_groups), inputs)
+    assert kernel_count(baseline) == 5
+    assert kernel_count(make_fusion_candidate(baseline)) == 2
+    (runner, retry), = _scheduled_retries(baseline)
+    assert "Partial fusion" in retry
+    assert runner.kernel_count == 3
+    assert kernel_count(baseline) == 5
+
+
+def test_partial_fusion_keeps_existing_projection_retries():
+    def graph(x, y, w1, w2, w3, w4):
+        projections = tuple(torch.sigmoid(torch.nn.functional.linear(x, w).relu()) for w in (w1, w2, w3, w4))
+        return (*projections, (x + y).relu())
+
+    args = (torch.ones(16, 32), torch.ones(16, 32), *(torch.ones(32, 32) for _ in range(4)))
+    baseline = fx_to_relax(torch.fx.symbolic_trace(graph), args)
+    assert kernel_count(baseline) == 14
+    assert sorted(runner.kernel_count for runner, _ in _scheduled_retries(baseline)) == [10, 13]
+
+
+def test_equivalent_partial_and_projection_groups_only_compete_once():
+    def graph(x, y, w):
+        return torch.relu(torch.cat((x, y), dim=1)), torch.relu(torch.nn.functional.linear(x, w))
+
+    args = (torch.ones(16, 32), torch.ones(16, 32), torch.ones(32, 32))
+    baseline = fx_to_relax(torch.fx.symbolic_trace(graph), args)
+    (runner, _), = _scheduled_retries(baseline)
+    assert runner.kernel_count == 3
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("target", ["ascend", pytest.param("pto", marks=pytest.mark.pto)])
+def test_partial_fusion_validates_and_times_the_whole_partition(target, kernel_count_timer):
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(_independent_groups, backend=backend, fullgraph=True, dynamic=False)
+    with torch.inference_mode():
+        x = torch.ones(7, 65, device="npu")
+        y = torch.arange(455, dtype=torch.float32, device="npu").reshape_as(x)
+        for inputs in ((x, y), (-x, -y)):
+            torch.testing.assert_close(compiled(*inputs), _independent_groups(*inputs), check_stride=True)
+    report, = reports
+    part, = report.partitions
+    assert not report.native_nodes and not part.fallback_calls
+    assert part.compiled_calls == 2 and part.kernel_count == 3
+    assert kernel_count_timer[0][:2] == (5, 3)
+    assert part.fusion_decision.accepted and "Partial fusion" in part.fusion_decision.reason

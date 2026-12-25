@@ -38,7 +38,7 @@
 - `y.dtype` 可用于同一分区内的 `x.to(y.dtype)` 和 `x.softmax(-1, dtype=y.dtype)`。若图直接返回查询结果，或任一使用它的调用跨出分区，查询和所有使用者都留给 PyTorch。
 - 显式指定设备、跨设备、转整数、要求复制或改变布局的调用由 PyTorch 执行。分区时已知的同类型转换和独立的纯转换片段也留给 PyTorch。`x.to(x.dtype)` 保留输入别名。导入后才消去的计算可能产生[零内核计划](03_compilation.md#zero-kernel-plan)。
 
-[类型转换与查询](../src/torch_tilelang/capabilities/views.py) · [前端实现](../src/torch_tilelang/frontend.py)
+[类型转换与查询](../src/torch_tilelang/capabilities/views.py) · [类型转换实现](../src/torch_tilelang/lowering/elementwise.py)
 
 <a id="views"></a>
 
@@ -157,8 +157,8 @@ def step(cache, overlapping):
 | 编译入口与目标 | [后端选项](02_usage.md#options)可选择 AscendC 或 PTO。CPU 可做离线转换和测试，当前没有 CPU 或 CUDA 原生图执行路径 | [入口注册](../pyproject.toml) · [目标检查](../src/torch_tilelang/compat/tilelang.py) · [目标测试](../tests/unit/test_packaging.py) |
 | 分区与回退 | [有序分区](../src/torch_tilelang/ordered.py)保留原生调用和写入的顺序。原位更新和 `out=` 写入交给 PyTorch，符合条件的[视图](#views)可进入分区 | [分区报告](02_usage.md#partition-report) · [分区测试](../tests/ascend/test_capability_execution.py) |
 | 推理与执行 | 当前编译静态前向图。支持嵌套元组输出和跨调用保留结果。尚未生成反向图，也不支持动态 `relax.If`、`MatchCast` 绑定或直接传给内核的标量参数 | [执行器](../src/torch_tilelang/runtime.py) · [执行测试](../tests/unit/test_runtime.py) |
-| 校验与选优 | 先校验，再按设备实测选择融合与[调度方案](03_compilation.md#scheduling)。可选的[原生比较](03_compilation.md#native-comparison)仅适用于能安全重放的分区 | [选优规则](../src/torch_tilelang/fusion.py) · [融合测试](../tests/unit/test_fusion.py) · [原生比较测试](../tests/ascend/test_native_selection.py) |
-| 计划与内核缓存 | 分区可按不同静态规格复用多份[执行计划](03_compilation.md#partition-plans)。单个内核尚不支持任意动态形状 | [计划选择](../src/torch_tilelang/backend.py) · [PTO 缓存测试](../tests/ascend/test_pto_cache.py) |
+| 校验与选优 | 先校验，再按设备实测选择融合与[调度方案](03_compilation.md#scheduling)。可选的[原生比较](03_compilation.md#native-comparison)仅适用于能安全重放的分区 | [选优规则](../src/torch_tilelang/scoring.py) · [融合测试](../tests/unit/test_fusion.py) · [原生比较测试](../tests/ascend/test_native_selection.py) |
+| 计划与内核缓存 | 分区可按不同静态规格复用多份[执行计划](03_compilation.md#partition-plans)。单个内核尚不支持任意动态形状 | [计划选择](../src/torch_tilelang/partition.py) · [PTO 缓存测试](../tests/ascend/test_pto_cache.py) |
 | 调试报告 | 列出原始 FX、分区、内核和[设备计时](03_compilation.md#selection-timing) | [调试会话](../src/torch_tilelang/debug/session.py) · [会话测试](../tests/unit/test_debug_session.py) · [报告渲染测试](../tests/unit/test_debug_html.py) |
 
 <a id="operator-registry"></a>
@@ -177,14 +177,14 @@ def step(cache, overlapping):
 
 缺少中间规格时，后端可在图副本上[推导类型、形状和布局](../src/torch_tilelang/capabilities/inference.py)，保留调用方的 FX 元数据。例如 `t[:, i.to(torch.int64) + 1, j]` 中，整数转换和加法由 PyTorch 执行，后面的成对索引仍可编译。[推导范围与限制](03_compilation.md#planning-facts)
 
-独立调用 `fx_to_relax` 能生成的离线中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
+独立调用 `fx_to_relax` 时，示例输入数量须与 FX 形参一致。启用 `fuse_gather=True` 时，可直接传入包含右侧转置、批量矩阵乘和成对索引的原始 FX 图。启用 `fuse_bags=True` 时，形参和计算交错出现的纯分区也能参与水平分组。两者均按[候选约束](03_compilation.md#fusion-candidates)改写，不匹配时保留普通转换。离线生成的中间表示可能超出设备调度范围。基线和改写候选通过 `import_partition` 复核。基线不满足输入约束时走分区回退，已通过准入的基线若调度、编译或数值校验失败则直接报错。
 
 <a id="add-operator"></a>
 
 ## 新增算子
 
 1. **识别调用并登记约束。** 先看 `gm.graph` 中的实际调用。函数和 ATen 重载见 [`FUNCTION_NAMES` 和 `_ATEN_OVERLOADS`](../src/torch_tilelang/fx_ops.py)，方法和模块见 [`_METHODS` 和 `MODULES`](../src/torch_tilelang/capabilities/registry.py)。在对应算子族内检查操作数、形状、类型和参数，登记到 `RULES`，只推迟依赖未知信息的检查。
-2. **表达计算语义。** 检查 [`_AscendFXImporter.create_convert_map`](../src/torch_tilelang/frontend.py) 继承的 TVM 转换是否保留 PyTorch 的类型和舍入规则。能分解为现有运算时可直接复用，例如 `_square_power` 将 `pow(x, 2)` 转成 `relax.multiply`。
+2. **表达计算语义。** 检查 [`_Importer._converter`](../src/torch_tilelang/frontend.py) 选用的 TVM 转换是否保留 PyTorch 的类型和舍入规则。需要自定义转换时，在对应[算子族](../src/torch_tilelang/lowering/)的 `CONVERTERS` 中登记，例如 [square_power](../src/torch_tilelang/lowering/elementwise.py) 将 `pow(x, 2)` 转成 `relax.multiply`。只对特定依赖关系有效的优化应单独登记为[候选改写](../src/torch_tilelang/candidates.py)，未命中时仍使用普通转换。
 3. **检查调度是否适用。** 新逐元素指令先核对 [`_SCALAR_INTRINSICS` 和 `_validate_scalar`](../src/torch_tilelang/schedules/ascend/elementwise.py)，归约与矩阵乘后处理看 [`try_schedule_reduction` 和 `try_schedule_gemm`](../src/torch_tilelang/schedules/ascend/operators.py)。引入新调度族时再到 [`schedule_primfunc`](../src/torch_tilelang/schedules/ascend/schedule.py) 登记。沿用 `call_tir` 张量接口可复用执行器。
 4. **验证支持边界并更新[算子支持表](#operators)。** 对新算子分别验证允许编译的调用、保留给 PyTorch 的调用和导入时才触发的回退。
 

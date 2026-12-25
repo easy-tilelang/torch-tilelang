@@ -12,14 +12,14 @@
 
 ## 已知限制与复验方法
 
-以下两类差异在 AscendC 和 PTO 上均已复现。复验环境为 [`b6f5030`](https://github.com/easy-tilelang/torch-tilelang/commit/b6f503091de89f4027e418512447c800a585d1c4)、Ascend950DT_9574、CANN 9.3.0、PyTorch 2.12.0+cpu、`torch_npu` 2.12.0.post2、TileLang 0.1.16+gitc61f2b13。
+基线 `cda6c74` 和[同卡对照的当前版本](benchmarks.md#comparison-results)在 AscendC 与 PTO 上都复现了以下两类差异。两版之间的性能对照不能证明它们在所有输入上都与 eager 等价。
 
-按[首次运行示例](01_install.md#first-run)使用 FP32、静态形状和推理模式。每个函数先用全 1 输入运行并对照同卡 PyTorch eager，再把下表中的测试数据从 CPU 复制到 NPU，调用同一个编译函数。两次调用都执行了编译计划，未发生回退。
+使用 FP32、静态形状和推理模式。用 `make_backend(GraphConfig(target=target))` 编译 `torch.fx.symbolic_trace` 得到的图。每个函数先用全 1 的 NPU 输入运行并对照同卡 PyTorch eager，再把下表中的数据从 CPU 复制到 NPU，调用同一个编译函数。两次调用都执行了编译计划，未发生回退。
 
 | 计算与第二次输入 | 观察结果与检查方法 |
 | --- | --- |
-| `y / torch.sqrt(x)`。两个独立的 `[7, 65]` 张量，`x` 全为次正规数 `1e-40`，`y` 全为 1。 | 编译结果全部为正无穷，eager 约为 `1e20`。用 `torch.isfinite` 检查有限性，再对照数值。 |
-| 同一函数返回 `x.sum(1)`、`x.mean(1)` 及两者的 `keepdim=True` 结果。`x` 形状为 `[2, 9, 3]`，全为 `-0.0`。 | 四个输出均为正零，eager 均为负零。普通数值比较无法区分正负零，需对照 `signbit()`。[现有归约测试](../tests/ascend/test_backend.py)对部分全负零列跳过了符号检查。 |
+| `y / torch.sqrt(x)`。两个独立的 `[7, 65]` 张量，`x` 全为次正规数 `1e-40`，`y` 全为 1。 | 用 `torch.isfinite(result).all()` 检查时，编译结果包含非有限值，eager 结果全部有限。 |
+| 同一函数返回 `x.sum(1)`、`x.mean(1)` 及两者的 `keepdim=True` 结果。`x` 形状为 `[2, 9, 3]`，全为 `-0.0`。 | 逐个检查 `result.signbit().all()`，四个编译输出均返回假，eager 均返回真。普通数值比较无法区分正负零。[现有归约测试](../tests/ascend/test_backend.py)对部分全负零列跳过了符号检查。 |
 
 <a id="fusion-proposals"></a>
 
@@ -29,7 +29,7 @@
 
 ### P1　选择多组融合
 
-当前编译器可以[比较同一分区的多种改写](../src/torch_tilelang/candidates.py)。下一步尝试在连续、无副作用的计算中，按各组节省的设备时间选出总收益最大的互不重叠组合。组间保留 Torch 调用的原始顺序，禁止跨越原位写入。
+当前编译器可以[比较同一分区的多种改写](../src/torch_tilelang/candidates.py)，也能在调度拒绝部分融合组时[保留其他可调度组](03_compilation.md#fusion-candidates)。当前只对整体方案计时，尚未搜索重叠分组的最优组合。下一步尝试在连续、无副作用的计算中，按各组节省的设备时间选出总收益最大的互不重叠组合。组间保留 Torch 调用的原始顺序，禁止跨越原位写入。
 
 验收时，在两组 `Linear + ReLU` 之间保留一次由 Torch 执行的残差加法，覆盖候选重叠、局部编译失败、组合后变慢三种情况。即使每组单独加速，组合后仍需对照原始计算校验完整输出并重新计时。若校验失败或收益未达阈值，保留原方案。
 

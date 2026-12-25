@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from torch_tilelang.config import _ScheduleConfig
-from torch_tilelang.frontend import fx_to_relax
+from torch_tilelang.frontend import fx_to_relax, import_partition
 from torch_tilelang.fusion import kernel_count
 from torch_tilelang.fx_ops import bmm_nt, embedding_bag_sum
 
@@ -48,6 +48,25 @@ def test_grouped_bags_preserve_output_shapes(count, launches, target):
     assert [tuple(map(int, info.shape.values)) for info in grouped["main"].ret_struct_info.fields] == [
         (5, i + 1) for i in range(count)
     ]
+
+
+@pytest.mark.parametrize("convert", [fx_to_relax, import_partition])
+def test_interleaved_placeholders_do_not_split_horizontal_groups(convert):
+    gm, inputs = _bag_graph([False, False, False])
+    # A partition may introduce an argument at its first use.
+    tables = [node for node in gm.graph.nodes if node.op == "placeholder"][2:]
+    calls = [node for node in gm.graph.nodes if node.op == "call_function"]
+    for table, call in zip(tables[1:], calls[1:], strict=True):
+        call.prepend(table)
+    gm.graph.lint()
+    gm.recompile()
+    original = tuple(gm.graph.nodes)
+
+    grouped = convert(gm, inputs, fuse_bags=True)
+    assert kernel_count(grouped) == 1
+    assert [int(info.shape[-1]) for info in grouped["main"].ret_struct_info.fields] == [1, 2, 3]
+    assert tuple(gm.graph.nodes) == original
+    assert kernel_count(convert(gm, inputs)) == 3
 
 
 def test_incompatible_bag_splits_groups():
@@ -94,6 +113,25 @@ def test_indexed_dot_requires_single_use_small_contraction(shared, width, expect
     mod = fx_to_relax(gm, args, fuse_gather=True)
     assert kernel_count(mod) == expected
     assert ("indexed_dot" in mod) == (expected == 1)
+
+
+@pytest.mark.parametrize("width,shared", [(1, False), (8, False), (8, True), (33, False)])
+def test_indexed_dot_from_unmodified_torch_graph(width, shared):
+    def compute(x, y, i, j):
+        product = torch.bmm(x, y.transpose(1, 2))
+        selected = product[:, i, j]
+        return (product, selected) if shared else selected
+
+    gm = torch.fx.symbolic_trace(compute)
+    args = [torch.randn(2, 5, width), torch.randn(2, 7, width), torch.arange(4), torch.arange(4)]
+    original = str(gm.graph)
+    baseline = fx_to_relax(gm, args)
+    candidate = fx_to_relax(gm, args, fuse_gather=True)
+    eligible = not shared and 2 <= width <= 32
+    assert kernel_count(baseline) == 3
+    assert kernel_count(candidate) == (1 if eligible else 3)
+    assert ("indexed_dot" in candidate) == eligible
+    assert str(gm.graph) == original
 
 
 @pytest.mark.parametrize("capacity,kernels", [(1, 9), (2, 5), (3, 3), (5, 2), (9, 1)])

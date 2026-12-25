@@ -1,85 +1,94 @@
-"""Conservative TIR fusion and measured selection for Torch graph execution.
-
-Relax owns grouping and buffer substitution.  The Ascend scheduler must still
-prove that each resulting PrimFunc has a supported local execution schedule;
-FuseTIR alone does not establish on-chip placement.
-"""
+"""Build Relax fusion candidates and compare validated device plans."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-import math
-import re
+from collections.abc import Callable
+from dataclasses import replace
 import statistics
-from collections.abc import Callable, Sequence
-from typing import Any
 
 import torch
-from torch.utils import _pytree
-
 from tilelang import tvm
 from tvm import relax, tirx
 
-from .compile_stats import phase
-from .debug import record
 from .compat import profiler
+from .debug import record
 from .errors import MeasurementUnavailableError
-from .layout import compute_device, storage_op
+from .layout import compute_device
+from .lowering.elementwise import relu
+from .lowering.matrix import linear_nt
+from .ops.matching import FLOAT_DTYPES, match_buffers, matches_te
+from .scoring import (
+    MEASUREMENT_ROUNDS, MIN_SPEEDUP_VS_TORCH, FusionDecision, clear_win as _clear_win, kernel_decision as _kernel_decision,
+)
+from .validation import (
+    GraphValidationError, _assert_outputs_close as _assert_outputs_close, output_reduction_flags as output_reduction_flags,
+    validate_runner,
+)
 
 
-# Compare paired device samples. Allow limited variation around the minimum gain.
-MEASUREMENT_ROUNDS = 3
-MIN_SPEEDUP = 0.05
-MIN_SPEEDUP_VS_TORCH = 0.03
-TIMING_TOLERANCE = 0.02
-
-
-class GraphValidationError(RuntimeError):
-    """A compiled graph disagrees with its Torch reference."""
-
-
-def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
-    """Group pure call_tir producers, returning the original module if no group forms.
-
-    This deliberately uses the TVM revision shipped with TileLang instead of
-    importing the reference PR's copied FuseTIR or scheduled-block canonicalizer.
-    VF regions do not exist yet, so this pass cannot flatten their boundaries.
-    Unsupported fused groups are rejected by target scheduling and the caller
-    retains its independently compiled baseline.
-    """
+def group_operations(mod: tvm.IRModule) -> tvm.IRModule:
+    """Return the original module by identity when FuseOps found no work."""
     grouped = tvm.transform.Sequential([relax.transform.AnnotateTIROpPattern(), relax.transform.FuseOps()])(mod)
-    # FuseTIR can simplify aliases even without a fusion group. Check what
-    # FuseOps grouped before those changes disguise a duplicate plan.
-    if not any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get("Primitive")
-               for fn in grouped.functions.values()):
-        return mod
+    # FuseTIR may simplify aliases even without a group. Avoid timing duplicates.
+    if any(isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get("Primitive") for fn in grouped.functions.values()):
+        return grouped
+    return mod
+
+
+def lower_groups(original, grouped, label="FuseOps + FuseTIR") -> tvm.IRModule:
+    """Lower a grouping to TIR. Target scheduling still has to prove it legal."""
     fused = tvm.transform.Sequential([relax.transform.FuseTIR(), relax.transform.DeadCodeElimination()])(grouped)
-    record("fused", mod, grouped, fused, "FuseOps + FuseTIR")
+    record("fused", original, grouped, fused, label)
     return fused
 
 
+def make_fusion_candidate(mod: tvm.IRModule) -> tvm.IRModule:
+    grouped = group_operations(mod)
+    return mod if grouped is mod else lower_groups(mod, grouped)
+
+
+def partial_fusion_candidate(mod, grouped, rejected):
+    """Inline only the groups the target rejected after layout specialization."""
+    # FuseTIR preserves each primitive function's symbol. Use it to identify
+    # the group in this very same IR, never to classify the computation.
+    groups = {
+        gv: fn for gv, fn in grouped.functions.items()
+        if isinstance(fn, relax.Function) and fn.attrs and fn.attrs.get("Primitive")
+    }
+    if not rejected or not rejected < {gv.name_hint for gv in groups}:
+        return None
+    split = {gv: fn for gv, fn in groups.items() if gv.name_hint in rejected}
+    grouped["main"] = grouped["main"].inline_functions(split)
+    remaining = relax.transform.DeadCodeElimination()(grouped)
+    return lower_groups(mod, remaining, "Partial fusion")
+
+
 def linear_relu_candidate(mod: tvm.IRModule) -> tvm.IRModule | None:
-    """Retry only Linear -> ReLU pairs when broader groups cannot be scheduled."""
+    """Find direct projection/activation pairs by their imported computations."""
     from tvm.relax.dpl.pattern import is_call_tir
 
-    # Relax appends numeric suffixes to distinct shapes of the same TE op.
-    names = sorted(gv.name_hint for gv, f in mod.functions.items() if isinstance(f, tirx.PrimFunc))
+    # DPL addresses callees by symbol. Classify each callee by its ABI and
+    # canonical TE body before constructing any symbolic pattern.
+    matrix = (2, FLOAT_DTYPES)
     linear = None
-    for name in names:
-        if re.fullmatch(r"linear_nt[0-9]*", name):
-            call = is_call_tir(name)
+    activations = []
+    for gv, func in mod.functions.items():
+        if not isinstance(func, tirx.PrimFunc):
+            continue
+        if len(func.params) == 2:
+            if match_buffers(func, matrix, matrix) and matches_te(func, relu):
+                activations.append(gv.name_hint)
+            continue
+        bias = ((1, FLOAT_DTYPES),) if len(func.params) == 4 else ()
+        if match_buffers(func, matrix, matrix, *bias, matrix) and matches_te(func, linear_nt):
+            call = is_call_tir(gv.name_hint)
             linear = call if linear is None else linear | call
-    if linear is None:
+
+    if linear is None or not activations:
         return None
-    patterns = [
-        ("tilelang.linear_relu", is_call_tir(name, [linear]))
-        for name in names if re.fullmatch(r"relu[0-9]*", name)
-    ]
-    if not patterns:
-        return None
+    patterns = [("tilelang.linear_relu", is_call_tir(name, [linear])) for name in sorted(activations)]
     grouped = relax.transform.FuseOpsByPattern(patterns)(mod)
-    fused = relax.transform.DeadCodeElimination()(relax.transform.FuseTIR()(grouped))
-    record("fused", mod, grouped, fused, "Linear + ReLU")
+    fused = lower_groups(mod, grouped, "Linear + ReLU")
     return fused if kernel_count(fused) < kernel_count(mod) else None
 
 
@@ -94,144 +103,6 @@ def kernel_count(mod: tvm.IRModule) -> int:
 
     relax.analysis.post_order_visit(mod["main"].body, visit)
     return count
-
-
-def _has_reduction(func: tirx.PrimFunc) -> bool:
-    found = False
-
-    def visit(node):
-        nonlocal found
-        if isinstance(node, tirx.SBlock) and any(iv.iter_type == tirx.IterVar.CommReduce for iv in node.iter_vars):
-            found = True
-
-    tirx.stmt_functor.post_order_visit(func.body, visit)
-    return found
-
-
-def has_reduction(mod: tvm.IRModule) -> bool:
-    return any(_has_reduction(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
-
-
-def reduction_flags(mod: tvm.IRModule) -> tuple[bool, tuple[bool, ...]]:
-    """Scan each PrimFunc once for the module and per-output reduction flags.
-
-    An unrelated injective output must not inherit a reduction's looser
-    tolerance merely because both appear in the same graph result tuple.
-    """
-    reductions = {gv: _has_reduction(func) for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc)}
-    env = {param: False for param in mod["main"].params}
-
-    def evaluate(expr):
-        if isinstance(expr, relax.Var):
-            return env[expr]
-        if isinstance(expr, relax.Tuple):
-            return tuple(evaluate(field) for field in expr.fields)
-        if isinstance(expr, relax.TupleGetItem):
-            return evaluate(expr.tuple_value)[expr.index]
-        if isinstance(expr, relax.SeqExpr):
-            for block in expr.blocks:
-                for binding in block.bindings:
-                    env[binding.var] = evaluate(binding.value)
-            return evaluate(expr.body)
-        if storage_op(expr) is not None:
-            return evaluate(expr.args[1])
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op) and expr.op.name == "relax.call_tir":
-            dependencies = _pytree.tree_leaves(evaluate(expr.args[1]))
-            reduced = reductions.get(expr.args[0], False) or any(dependencies)
-            info = expr.struct_info
-            return tuple(reduced for _ in info.fields) if isinstance(info, relax.TupleStructInfo) else reduced
-        return False
-
-    return any(reductions.values()), tuple(_pytree.tree_leaves(evaluate(mod["main"].body)))
-
-
-def output_reduction_flags(mod: tvm.IRModule) -> tuple[bool, ...]:
-    return reduction_flags(mod)[1]
-
-
-def _snapshot(value):
-    return _pytree.tree_map(lambda leaf: leaf.detach().clone() if isinstance(leaf, torch.Tensor) else leaf, value)
-
-
-def _storage_groups(inputs, outputs):
-    """Give tensors sharing storage the same index, including graph inputs."""
-    storages = {}
-    return tuple(storages.setdefault(value.untyped_storage(), len(storages))
-                 for value in _pytree.tree_leaves((inputs, outputs)) if isinstance(value, torch.Tensor))
-
-
-def _assert_outputs_close(actual, expected, *, reduction: bool = False, output_reductions=None, expected_layouts=None):
-    actual_leaves, actual_spec = _pytree.tree_flatten(actual)
-    expected_leaves, expected_spec = _pytree.tree_flatten(expected)
-    if actual_spec != expected_spec:
-        raise GraphValidationError(f"Compiled graph changed its output structure: {actual_spec} != {expected_spec}")
-    if output_reductions is not None and len(output_reductions) != len(actual_leaves):
-        raise GraphValidationError("Compiled graph has inconsistent output validation metadata")
-    for index, (value, reference) in enumerate(zip(actual_leaves, expected_leaves)):
-        if isinstance(reference, torch.Tensor):
-            if not isinstance(value, torch.Tensor):
-                raise GraphValidationError(f"Output {index} is not a Tensor")
-            if expected_layouts is not None and (value.stride(), value.storage_offset()) != expected_layouts[index]:
-                raise GraphValidationError(f"Compiled graph changed the strides or storage offset of output {index}")
-            reduced = bool(output_reductions[index]) if output_reductions is not None else reduction
-            tolerances = {
-                torch.float32: (1e-4, 1e-4 if reduced else 1e-5),
-                torch.float16: (1e-2, 1e-2) if reduced else (1e-3, 1e-3),
-                torch.bfloat16: (2e-2, 2e-2) if reduced else (1e-2, 1e-2),
-            }
-            rtol, atol = tolerances.get(reference.dtype, (0, 0))
-            try:
-                torch.testing.assert_close(value, reference, rtol=rtol, atol=atol, equal_nan=True)
-            except AssertionError as error:
-                raise GraphValidationError(f"Compiled graph output {index} failed correctness validation: {error}") from error
-            if reference.is_floating_point():
-                zero = (value == 0) & (reference == 0)
-                if not torch.equal(torch.signbit(value)[zero], torch.signbit(reference)[zero]):
-                    raise GraphValidationError(f"Compiled graph output {index} changed the sign of zero")
-        elif type(value) is not type(reference) or value != reference:
-            raise GraphValidationError(f"Compiled graph changed scalar output {index}: {value!r} != {reference!r}")
-
-
-@phase("validation")
-def validate_runner(runner: Callable, reference: Callable, inputs: Sequence[Any]) -> None:
-    """Check output values, layout and storage aliasing on real inputs.
-
-    Runtime/device errors intentionally escape. Only numerical or output-contract
-    mismatches become GraphValidationError. Only optional candidates may be discarded.
-    """
-    with torch.no_grad():
-        expected = reference(*inputs)
-        # Even a plan with no view instructions can accidentally expose an
-        # input or reuse an output. Cloning loses those aliases and may also
-        # normalize strides and offsets, so capture both contracts first.
-        aliases = _storage_groups(inputs, expected)
-        layouts = [(v.stride(), v.storage_offset()) if isinstance(v, torch.Tensor) else None
-                   for v in _pytree.tree_leaves(expected)]
-        expected = _snapshot(expected)
-        actual = runner(*inputs)
-        _assert_outputs_close(
-            actual,
-            expected,
-            reduction=bool(getattr(runner, "has_reduction", False)),
-            output_reductions=getattr(runner, "output_reductions", None),
-            expected_layouts=layouts,
-        )
-        if _storage_groups(inputs, actual) != aliases:
-            raise GraphValidationError("Compiled graph changed output storage aliasing")
-
-
-@dataclass(frozen=True)
-class FusionDecision:
-    accepted: bool
-    reason: str
-    baseline_device_ms: tuple[float, ...] = ()
-    candidate_device_ms: tuple[float, ...] = ()
-
-    @property
-    def speedup(self) -> float | None:
-        if not self.baseline_device_ms or not self.candidate_device_ms:
-            return None
-        return statistics.median(self.baseline_device_ms) / statistics.median(self.candidate_device_ms)
 
 
 class SelectedRunner:
@@ -259,44 +130,6 @@ class SelectedRunner:
             raise
 
 
-def _clear_win(samples, *, native=False):
-    """End a pilot only if the same plan clearly beats every rival in every round."""
-    if native:
-        # Absolute times may drift together. Only the first round's winner
-        # can win all paired rounds, whether Torch or a compiled schedule.
-        winner = min(range(len(samples)), key=lambda i: samples[i][0])
-    else:
-        # Only a stable win by the cached schedule can bypass a fresh search.
-        if any(max(s) - min(s) > TIMING_TOLERANCE * statistics.median(s) for s in samples):
-            return False
-        winner = len(samples) - 1
-    return all(
-        1 - trial / base > MIN_SPEEDUP + TIMING_TOLERANCE
-        for i, series in enumerate(samples) if i != winner
-        for base, trial in zip(series, samples[winner], strict=True)
-    )
-
-
-def _kernel_decision(base, candidate, *, same_graph=False, min_speedup=MIN_SPEEDUP, aggregate=statistics.median):
-    if (len(base) != len(candidate) or len(base) < MEASUREMENT_ROUNDS
-            or any(not math.isfinite(t) or t <= 0 for t in (*base, *candidate))):
-        return FusionDecision(False, "missing or invalid kernel samples")
-    evidence = dict(baseline_device_ms=base, candidate_device_ms=candidate)
-    gains = [1 - new / old for old, new in zip(base, candidate)]
-    # Use paired improvements: common clock drift can move both absolute
-    # times without changing their relative benefit.
-    if min(gains) <= 0:
-        return FusionDecision(False, "kernel speedup is not repeatable", **evidence)
-    # Replacing a launch preserves the graph and its ABI. Other unchanged
-    # kernels dilute the gain, so require it to beat noise in every round.
-    if same_graph:
-        if min(gains) <= TIMING_TOLERANCE:
-            return FusionDecision(False, "schedule improvement within timing noise", **evidence)
-    elif aggregate(gains) < min_speedup or min(gains) < min_speedup - TIMING_TOLERANCE:
-        return FusionDecision(False, "paired kernel improvement below threshold", **evidence)
-    return FusionDecision(True, "repeatable reduction in total NPU kernel time", **evidence)
-
-
 def _preferred_kernels(groups, primary, alternate):
     """Use paired rounds, summing all occurrences of a shared kernel."""
     def times(series, positions):
@@ -321,89 +154,93 @@ def _validated_schedule(pool, runner, reference, args, *choices):
     return alternate
 
 
-class KernelComparison:
-    """Resolve a validated first-stage candidate on the same trace as later trials."""
+def _best_schedules(graphs, alternatives, samples):
+    """Apply the noise threshold once per variant against its original graph."""
+    winners = list(zip(graphs, samples))
+    for offset, (index, runner) in enumerate(alternatives, len(graphs)):
+        trial = samples[offset]
+        decision = _kernel_decision(samples[index], trial, same_graph=True)
+        record("event", "elementwise schedule", runner=runner, decision=decision)
+        if decision.accepted and statistics.median(trial) < statistics.median(winners[index][1]):
+            winners[index] = runner, trial
+    return winners
 
-    def __init__(self, selected, candidate=None, retry_reason=None):
+
+class KernelComparison:
+    """Measure validated graph and schedule candidates on one trace with later trials."""
+
+    def __init__(self, selected):
         self.selected = selected
-        self.candidate = candidate
-        self.retry_reason = retry_reason
+        self.fusions = []
         self.alternatives = []
+
+    def _graphs(self):
+        return [self.selected.runner, *(runner for runner, _ in self.fusions)]
+
+    def _mixes(self, groups, runner, alternative, args):
+        """Propose substitutions. Only timing the full partition can select one."""
+        if len(groups) < 2:
+            return []
+        if len(groups) == 2:
+            return [{key} for key in groups]
+        try:
+            pilot = self.selected.measure((runner, alternative), args, profiler.capture_kernel_plans, accept_short=lambda _: True)
+        except MeasurementUnavailableError as error:
+            record("event", "schedule pilot", error=str(error))
+            return []
+        choices = _preferred_kernels(groups, *pilot.launch_samples)
+        return [choices] if 0 < len(choices) < len(groups) else []
 
     def add_schedules(self, pool, reference, args):
         """At most three challengers per graph, regardless of launch count."""
-        for index, runner in enumerate((self.selected.runner, self.candidate)):
-            if runner is None:
-                continue
+        for index, runner in enumerate(self._graphs()):
             alternative = _validated_schedule(pool, runner, reference, args)
             if alternative is None:
                 continue
             self.alternatives.append((index, alternative))
             groups = pool.schedule_groups(runner)
-            if len(groups) < 2:
-                continue
-            if len(groups) == 2:
-                # Changing both launches can change their individual timings.
-                # Measure the two independent substitutions directly.
-                subsets = [{key} for key in groups]
-            else:
-                # For larger graphs use one short trace to propose a mix.
-                # Only actual whole-graph measurements decide the winner.
-                try:
-                    pilot = self.selected.measure(
-                        (runner, alternative), args, profiler.capture_kernel_plans, accept_short=lambda _: True,
-                    )
-                except MeasurementUnavailableError as error:
-                    record("event", "schedule pilot", error=str(error))
-                    continue
-                choices = _preferred_kernels(groups, *pilot.launch_samples)
-                subsets = [choices] if 0 < len(choices) < len(groups) else []
-            for choices in subsets:
+            for choices in self._mixes(groups, runner, alternative, args):
                 mixed = _validated_schedule(pool, runner, reference, args, choices)
                 if mixed is not None:
                     self.alternatives.append((index, mixed))
                     record("event", "mixed schedule", runner=mixed, changed=len(choices), groups=len(groups))
 
+    def _select_graph(self, winners):
+        """Every grouping must beat the same unfused plan, including its best schedule."""
+        self.selected.runner, base = winners[0]
+        best = base
+        for (runner, times), (_, retry) in zip(winners[1:], self.fusions, strict=True):
+            decision = _kernel_decision(base, times)
+            if retry:
+                decision = replace(decision, reason=f"{retry}: {decision.reason}")
+            record("event", "initial fusion", runner=runner, decision=decision)
+            if decision.accepted and statistics.median(times) < statistics.median(best):
+                self.selected.runner, best = runner, times
+                self.selected.fusion_decision = decision
+            elif not self.selected.fusion_decision.accepted:
+                self.selected.fusion_decision = decision
+        return best
+
     def measure(self, trials, args, measure):
-        runners = [self.selected.runner]
-        if self.candidate is not None:
-            runners.append(self.candidate)
+        runners = self._graphs()
         plans = [*runners, *(runner for _, runner in self.alternatives)]
         all_plans = [*plans, *trials]
         samples = self.selected.measure(all_plans, args, measure)
         record("samples", all_plans, samples)
-        # All variants compete against the same starting plan. Comparing
-        # against the last winner would compound the threshold at every step.
-        times = list(samples[:len(runners)])
-        for offset, (index, runner) in enumerate(self.alternatives, len(runners)):
-            decision = _kernel_decision(samples[index], samples[offset], same_graph=True)
-            record("event", "elementwise schedule", runner=runner, decision=decision)
-            if decision.accepted and statistics.median(samples[offset]) < statistics.median(times[index]):
-                runners[index], times[index] = runner, samples[offset]
+        winners = _best_schedules(runners, self.alternatives, samples)
+        base = self._select_graph(winners)
+        self.fusions.clear()
         self.alternatives.clear()
-        self.selected.runner = runners[0]
-        base = times[0]
-        if self.candidate is not None:
-            self.candidate = runners[1]
-            decision = _kernel_decision(base, times[1])
-            if self.retry_reason:
-                decision = replace(decision, reason=f"Linear + ReLU retry: {decision.reason} (full fusion failed: {self.retry_reason})")
-            record("event", "initial fusion", runner=self.candidate, decision=decision)
-            self.selected.fusion_decision = decision
-            if decision.accepted:
-                base = times[1]
-                self.selected.runner = self.candidate
-            self.candidate = None
         return base, *samples[len(plans):]
 
     def finish(self, args):
         """No horizontal trial reached measurement. Resolve the first stage alone."""
-        if self.candidate is not None or self.alternatives:
+        if self.fusions or self.alternatives:
             try:
                 self.measure([], args, profiler.measure_kernel_plans)
             except MeasurementUnavailableError as error:
                 self.selected.fusion_decision = FusionDecision(False, f"measurement unavailable: {error}")
-                self.candidate = None
+                self.fusions.clear()
                 self.alternatives.clear()
         return self.selected
 
@@ -433,12 +270,12 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
     from .runtime import NativeRunner
 
     native = NativeRunner(reference, selected.reshape_inputs, device)
-    plans = [selected.runner]
+    alternatives = []
     if pool is not None:
         alternative = _validated_schedule(pool, selected.runner, reference, inputs)
         if alternative is not None:
-            plans.append(alternative)
-    plans.append(native)
+            alternatives.append((0, alternative))
+    plans = [selected.runner, *(runner for _, runner in alternatives), native]
     try:
         capture = selected.measure(
             plans, inputs, profiler.capture_kernel_plans,
@@ -449,13 +286,8 @@ def compare_native(selected, reference, inputs, device, *, pool=None):
     else:
         native.kernel_names = capture.names[-1]
         record("samples", plans, capture.samples)
-        compiled_ms, torch_ms = capture.samples[0], capture.samples[-1]
-        if len(plans) == 3:
-            launch = _kernel_decision(compiled_ms, capture.samples[1], same_graph=True)
-            record("event", "elementwise schedule", runner=plans[1], decision=launch)
-            if launch.accepted:
-                selected.runner, compiled_ms = plans[1], capture.samples[1]
-        decision = _kernel_decision(torch_ms, compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH, aggregate=statistics.fmean)
+        (selected.runner, compiled_ms), = _best_schedules([selected.runner], alternatives, capture.samples)
+        decision = _kernel_decision(capture.samples[-1], compiled_ms, min_speedup=MIN_SPEEDUP_VS_TORCH, aggregate=statistics.mean)
     selected.backend_decision = decision
     record("event", "Torch vs TileLang", runner=selected.runner, decision=decision, native_kernels=native.kernel_count)
     if decision.baseline_device_ms and not decision.accepted:

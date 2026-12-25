@@ -7,7 +7,8 @@ import torch
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from tests.unit._helpers import _cpu_backend, _trace
-from torch_tilelang import UnsupportedGraphError, backend
+from torch_tilelang import UnsupportedGraphError, fx_graph, optimizer
+from torch_tilelang.partition import CompiledPartition
 from torch_tilelang.fusion import GraphValidationError
 from torch_tilelang.fx_ops import reshape_contiguous
 
@@ -51,13 +52,13 @@ def test_original_copy_survives_a_shared_rewrite_error(monkeypatch, fail_compile
 
     x = torch.arange(6.0)
     gm = _trace(model, x)
-    monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
+    monkeypatch.setattr(fx_graph, "materialize_views", _inject_bad_view)
     compiler = _cpu_backend(monkeypatch)
     if fail_compile:
         def reject(*args, **kwargs):
             raise UnsupportedGraphError("deliberate compile failure")
 
-        monkeypatch.setattr(backend, "build_runner", reject)
+        monkeypatch.setattr(optimizer, "build_runner", reject)
     run = compiler(gm, (x,))
     expected_error = UnsupportedGraphError if fail_compile else GraphValidationError
     with pytest.raises(expected_error, match="deliberate compile failure" if fail_compile else "aliasing"):
@@ -74,7 +75,7 @@ def test_effectful_source_rejected_before_any_partition_executes(monkeypatch):
 
     x, out = torch.zeros(6), torch.full((2, 3), -1.0)
     gm = _trace(model, x, out)
-    monkeypatch.setattr(backend, "materialize_views", _inject_bad_view)
+    monkeypatch.setattr(fx_graph, "materialize_views", _inject_bad_view)
     compiler = _cpu_backend(monkeypatch)
     with pytest.raises(UnsupportedGraphError, match="effectful source"):
         compiler(gm, (x, out))
@@ -91,7 +92,7 @@ def test_missing_dependency_discards_rewrite_before_native_write(monkeypatch):
         node.args = (node.args[0], node.args[0])
         gm.recompile()
 
-    monkeypatch.setattr(backend, "materialize_views", drop_operand)
+    monkeypatch.setattr(fx_graph, "materialize_views", drop_operand)
     x, y = torch.zeros(3), torch.full((3,), 7.0)
     with pytest.raises(UnsupportedGraphError, match="Unresolved source boundary"):
         _cpu_backend(monkeypatch)(_trace(model, x, y), (x, y))
@@ -102,17 +103,17 @@ def test_missing_dependency_discards_rewrite_before_native_write(monkeypatch):
 def force_fallback(monkeypatch):
     # Observe the partition reference independently of the normalized import.
     references = []
-    prepare = backend._CompiledPartition._prepare
+    prepare = CompiledPartition._prepare
 
-    def record(self, args):
+    def record(self, args, *rest):
         references.append(getattr(self, "reference", self.original).graph)
-        return prepare(self, args)
+        return prepare(self, args, *rest)
 
     def reject(*args, **kwargs):
         raise UnsupportedGraphError("deliberate import failure")
 
-    monkeypatch.setattr(backend._CompiledPartition, "_prepare", record)
-    monkeypatch.setattr(backend, "import_partition", reject)
+    monkeypatch.setattr(CompiledPartition, "_prepare", record)
+    monkeypatch.setattr(optimizer, "import_partition", reject)
     return references
 
 

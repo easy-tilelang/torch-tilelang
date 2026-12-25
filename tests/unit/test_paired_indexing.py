@@ -170,7 +170,7 @@ def test_unsupported_index_pair_cannot_enter_specialized_lowering(i):
 
 
 def test_fx_normalization_separates_paired_indices_from_tuple_projection():
-    from torch_tilelang.backend import _normalize_paired_indexing
+    from torch_tilelang.fx_graph import _normalize_paired_indexing
     from torch_tilelang.fx_ops import paired_index
 
     graph = torch.fx.Graph()

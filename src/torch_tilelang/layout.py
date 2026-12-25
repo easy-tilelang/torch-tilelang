@@ -1,4 +1,4 @@
-"""Torch input layout facts carried from FX specialization to Ascend scheduling."""
+"""Tensor layout and precision contracts shared by FX lowering and execution."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 
+ASCEND_SCALAR_ROUNDING_ATTR = "torch_tilelang.requires_ascend_scalar_rounding"
+NPU_AUTOCAST_ATTR = "torch_tilelang.npu_autocast_dtype"
+FP32_MATMUL_ATTR = "torch_tilelang.requires_fp32_matmul"
 OFFSET_ALIGNMENT_ATTR = "torch_tilelang.input_offset_alignments"
 KERNEL_ALIGNMENT_ATTR = "torch_tilelang.read_alignment"
 TRANSPOSE_INPUTS_ATTR = "torch_tilelang.transposed_inputs"

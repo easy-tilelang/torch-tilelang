@@ -59,7 +59,7 @@ def test_warm_partition_outputs_and_selection(fn, shapes, dtype):
 @pytest.mark.parametrize("layout", [False, True], ids=["shape", "alignment"])
 def test_partition_plan_reuse_and_eviction(monkeypatch, layout):
     from itertools import product
-    from torch_tilelang.backend import _CompiledPartition
+    from torch_tilelang.partition import CompiledPartition
     from torch_tilelang.compat import profiler
 
     capture = profiler.capture_kernel_plans
@@ -77,7 +77,7 @@ def test_partition_plan_reuse_and_eviction(monkeypatch, layout):
         hot_count = len(examples)
         fn = torch.add
     else:
-        hot_count = _CompiledPartition._PLAN_LIMIT
+        hot_count = CompiledPartition._PLAN_LIMIT
         examples = [(torch.randn(57 + i, 256, dtype=torch.bfloat16, device="npu"),) for i in range(hot_count + 1)]
         fn = F.gelu
     gm = torch.fx.symbolic_trace((lambda x, y: fn(x, y)) if layout else (lambda x: fn(x)))

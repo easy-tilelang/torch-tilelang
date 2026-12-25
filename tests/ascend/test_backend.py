@@ -163,15 +163,15 @@ def test_partition_returns_shared_transpose_and_fresh_relu(target, monkeypatch):
 
     torch._dynamo.reset()
     kernels = _capture_kernels(monkeypatch)
-    backend_module = importlib.import_module("torch_tilelang.backend")
-    convert = backend_module.import_partition
+    optimizer = importlib.import_module("torch_tilelang.optimizer")
+    convert = optimizer.import_partition
     partition_targets = []
 
     def inspect_partition(gm, *args, **kwargs):
         partition_targets.append([node.target for node in gm.graph.nodes if node.op in ("call_method", "call_function")])
         return convert(gm, *args, **kwargs)
 
-    monkeypatch.setattr(backend_module, "import_partition", inspect_partition)
+    monkeypatch.setattr(optimizer, "import_partition", inspect_partition)
     backend, reports = _capture_backend(GraphConfig(target=target))
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     stream = torch.npu.Stream()
@@ -304,7 +304,7 @@ def test_fusion_preserves_transpose_alias_at_graph_output(target):
 def test_transpose_runner_rejects_fractal_storage_before_launch(view_in_graph, target, monkeypatch):
     import torch_npu
     from tilelang.jit.kernel import JITKernel
-    from torch_tilelang.backend import _signature
+    from torch_tilelang.partition import input_signature
 
     base = torch.arange(17 * 19, device="npu", dtype=torch.float16).view(17, 19)
     x = base if view_in_graph else base.t()
@@ -338,7 +338,7 @@ def test_transpose_runner_rejects_fractal_storage_before_launch(view_in_graph, t
     for operands in ((packed, peer), (x, packed_peer)):
         for plain, other in zip((x, peer), operands):
             assert (plain.shape, plain.stride(), plain.storage_offset()) == (other.shape, other.stride(), other.storage_offset())
-        assert _signature(operands, transpose_views=view_in_graph) != _signature((x, peer), transpose_views=view_in_graph)
+        assert input_signature(operands) != input_signature((x, peer))
         with pytest.raises(ValueError, match="layout"):
             runner(*operands)
         assert len(calls) == 1
@@ -1279,7 +1279,7 @@ def test_profile_retries_linear_relu_after_full_fusion_failure(monkeypatch):
         raise RuntimeError("unsupported adjacent group")
 
     torch._dynamo.reset()
-    monkeypatch.setattr(fusion, "make_fusion_candidate", reject_full_fusion)
+    monkeypatch.setattr(fusion, "group_operations", reject_full_fusion)
     backend, reports = _capture_backend(GraphConfig(target="ascend"))
     model = torch.nn.Sequential(torch.nn.Linear(13, 64), torch.nn.ReLU()).eval().to("npu")
     x = torch.randn(4, 13, device="npu")

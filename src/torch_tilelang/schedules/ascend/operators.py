@@ -15,7 +15,7 @@ from tvm import s_tir, te, tirx
 from ...config import schedule_limits
 from ...compat.tilelang import gemm_stride_reason, supports_cube_tiles
 from .elementwise import has_predicated_access
-from .schedule import UnsupportedScheduleError
+from ...errors import UnsupportedScheduleError
 
 _FLOAT_DTYPES = {"float16", "bfloat16", "float32"}
 

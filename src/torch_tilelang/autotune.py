@@ -22,9 +22,9 @@ from . import schedule_cache
 from .compat.profiler import measure_kernel_plans
 from .config import GraphConfig, device_vector_cores
 from .errors import MeasurementUnavailableError
-from .fusion import (
-    TIMING_TOLERANCE, FusionDecision, GraphValidationError, KernelComparison, SelectedRunner, _clear_win, _kernel_decision, validate_runner,
-)
+from .fusion import KernelComparison, SelectedRunner
+from .scoring import TIMING_TOLERANCE, FusionDecision, clear_win as _clear_win, kernel_decision
+from .validation import GraphValidationError, validate_runner
 
 
 @dataclass(frozen=True)
@@ -160,97 +160,135 @@ def _winner(decisions, tolerance):
     return next(i for i, value in times.items() if value * (1 - tolerance) <= fastest)
 
 
-def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant, *, pool=None):
-    """Compare validated variants with the partition's pending or selected plan."""
-    default = plan.default
-    regular = tuple(search_space(default))
-    schedules = (*regular, *_recovery_schedules(default))
-    path = schedule_cache.cache_path()
-    digest = _key(plan, args)
-    key = (path, digest)
+def _lookup(key, schedules):
     with _lock:
         cached = _cache.get(key)
-    source = "memory"
-    if cached is None and path is not None:
+    if cached is not None:
+        return cached, "memory"
+    path, digest = key
+    if path is not None:
         values = schedule_cache.lookup(path, digest)
         if values and all(type(v) is int for v in values):
-            cached = next((choice for choice in schedules if astuple(choice) == values), None)
-            source = "disk"
-    notes = []
-    attempted = {}
-    passes = [schedules]
-    if cached is not None:
-        # A rewrite can beat the unfused baseline even with a poor schedule.
-        # Keep the default first for the same tie-break as a full search.
-        # Recovery choices already exhausted the regular resource budgets.
-        probe = (default, cached) if cached != default and cached in regular else (cached,)
-        passes.insert(0, probe)
-    for choices in passes:
-        searching = choices is schedules
-        if cached is not None and searching:
-            with _lock:
-                if _cache.get(key) == cached:
-                    _cache.pop(key)
-            if path is not None:
-                schedule_cache.discard(path, digest, astuple(cached))
-        trials = []
-        prepared = {}
-        if pool is not None and len(choices) > 1:
-            batch = regular if searching else choices
-            prepared = pool.prepare_candidates((c for c in batch if c not in attempted), compile_variant)
-        for index, choice in enumerate(choices):
-            if index >= len(regular) and trials:
-                break
-            # Reuse validation results, including failed builds, within this search.
-            if choice in attempted:
-                if attempted[choice] is not None:
-                    trials.append(attempted[choice])
-                continue
-            attempted[choice] = None
-            try:
-                runner, applied = prepared[choice].result() if choice in prepared else compile_variant(choice)
-            except Exception as error:
-                record("event", "schedule", schedule=choice, error=str(error))
-                notes.append(f"{choice} compile failed: {error}")
-                continue
-            if runner is None:
-                continue
-            try:
-                validate_runner(runner, reference, args)
-            except GraphValidationError as error:
-                record("event", "schedule", runner=runner, schedule=choice, validation=str(error))
-                notes.append(f"{choice} invalid: {error}")
-                continue
-            attempted[choice] = (choice, runner, applied)
-            trials.append(attempted[choice])
-        if not trials or (not searching and attempted[cached] is None):
-            continue
-        runners = [trial[1] for trial in trials]
+            for choice in schedules:
+                if astuple(choice) == values:
+                    return choice, "disk"
+    return None, None
+
+
+def _discard(key, cached):
+    """Invalidate this failed choice without deleting a concurrent update."""
+    with _lock:
+        if _cache.get(key) == cached:
+            _cache.pop(key)
+    path, digest = key
+    if path is not None:
+        schedule_cache.discard(path, digest, astuple(cached))
+
+
+@dataclass(frozen=True)
+class _Trial:
+    schedule: Schedule
+    runner: Callable
+    labels: tuple[str, ...]
+
+
+class _Search:
+    """Share compilation and validation across a cache probe and a fresh search."""
+
+    def __init__(self, comparison, args, reference, compile_variant, pool):
+        self.comparison = comparison
+        self.args = args
+        self.reference = reference
+        self.compile_variant = compile_variant
+        self.pool = pool
+        self.attempted: dict[Schedule, _Trial | None] = {}
+        self.notes = []
+
+    def _validate(self, choice, prepared):
         try:
-            measure = measure_kernel_plans
-            if not searching and len(trials) == 1:
-                measure = partial(measure, accept_short=_clear_win)
-            samples = comparison.measure(runners, args, measure)
-        except MeasurementUnavailableError as error:
-            notes.append(f"measurement unavailable: {error}")
-            break
-        decisions = [_kernel_decision(samples[0], values) for values in samples[1:]]
-        for (choice, runner, _), decision in zip(trials, decisions, strict=True):
+            runner, labels = prepared.result() if prepared is not None else self.compile_variant(choice)
+        except Exception as error:
+            record("event", "schedule", schedule=choice, error=str(error))
+            self.notes.append(f"{choice} compile failed: {error}")
+            return None
+        if runner is None:
+            return None
+        try:
+            validate_runner(runner, self.reference, self.args)
+        except GraphValidationError as error:
+            record("event", "schedule", runner=runner, schedule=choice, validation=str(error))
+            self.notes.append(f"{choice} invalid: {error}")
+            return None
+        return _Trial(choice, runner, labels)
+
+    def prepare(self, choices):
+        pending = [s for s in choices if s not in self.attempted]
+        prepared = {}
+        if self.pool is not None and len(pending) > 1:
+            prepared = self.pool.prepare_candidates(pending, self.compile_variant)
+        for choice in pending:
+            self.attempted[choice] = self._validate(choice, prepared.get(choice))
+        return [self.attempted[s] for s in choices if self.attempted[s] is not None]
+
+    def rank(self, trials, *, cached=None, source=None):
+        if not trials or (cached is not None and trials[-1].schedule != cached):
+            return None
+        measure = measure_kernel_plans
+        if cached is not None and len(trials) == 1:
+            measure = partial(measure, accept_short=_clear_win)
+        base, *samples = self.comparison.measure([trial.runner for trial in trials], self.args, measure)
+        decisions = [kernel_decision(base, values) for values in samples]
+        for trial, decision in zip(trials, decisions, strict=True):
+            choice, runner = trial.schedule, trial.runner
             record("event", "schedule", runner=runner, schedule=choice, decision=decision,
-                   kernels=runner.kernel_count, cache=source if not searching and choice == cached else None)
+                   kernels=runner.kernel_count, cache=source if choice == cached else None)
             status = "" if decision.accepted else f" ({decision.reason})"
-            notes.append(f"{choice}={median(decision.candidate_device_ms) * 1000:.3f}us/{runner.kernel_count}K{status}")
-        # A cache entry that fails against the baseline warrants a full search.
-        if not searching and not decisions[-1].accepted:
-            continue
+            time = f"{median(decision.candidate_device_ms) * 1000:.3f}us" if decision.candidate_device_ms else "unavailable"
+            self.notes.append(f"{choice}={time}/{runner.kernel_count}K{status}")
+        # A weak cached schedule warrants the full search, even if the default won.
+        if cached is not None and not decisions[-1].accepted:
+            return None
         index = _winner(decisions, TIMING_TOLERANCE)
-        if index is not None:
-            choice, runner, applied = trials[index]
-            record("event", "winner", runner=runner, schedule=choice)
-            _remember(key, choice)
-            if path is not None and (searching or choice != cached):
-                schedule_cache.store(path, digest, astuple(choice))
-            mode = "search" if searching else f"{source} cache hit"
-            reason = f"autotune {mode} chose {choice}, " + ", ".join(notes)
-            return SelectedRunner(runner, replace(decisions[index], reason=reason)), applied
-    return SelectedRunner(comparison.selected.runner, FusionDecision(False, "autotune rejected: " + ", ".join(notes))), ()
+        return None if index is None else (trials[index], decisions[index])
+
+
+def tune(plan: LoweredPlan, comparison: KernelComparison, args, reference, compile_variant, *, pool=None):
+    """Measure a cache hit against the default, then search if the hit failed."""
+    default = plan.default
+    regular = tuple(search_space(default))
+    recovery = tuple(_recovery_schedules(default))
+    key = (schedule_cache.cache_path(), _key(plan, args))
+    cached, source = _lookup(key, (*regular, *recovery))
+    search = _Search(comparison, args, reference, compile_variant, pool)
+    winner = None
+    try:
+        if cached is not None:
+            # Regular hits must also compete with the default. A recovery hit
+            # already exhausted regular resource budgets in a previous search.
+            probe = (default, cached) if cached != default and cached in regular else (cached,)
+            winner = search.rank(search.prepare(probe), cached=cached, source=source)
+            if winner is None:
+                _discard(key, cached)
+                cached = None
+        if winner is None:
+            trials = search.prepare(regular)
+            for choice in recovery:
+                if trials:
+                    break
+                trials = search.prepare((choice,))
+            winner = search.rank(trials)
+    except MeasurementUnavailableError as error:
+        search.notes.append(f"measurement unavailable: {error}")
+
+    notes = ", ".join(search.notes)
+    if winner is None:
+        return SelectedRunner(comparison.selected.runner, FusionDecision(False, f"autotune rejected: {notes}")), ()
+    trial, decision = winner
+    record("event", "winner", runner=trial.runner, schedule=trial.schedule)
+    _remember(key, trial.schedule)
+    path, digest = key
+    if path is not None and trial.schedule != cached:
+        schedule_cache.store(path, digest, astuple(trial.schedule))
+    mode = "search" if cached is None else f"{source} cache hit"
+    reason = f"autotune {mode} chose {trial.schedule}, {notes}"
+    return SelectedRunner(trial.runner, replace(decision, reason=reason)), trial.labels
