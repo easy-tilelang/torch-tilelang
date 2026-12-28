@@ -1,7 +1,8 @@
 """在昇腾上用合成数据验证多表查找和点积交互的整网推理。
 
     python examples/ascend/end_to_end/recommendation_dlrm.py
-    python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/recommendation_dlrm.py --debug
+    python examples/ascend/end_to_end/recommendation_dlrm.py --benchmark
 """
 
 import torch
@@ -71,4 +72,4 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     model = RecommendationModel().to(device).eval()
     batches = (make_batch(args.batch_size, device) for _ in range(args.num_batches))
-    _common.run_inference(model, batches, args, evaluate, atol=1e-5)
+    _common.run_inference(model, batches, args, evaluate, atol=1e-5, title="DLRM 推荐推理")

@@ -10,11 +10,13 @@ import json
 from pathlib import Path
 from statistics import median
 from tempfile import mkdtemp
+import warnings
 
 from ..compat import profiler
 from ..errors import MeasurementUnavailableError
 from ..exchange import write
 from .render import index, detail
+from .snapshot import dependencies, launch_origins, snapshot
 
 _run = ContextVar("model_report", default=None)
 
@@ -36,20 +38,29 @@ def model_report(title: str):
         raise
     finally:
         _run.reset(token)
-        for root, reports in folders.items():
-            directory = Path(mkdtemp(prefix="run-", dir=root))
-            run = dict(
-                title=title,
-                metrics=metrics,
-                error=error,
-                graphs=reports,
-                graph_count=len(reports),
-                partition_count=sum(g["partition_count"] for g in reports),
-                native_graph_count=sum(g["partition_count"] == 0 for g in reports),
-            )
-            _json(directory / "run.json", run)
-            index(directory, reports, title, metrics, prefix="../")
-            print(directory / "graphs.html")
+        for root, graphs in folders.items():
+            try:
+                _publish_run(root, graphs, title, metrics, error)
+            except OSError as exc:
+                warnings.warn(f"Unable to publish model report: {exc}", stacklevel=2)
+
+
+def _publish_run(root, graphs, title, metrics, error):
+    directory = Path(mkdtemp(prefix="run-", dir=root))
+    reports = [graph.write_report(f"../{directory.name}/graphs.html") for graph in graphs]
+    run = dict(
+        title=title,
+        metrics=metrics,
+        error=error,
+        graphs=reports,
+        graph_count=len(reports),
+        partition_count=sum(g["partition_count"] for g in reports),
+        native_graph_count=sum(g["partition_count"] == 0 for g in reports),
+    )
+    _json(directory / "run.json", run)
+    index(directory, reports, title, metrics, prefix="../", run_link="run.json", error=error)
+    index(root, reports, title, metrics, run_link=f"{directory.name}/run.json", error=error)
+    print(f"TileLang HTML report  {directory / 'graphs.html'}")
 
 
 def _times(result):
@@ -75,14 +86,11 @@ class Recorder:
         self.report = report
         self.partitions = {}
         self.rows = []
-        self.timings = None
-        self.dirty = True
-        self.run = _run.get()
-        self.failure = None
+        self.inputs = {n.name: tuple(v.name for v in n.all_input_nodes) for n in gm.graph.nodes}
+        self.choices = {}
         (self.directory / "fx.txt").write_text(self.fx)
 
     def record(self, part, result, reference, inputs, device):
-        self.dirty = True
         versions = self.partitions.setdefault(part.name, {"versions": []})["versions"]
         folder = self.directory / f"{part.name}-{len(versions) + 1}"
         folder.mkdir()
@@ -115,37 +123,41 @@ class Recorder:
             for name in result.native_names:
                 self._launch(part.name, version, name, part.node_names)
         else:
-            for group, kernel in result.runner.launches():
+            for fx, kernel in launch_origins(result, part.node_names):
                 index = len(version["launches"])
                 name = result.runner.kernel_reports[index].name
-                fx = tuple(v.name for v in group.nodes if v.name) or part.node_names
                 path = folder / f"launch-{index}"
                 path.with_suffix(".tir").write_text(kernel.prim_func.script())
+                source = ""
                 try:
-                    path.with_suffix(".txt").write_text(kernel.get_kernel_source() or "")
+                    text = kernel.get_kernel_source()
+                    if text:
+                        path.with_suffix(".txt").write_text(text)
+                        source = f"{folder.name}/{path.name}.txt"
                 except (AttributeError, RuntimeError) as exc:
                     warnings.append(f"device source unavailable: {exc}")
-                self._launch(part.name, version, name, fx, f"{folder.name}/{path.name}")
-        self._measure(result, inputs, device, reference, times, warnings)
+                self._launch(part.name, version, name, fx, f"{folder.name}/{path.name}.tir", source)
+        timings, failure = self._measure(result, inputs, device, reference, times, warnings)
+        # Matching by identity also handles a later cache hit on an older input shape.
+        self.choices.setdefault(part.name, []).append((result.decision, timings, failure))
 
-    def _launch(self, part, version, name, fx, path=""):
+    def _launch(self, part, version, name, fx, tir="", source=""):
         row = dict(
             kernel=name,
             fx=fx,
             partition=part,
             launch=len(version["launches"]) + 1,
-            tir=f"{path}.tir" if path else "",
-            source=f"{path}.txt" if path else "",
+            tir=tir,
+            source=source,
         )
         version["launches"].append(row)
         self.rows.append(row)
 
     def _measure(self, result, inputs, device, reference, times, warnings):
         if device.type != "npu":
-            self.failure = "NPU measurement unavailable"
-            return
-        if self.run is not None or result.native or not result.runner.kernel_count:
-            return
+            return None, "NPU measurement unavailable"
+        if _run.get() is not None or result.native or not result.runner.kernel_count:
+            return None, None
         try:
             if not times["selected_device_ms"]:
                 capture = profiler.capture_kernel_plans((result.runner,), inputs, device, 3)
@@ -153,15 +165,48 @@ class Recorder:
                 if result.baseline is result.runner:
                     times["baseline_device_ms"] = capture.samples[0]
             if len(self.report.partitions) == 1 and not self.report.native_nodes:
-                self.timings = asdict(profiler.capture_kernel_plans((reference, result.runner), inputs, device, 7, raw=True))
+                return asdict(profiler.capture_kernel_plans((reference, result.runner), inputs, device, 7, raw=True)), None
         except MeasurementUnavailableError as exc:
-            self.failure = str(exc)
             warnings.append(str(exc))
+            return None, str(exc)
+        return None, None
 
     def publish(self):
-        if not self.dirty:
+        folders = _run.get()
+        if folders is not None:
+            # Render once, after all batches, with final counters and the last active plan.
+            folders.setdefault(self.root, {})[self] = None
             return
-        rows = [r["versions"][-1]["device"] for r in self.partitions.values() if r["versions"]]
+        first = not self.report.debug_report_path
+        self.write_report("../graphs.html")
+        summaries = []
+        for p in sorted(self.root.glob("graph-*/summary.json")):
+            try:
+                entry = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(entry, dict) and entry.get("format") == 1 and entry.get("directory") == p.parent.name and "rows" in entry:
+                summaries.append(entry)
+        index(self.root, summaries)
+        if first:
+            print(f"TileLang HTML report  {self.report.debug_report_path}")
+
+    def write_report(self, home):
+        rows = []
+        timings = failure = None
+        for part in self.report.partitions:
+            if part.name not in self.partitions:
+                continue
+            record = self.partitions[part.name]
+            record["current"] = None
+            if not self.report.fallback_reason:
+                for i, (choice, capture, error) in enumerate(self.choices.get(part.name, ())):
+                    if part.fusion_decision is choice:
+                        record["current"] = i
+                        rows.append(record["versions"][i]["device"])
+                        timings = capture or timings
+                        failure = error or failure
+                        break
         totals = {
             key: sum(median(r[key]) for r in rows)
             if rows and len(rows) == len(self.report.partitions) and all(r[key] for r in rows)
@@ -169,9 +214,7 @@ class Recorder:
             for key in ("baseline_device_ms", "selected_device_ms")
         }
         error = (
-            self.failure
-            or self.report.fallback_reason
-            or next((p.fallback_reason for p in self.report.partitions if p.fallback_reason), None)
+            failure or self.report.fallback_reason or next((p.fallback_reason for p in self.report.partitions if p.fallback_reason), None)
         )
         data = dict(
             graph_hash=self.digest,
@@ -180,10 +223,13 @@ class Recorder:
             device_summary=totals,
             native_nodes=[asdict(n) for n in self.report.native_nodes],
             fallback=self.report.fallback_reason,
-            run=dict(timings=self.timings, timing_error=error),
+            run=dict(timings=timings, timing_error=error),
             status=[asdict(p) for p in self.report.partitions],
         )
+        plan = snapshot(data, self.inputs)
+        data.update(plan, edges=dependencies(plan["plan"], self.inputs))
         summary = dict(
+            **plan,
             format=1,
             graph_hash=self.digest,
             directory=self.directory.name,
@@ -197,21 +243,6 @@ class Recorder:
             "\n".join(str(e) for r in self.partitions.values() for v in r["versions"] for e in v["events"] + v["warnings"])
         )
         path = self.directory / "index.html"
-        path.write_text(detail(data))
+        path.write_text(detail(data, self.directory, home))
         self.report.debug_report_path = str(path)
-        if self.run is not None:
-            reports = self.run.setdefault(self.root, [])
-            reports[:] = [row for row in reports if row["directory"] != summary["directory"]]
-            reports.append(summary)
-        else:
-            summaries = []
-            for p in sorted(self.root.glob("graph-*/summary.json")):
-                try:
-                    entry = json.loads(p.read_text())
-                except (OSError, ValueError):
-                    continue
-                if entry.get("format") == 1:
-                    summaries.append(entry)
-            index(self.root, [s for s in summaries if "directory" in s and "rows" in s])
-        self.dirty = False
-        print(path)
+        return summary

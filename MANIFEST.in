@@ -4,3 +4,4 @@ recursive-include constraints *.md *.txt
 recursive-include examples *.py LICENSE-*
 recursive-include tests *.py
 recursive-include scripts *.py
+recursive-include src/torch_tilelang/debug *.css *.js

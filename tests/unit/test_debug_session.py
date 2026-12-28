@@ -51,6 +51,14 @@ def test_calls_and_versions_are_distinct(tmp_path, monkeypatch):
     assert run.graph_report.partitions[0].compiled_calls == 4
     (part,) = data["partitions"].values()
     assert len(part["versions"]) == 2
+    assert part["current"] == 0
+    assert data["status"][0]["compiled_calls"] == 4
+    assert data["edges"] == [[0, 1]]
+    assert [row["kernel"] for row in data["plan"]] == [row["kernel"] for row in part["versions"][0]["launches"]]
+    assert data["selected_kernels"] == 2
+    html = (root / "index.html").read_text()
+    assert 'data-filter="compiled"' in html and "// device operation" in html
+    assert "FX 依赖图" in html and 'href="#p-1"' in html
     for version in part["versions"]:
         assert not version["warnings"]
         assert len(version["launches"]) == 2
@@ -75,7 +83,11 @@ def test_model_report_groups_distinct_runs_even_on_error(tmp_path, monkeypatch):
     data = json.loads(summary.read_text())
     assert data["metrics"] == {"NPU": "test"} and data["graph_count"] == 2 and data["error"] == "stopped"
     assert len({g["directory"] for g in data["graphs"]}) == 2
-    assert summary.with_name("graphs.html").exists()
+    assert "stopped" in summary.with_name("graphs.html").read_text()
+    assert f'{summary.parent.name}/run.json' in (tmp_path / "graphs.html").read_text()
+    for graph in data["graphs"]:
+        page = tmp_path / graph["directory"] / "index.html"
+        assert f'../{summary.parent.name}/graphs.html' in page.read_text()
 
 
 def test_hooks_are_not_replayed_for_debug(tmp_path):
@@ -94,3 +106,27 @@ def test_model_report_without_graph_does_not_publish(tmp_path):
     with model_report("empty"):
         pass
     assert not list(tmp_path.iterdir())
+
+
+def test_model_report_uses_final_counts_and_prints_one_default_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    gm = torch.fx.symbolic_trace(lambda x: x.relu().sin().relu())
+    x = torch.randn(4)
+    backend = _cpu_backend(monkeypatch, config=GraphConfig(debug=True), compiler=compiler)
+    with model_report("多次执行"):
+        run = backend(gm, (x,))
+        for value in (x, -x):
+            torch.testing.assert_close(run(value), gm(value))
+    page = Path(run.graph_report.debug_report_path)
+    data = json.loads(page.with_name("report.json").read_text())
+    assert [p["kind"] for p in data["plan"]] == ["compiled", "native", "compiled"]
+    assert data["edges"] == [[0, 1], [1, 2]]
+    assert data["calls"] == {"compiled": 4, "native": 0, "fallback": 0}
+    assert data["selected_kernels"] == 2 and data["native_count"] == 1
+    assert all(p.get("ms") is None for p in data["plan"])
+    root = tmp_path / "torch_tilelang_debug"
+    (path,) = root.glob("run-*/graphs.html")
+    out = capsys.readouterr().out
+    assert str(path) in out and out.count(".html") == 1
+    assert "最终调用 · 2" in path.read_text()
+    assert (root / "graphs.html").is_file()

@@ -2,21 +2,24 @@
 
     python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
     python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --decode-steps 16
-    python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/deepseek_v41_draft.py --debug
+    python examples/ascend/end_to_end/deepseek_v41_draft.py --benchmark
 """
 
+from functools import partial
 from statistics import median
 
 import torch
 
 if __package__:
-    from . import _common, deepseek_v41_flash as flash
+    from . import _common, _request_benchmark, deepseek_v41_flash as flash
 else:
     import _common
+    import _request_benchmark
     import deepseek_v41_flash as flash
 
 
-WARMUP = 3
+WARMUP = _request_benchmark.WARMUPS
 ROUNDS = 9
 
 
@@ -36,11 +39,8 @@ def make_request(device, decode_steps=2):
     return model.mtp, steps
 
 
-def compile_draft(draft, steps, options):
-    """分开捕获预填充和解码。位置值只在编译图外用于选择本步的张量输入。"""
-    prefill = torch.compile(draft, **options)
-    # 专家路由依赖运行时的 token，允许 Dynamo 分图。
-    decode = torch.compile(draft.run_layers, **dict(options, fullgraph=False))
+def _prepare_decode(draft, steps):
+    """在计时前准备位置和窗口索引，让两条路径复用相同张量。"""
     window = draft[0].attn.window_size
     indices = {}
     inputs = {}
@@ -51,7 +51,10 @@ def compile_draft(draft, steps, options):
             indices[valid] = draft.decode_indices(ids, pos)
         positions = torch.arange(pos, pos + 1 + draft[0].block_size, device=ids.device)
         inputs[pos] = positions, indices[valid]
+    return inputs
 
+
+def _runner(prefill, decode, inputs):
     def run(ids, hidden, pos):
         if pos == 0:
             return prefill(ids, hidden, pos)
@@ -60,28 +63,17 @@ def compile_draft(draft, steps, options):
     return run
 
 
+def compile_draft(draft, steps, options, *, prepared=None):
+    """分开捕获预填充和解码。专家路由依赖运行时的 token，允许解码分图。"""
+    prefill = torch.compile(draft, **options)
+    decode = torch.compile(draft.run_layers, **dict(options, fullgraph=False))
+    return _runner(prefill, decode, _prepare_decode(draft, steps) if prepared is None else prepared)
+
+
 def measure_step(run, inputs):
-    """只重放一次有状态的前向，单独采集这个位置的全部计算内核。"""
-    from mspti import KernelMonitor, MsptiResult
-
-    torch.npu.synchronize()
-    monitor = KernelMonitor()
-    records = []
-    status = monitor.start(records.append)
-    if status != MsptiResult.MSPTI_SUCCESS:
-        raise RuntimeError(f"无法启动 MSPTI，状态码 {status}")
-    try:
-        output = run(*inputs)
-        torch.npu.synchronize()
-    finally:
-        status = monitor.stop()
-    if status != MsptiResult.MSPTI_SUCCESS:
-        raise RuntimeError(f"无法停止 MSPTI，状态码 {status}")
-
-    kernels = sorted((r for r in records if r.type.startswith("KERNEL")), key=lambda r: r.start)
-    if len({(r.device_id, r.stream_id) for r in kernels}) != 1 or any(not r.name or r.end <= r.start for r in kernels):
-        raise RuntimeError("未采集到有效的单流 NPU 计算内核序列")
-    return output, tuple(r.name for r in kernels), sum(r.end - r.start for r in kernels) / 1e6
+    """保留按后端直接测速和跨版本脚本使用的返回格式。"""
+    output, record = _request_benchmark.measure_step(run, inputs)
+    return output, _request_benchmark.kernel_names(record), record["compute_ms"]
 
 
 def replay(draft, steps, run, *, sequences=None, reports=None):
@@ -138,10 +130,8 @@ def run(device, args):
     options = _common.compile_options(args)
     if not options:
         return
-    from torch_tilelang.compat.profiler import profiling_active
-
-    if profiling_active():
-        raise RuntimeError("已有性能采集器正在运行，请关闭后再测量 Draft 整网")
+    if getattr(args, "benchmark", False):
+        return _paired_benchmark(draft, steps, expected, options, args)
     with _common.model_report(args, "Draft 草稿网络") as metrics:
         metrics["设备"] = f"{torch.npu.get_device_name(device)} ({device})"
         metrics["输入"] = f"batch_size=1，预填充 {steps[0][1].size(1)} 个位置，连续解码 {len(steps) - 1} 步"
@@ -149,17 +139,44 @@ def run(device, args):
         metrics["数值校验"] = "草稿 token、logits、置信度和逐层 KV 缓存校验通过"
 
 
+def _paired_benchmark(draft, steps, expected, options, args):
+    options, reports = flash.capture_reports(options)
+    prepared = _prepare_decode(draft, steps)
+    runners = {
+        "eager": _runner(draft, draft.run_layers, prepared),
+        "compiled": compile_draft(draft, steps, options, prepared=prepared),
+    }
+
+    def request(mode, invoke):
+        run = partial(invoke, runners[mode])
+        actual, _ = replay(draft, steps, run, reports=reports if mode == "compiled" else None)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+    _request_benchmark.benchmark(
+        args, request, reports, prefill=steps[0][1].size(1), decode_steps=len(steps) - 1, include_prefill=True,
+    )
+    flash.report_coverage(reports)
+
+
 def benchmark(draft, steps, expected, options, backend):
+    from torch_tilelang.compat.profiler import profiling_active
+
+    debug = (options.get("options") or {}).get("debug")
+    if not debug and profiling_active():
+        raise RuntimeError("已有性能采集器正在运行，请关闭后再测量 Draft 整网")
     options, reports = flash.capture_reports(options)
     compiled = compile_draft(draft, steps, options)
     runners = (draft, compiled)
     with _common.tuning_scope(backend):
-        for i in range(WARMUP):
+        for i in range(1 if debug else WARMUP):
             if i:
                 replay(draft, steps, draft)
             actual, _ = replay(draft, steps, compiled, reports=reports)
             torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
     print(f"{backend}  |  草稿 token、logits、置信度和逐层 KV 缓存校验通过", flush=True)
+    if debug:
+        flash.report_coverage(reports)
+        return {}
 
     samples = ([], [])
     sequences = ({}, {})
@@ -179,7 +196,7 @@ def benchmark(draft, steps, expected, options, backend):
 if __name__ == "__main__":
     parser = _common.inference_parser("独立测量草稿模型相对 Eager 的整网 Device 加速比")
     parser.add_argument("--decode-steps", type=int, default=2, help="连续解码步数，默认为 2")
-    args = parser.parse_args()
+    args = _common.resolve_modes(parser, parser.parse_args())
     device = _common.init_device(args.device)
     print(f"{torch.npu.get_device_name(device)} ({device})  |  batch_size=1  |  {args.backend or 'Eager'}", flush=True)
     run(device, args)

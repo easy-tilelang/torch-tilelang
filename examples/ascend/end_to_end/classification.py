@@ -1,7 +1,8 @@
 """在 CPU 上用合成数据训练分类器，在 NPU 上对照原生和编译后的推理结果。
 
     python examples/ascend/end_to_end/classification.py
-    python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/classification.py --debug
+    python examples/ascend/end_to_end/classification.py --benchmark
 """
 
 from functools import partial
@@ -65,4 +66,4 @@ if __name__ == "__main__":
     device = _common.setup_device(args)
     model, inputs, labels = train_classifier(args.batch_size * args.num_batches)
     batches = ((x.to(device),) for x in inputs.split(args.batch_size))
-    _common.run_inference(model.to(device), batches, args, partial(evaluate, labels=labels), atol=1e-4)
+    _common.run_inference(model.to(device), batches, args, partial(evaluate, labels=labels), atol=1e-4, title="线性分类")

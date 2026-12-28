@@ -24,6 +24,9 @@ tilelang = "torch_tilelang.backend:tilelang_backend"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"torch_tilelang.debug" = ["*.css", "*.js"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

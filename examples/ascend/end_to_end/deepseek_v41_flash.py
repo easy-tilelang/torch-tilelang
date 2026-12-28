@@ -1,7 +1,8 @@
 """在单张昇腾卡上运行微缩图文生成，逐步对照主模型和草稿模型。
 
     python examples/ascend/end_to_end/deepseek_v41_flash.py
-    python examples/ascend/end_to_end/deepseek_v41_flash.py --backend=tilelang --debug
+    python examples/ascend/end_to_end/deepseek_v41_flash.py --debug
+    python examples/ascend/end_to_end/deepseek_v41_flash.py --benchmark
 """
 
 from collections import Counter
@@ -9,10 +10,11 @@ from collections import Counter
 import torch
 
 if __package__:
-    from . import _common
+    from . import _common, _request_benchmark
     from ._deepseek_v41_flash.inputs import make_model, make_prompt
 else:
     import _common
+    import _request_benchmark
     from _deepseek_v41_flash.inputs import make_model, make_prompt
 
 
@@ -87,34 +89,50 @@ def check_execution(reports, previous, pos, role):
     return calls
 
 
+def _prefill(model, prompt):
+    token, logits, hidden = model(**prompt)
+    model.forward_spec(token, hidden, 0)  # 草稿模型预填充只写入缓存。
+    return {"token": token, "logits": logits, **active_cache(model, prompt["input_ids"].size(1))}
+
+
+def _decode(model, token, pos, reports):
+    calls = kernel_calls(reports) if reports is not None else 0
+    token, logits, hidden = model(token[:, None], pos)
+    if reports is not None:
+        calls = check_execution(reports, calls, pos, "主模型")
+    ids, draft_logits, confidence = model.forward_spec(token, hidden, pos)
+    if reports is not None:
+        check_execution(reports, calls, pos, "草稿模型")
+    return {"token": token, "logits": logits, "draft_ids": ids, "draft_logits": draft_logits, "confidence": confidence}
+
+
 def generate(model, prompt, options=None):
     """每路从自身生成的 token 继续解码。返回的缓存视图在下一步前有效。"""
     length = prompt["input_ids"].size(1)
-    token, logits, hidden = model(**prompt)
-    model.forward_spec(token, hidden, 0)  # 草稿模型预填充只写入缓存。
-    yield 0, {"token": token, "logits": logits, **active_cache(model, length)}
+    result = _prefill(model, prompt)
+    yield 0, result
 
     reports = compile_decode(model, options) if options else None
-    calls = 0
     for pos in (length, length + 1):
-        token, logits, hidden = model(token[:, None], pos)
-        if reports is not None:
-            calls = check_execution(reports, calls, pos, "主模型")
-        ids, draft_logits, confidence = model.forward_spec(token, hidden, pos)
-        if reports is not None:
-            calls = check_execution(reports, calls, pos, "草稿模型")
-        yield pos, {
-            "token": token, "logits": logits, "draft_ids": ids,
-            "draft_logits": draft_logits, "confidence": confidence,
-            **active_cache(model, pos + 1),
-        }
+        result = _decode(model, result["token"], pos, reports)
+        yield pos, {**result, **active_cache(model, pos + 1)}
 
     if reports is not None:
         report_coverage(reports)
 
 
+def _check_outputs(pos, result):
+    logits = result["logits"]
+    if not torch.isfinite(logits).all() or not logits.any():
+        raise AssertionError(f"位置 {pos} 的 logits 非有限或全零")
+    if pos and not (torch.isfinite(result["draft_logits"]).all() and torch.isfinite(result["confidence"]).all()):
+        raise AssertionError(f"位置 {pos} 的草稿输出含非有限值")
+
+
 @torch.inference_mode()
 def run(device, args):
+    if getattr(args, "benchmark", False):
+        return _benchmark_decode(device, args)
     with _common.model_report(args, "图文生成") as metrics, _common.tuning_scope(args.backend):
         metrics["设备"] = f"{torch.npu.get_device_name(device)} ({device})"
         run_generation(device, args, metrics)
@@ -132,11 +150,8 @@ def run_generation(device, args, metrics):
 
     max_error = 0.0
     for pos, result in generate(model, prompt, options):
+        _check_outputs(pos, result)
         logits = result["logits"]
-        if not torch.isfinite(logits).all() or not logits.any():
-            raise AssertionError(f"位置 {pos} 的 logits 非有限或全零")
-        if pos and not (torch.isfinite(result["draft_logits"]).all() and torch.isfinite(result["confidence"]).all()):
-            raise AssertionError(f"位置 {pos} 的草稿输出含非有限值")
         if options:
             _, expected = next(reference)
             torch.testing.assert_close(
@@ -152,8 +167,48 @@ def run_generation(device, args, metrics):
         print(f"{args.backend}  |  {metrics['数值校验']}")
 
 
+def _benchmark_decode(device, args):
+    """先各自执行原生预填充，再从相同状态开始每轮解码。"""
+    torch.manual_seed(41)
+    eager = make_model(device)
+    prompt = make_prompt(device)
+    length = prompt["input_ids"].size(1)
+    torch.manual_seed(41)
+    model = make_model(device)
+    runners = {"eager": eager, "compiled": model}
+    initial = {mode: _prefill(runner, prompt) for mode, runner in runners.items()}
+    _check_outputs(0, initial["eager"])
+    torch.testing.assert_close(initial["compiled"], initial["eager"], rtol=1e-4, atol=1e-5)
+    # 包括非持久的 KV、压缩器待处理状态、索引和 Engram 缓存，均在采集外恢复。
+    snapshots = {mode: [(b, b.clone()) for b in runner.buffers()] for mode, runner in runners.items()}
+    expected = {}
+    token = initial["eager"]["token"]
+    for pos in (length, length + 1):
+        result = _decode(eager, token, pos, None)
+        _check_outputs(pos, result)
+        token = result["token"]
+        expected[pos] = {**result, **{k: v.clone() for k, v in active_cache(eager, pos + 1).items()}}
+
+    reports = compile_decode(model, _common.compile_options(args))
+
+    def request(mode, invoke):
+        for buf, saved in snapshots[mode]:
+            buf.copy_(saved)
+        runner = runners[mode]
+        token = initial[mode]["token"]
+        for pos, reference in expected.items():
+            result = invoke(_decode, runner, token, pos, reports if mode == "compiled" else None)
+            token = result["token"]
+            torch.testing.assert_close({**result, **active_cache(runner, pos + 1)}, reference, rtol=1e-4, atol=1e-5)
+
+    print("仅测两步解码，每步包含主模型和草稿模型，不含图文预填充。", flush=True)
+    _request_benchmark.benchmark(args, request, reports, prefill=length, decode_steps=len(expected), include_prefill=False)
+    report_coverage(reports)
+
+
 if __name__ == "__main__":
-    args = _common.inference_parser("在昇腾上运行微缩图文预填充、两步解码和草稿前向").parse_args()
+    parser = _common.inference_parser("在昇腾上运行微缩图文生成。--benchmark 仅测主模型和草稿模型的两步解码，不含预填充。")
+    args = _common.resolve_modes(parser, parser.parse_args())
     device = _common.init_device(args.device)
     print(f"{torch.npu.get_device_name(device)} ({device})  |  batch_size=1  |  {args.backend or 'Eager'}", flush=True)
     run(device, args)

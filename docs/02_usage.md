@@ -6,12 +6,12 @@
 
 ## 1. 确认三个算子有没有融合
 
-打开[上一步](01_install.md#first-run)生成的调试报告 `index.html`。页面顶部应显示 **3 个 FX 调用、1 个分区、0 个分区外调用**。这说明 PyTorch 捕获的计算图（FX 图）里有三个调用，且都进入了同一个分区。接下来要看它们实际启动了几个内核。
+打开[上一步](01_install.md#first-run)生成的调试报告 `index.html`。页面顶部应显示 **3 个 FX 算子、1 个分区**。这说明 PyTorch 捕获的计算图（FX 图）里有三个调用，且都进入了同一个分区。接下来要看它们实际启动了几个内核。
 
 | 在报告里找 | 如何判断 |
 | --- | --- |
-| 分区融合 | 看 `tilelang_partition_0` 这一行。「启动 3 → 1」表示融合成功，仍为 3 表示分开执行。 |
-| 执行计划 | 查看「规格 1」下的「算子融合」。融合时，`add`、`relu` 和 `mul` 都列在第 1 次启动的「FX 来源」中。可在同一行查看调度后 TIR 和设备源码。 |
+| 分区融合 | 在「分区选优与规格」中展开 `tilelang_partition_0`。「启动 3 → 1」表示融合成功，仍为 3 表示分开执行。 |
+| 执行计划 | 筛选「融合」，展开第 1 次启动。若合并成功，「FX 节点」包含 `add`、`relu` 和 `mul`。可以查看上下游、缓冲区形状、设备源码和调度后 TIR。 |
 | 候选与调优记录 | 如果没有融合，查看「算子融合」和警告，区分构建失败、校验未通过、计时不可用或收益不足。 |
 
 **整图和分区采用不同的对照。** 两者都比较 NPU 计算内核的累计耗时，排除编译时间和主机提交间隙。加速比大于 1 表示最终方案更快。
@@ -41,7 +41,11 @@ with model_report("推理") as metrics:
     metrics["设备"] = str(inputs[0].device)
 ```
 
-汇总页和同目录的 `run.json` 包含本次编译的图、分区数和应用写入 `metrics` 的信息。点击各图链接可查看分区、TIR 和设备源码。相同哈希的多次编译保留各自的详情。已缓存的图不会再次编译，作用域内没有新图时不生成新报告。运行中途抛出异常时，已捕获的图和异常信息仍会保存。
+根目录的 `graphs.html` 指向最近一次生成的总览。终端打印的 `run-*/graphs.html` 与同目录下的 `run.json` 包含本次调用的图、分区数和应用写入 `metrics` 的信息。作用域内没有执行图时不生成新报告。运行中途抛出异常时，已完成的图和异常信息仍会保存。
+
+总览中的色块按各图的执行计划排列。紫色表示多个 FX 节点进入同一个内核，绿色表示独立编译的内核。Torch 原生分区按整体展示，分区外节点单列。点击色块可跳转到对应行，按名称搜索或通过「FX 依赖图」追踪上下游。`report.json` 中 `plan` 对应这些行，`edges` 用从 0 开始的下标连接它们。每个分区的 `current` 指向最后选中的规格，`versions` 保留历次编译记录。
+
+「分区基线 → 最终调用」统计各分区最后选中的计划，包括选中原生分区时记录的内核。分区外节点、未捕获的计算和多次调用不计入该数字。查看整网实际启动次数和设备加速比请用 [`--benchmark`](#end-to-end)。
 
 整网调试复用分区选优样本，跳过单图重放和分区补测。缺少样本的分区标为「未测量」，该图不计算分区耗时合计。整网计时需要覆盖整次推理中的实际调用次数和原生算子，可参考 [Draft 整网测速](#draft)。单独使用 `debug=True` 时，仍会按上面的规则补测分区并对比可安全重放的整张 FX 图。
 
@@ -129,18 +133,26 @@ with torch.inference_mode():
 
 在仓库根目录运行以下命令。示例都用固定随机种子生成合成数据，无需下载数据或权重。[图文生成](#multimodal)运行一条有状态的请求，[Draft 整网测速](#draft)单独比较草稿网络和 Eager 的设备耗时。分类和推荐在 NPU 上做 FP32 推理，默认运行 **4 批，每批 256 条，共 1,024 条样本**。
 
-四个示例都通过[公共入口](../examples/ascend/end_to_end/_common.py)按需复用 TileLang 选优采集器。分类和推荐覆盖全部推理批次，图文生成覆盖主模型和草稿模型的两步解码，Draft 在预热结束时释放采集器，再独立测量整网耗时。是否开启 `--debug` 不改变这些范围。Eager 和其他后端跳过该入口中的 TileLang 采集。
+四个示例共用[运行参数](../examples/ascend/end_to_end/_common.py)。无参数运行 Eager。单独指定 `--debug` 或 `--benchmark` 会自动选择 TileLang，两者互斥。分类和推荐用同一组权重、输入逐批对照 Eager，输出任务指标和最大绝对误差，超出容差会指出失败批次。
 
-分类和推荐脚本最后用一行汇总所有批次的结果。Eager 只显示任务指标。启用编译后，脚本用相同权重和输入逐批对照 Eager。校验通过时，汇总行还会显示全部样本的最大绝对误差。若误差超出容差，报错会指出失败的批次。
+- **查看执行计划**用 `--debug`。推理结束后打印[整网报告](#model-report)的绝对路径。默认目录 `torch_tilelang_debug/` 已被 Git 忽略，可传 `--debug build/my-report` 指定目录。
+- **测设备计算加速比**用 `--benchmark`。先校验结果并结束编译选优，再交替测量 Eager 和 TileLang。终端打印 `Device speedup (eager / TileLang)` 和 `summary.json` 绝对路径。默认在 `build/measurement/` 下创建独立目录，`--output DIR` 可指定尚不存在的目录。每轮的原始调用保存在 `round-*/calls.json`。
 
-使用 TileLang 时，首批输入触发编译，后续批次用同规格的新数据复用执行计划。加上 `--debug` 后，打开终端打印的 `index.html` 查看首批输入的[整图性能对比](#debug)。`--num-batches` 控制推理批数，调试器的预热次数和采样轮数保持不变。
+| 示例 | 采集方式 | 每轮每种实现的范围 |
+| --- | --- | --- |
+| 分类、推荐 | `torch_npu.profiler`，各预热 10 次，配对 8 轮 | 每轮 64 次前向，循环取已校验的批次，用设备标记划分每次调用，并交叉核对 CSV 和 trace |
+| 独立 Draft | MSPTI，各预热 3 次，配对 8 轮 | 一次草稿请求，分别给出预填充、解码、请求合计 |
+| 图文生成 | MSPTI，各预热 3 次，配对 8 轮 | 从各自的预填充快照恢复，只测主模型与草稿模型的两步解码 |
+
+每轮统计同一范围内的 NPU 计算内核耗时，包含原生计算和重复启动。先求每轮 TileLang 耗时与 Eager 耗时之比，再取 8 轮比值中位数的倒数，写入 `device_speedup`。大于 1 表示设备计算变快。终端另列两边各自的耗时中位数，直接相除可能与配对统计略有差异。编译、校验、缓存恢复及主机提交间隙不计入设备计算。JSON 中另记拷贝、主机和带采集开销的端到端耗时。使用上述命令时请关闭其他性能采集器。
 
 #### 分类
 
 [分类脚本](../examples/ascend/end_to_end/classification.py)在 CPU 上训练三层全连接网络。调整每批样本数和推理批数不会改变训练后的权重。默认使用 1,024 条测试样本。若只需 256 条，脚本会取前 256 条。超过 1,024 条时，脚本按原分布补足样本。
 
 ```bash
-python examples/ascend/end_to_end/classification.py --backend=tilelang --debug
+python examples/ascend/end_to_end/classification.py --debug
+python examples/ascend/end_to_end/classification.py --benchmark
 python examples/ascend/end_to_end/classification.py --backend=tilelang --batch-size=128 --num-batches=2
 ```
 
@@ -152,7 +164,8 @@ python examples/ascend/end_to_end/classification.py --backend=tilelang --batch-s
 
 ```bash
 python examples/ascend/end_to_end/recommendation_dlrm.py
-python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --debug
+python examples/ascend/end_to_end/recommendation_dlrm.py --debug
+python examples/ascend/end_to_end/recommendation_dlrm.py --benchmark
 python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --batch-size=4
 ```
 
@@ -170,7 +183,8 @@ python examples/ascend/end_to_end/recommendation_dlrm.py --backend=tilelang --ba
 
 ```bash
 python examples/ascend/end_to_end/deepseek_v41_flash.py
-python examples/ascend/end_to_end/deepseek_v41_flash.py --backend=tilelang --debug
+python examples/ascend/end_to_end/deepseek_v41_flash.py --debug
+python examples/ascend/end_to_end/deepseek_v41_flash.py --benchmark
 TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash.py --backend=tilelang
 ```
 
@@ -189,13 +203,14 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_flash
 ```bash
 python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
 python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --decode-steps 16
-python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang --debug
+python examples/ascend/end_to_end/deepseek_v41_draft.py --debug
+python examples/ascend/end_to_end/deepseek_v41_draft.py --benchmark
 TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft.py --backend=tilelang
 ```
 
 预填充和解码分别调用 `torch.compile`。解码时，编译图接收长度固定的位置张量，例如位置 13 传入 `[13, 14, 15, 16]`，第一项对应主模型，后三项对应草稿块。图内用它读取旋转位置编码，并用第一项对窗口大小取余，写入对应的 KV 槽位。滑窗已满时，各步共用同一组注意力索引。位置递增只改变张量的值。MoE 根据输入动态选择专家，仍允许 Dynamo 分图，专家收到的 token 数变化也可能触发新图编译。
 
-Eager 保留整数位置路径。两种实现使用相同的权重和主模型输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
+`--benchmark` 的两种实现复用相同的预生成位置张量和注意力索引。两种实现使用相同的权重和主模型输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
 
 TileLang 在一次多分区 FX 图执行中尽量复用 MSPTI。若设备只在停止订阅后交付记录，下一分区会重新订阅。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
 
@@ -208,15 +223,18 @@ with tuning_session():
         compiled(*inputs)
 ```
 
-**在终端看「整网合计」的加速比。** 两种实现各预热 3 次，再交替采集 9 轮。脚本通过 CANN 的 `mspti.KernelMonitor` 累计每轮的 NPU 计算内核耗时，包含原生算子、KV 更新和输出头，排除主模型、编译、缓存清零、校验和主机提交间隙。编译版本在预热前准备位置张量和可复用的注意力索引，这部分也不计入设备耗时。每行先按轮汇总相应阶段，再用 Eager 的中位数除以编译版本的中位数。解码行统计全部解码步，「整网合计」还包括草稿预填充。
+`--benchmark` 统计草稿网络的原生算子、KV 更新和输出头，排除主模型和解码索引准备。`--debug` 只执行校验和整网报告，避免把独立测速计入调试调用次数。
 
-省略 `--backend` 时只运行 Eager，打印候选 token。传入 `--backend=tilelang --debug` 时，终端和[整网报告](#model-report)显示相同的三组耗时、启动次数和加速比。可在同一份报告中展开查看各张图的分区和原生调用。
+已有的 `--backend=tilelang` 单独运行方式继续使用原来的 9 轮测速。该方式的 Eager 保留整数位置路径，终端「整网合计」取两边耗时中位数之比。请用同一条命令做跨版本比较。
 
 #### 命令行参数
 
 | 命令行参数 | 行为 |
 | --- | --- |
-| 省略 `--backend`、传 `--backend=` 或 `--backend=eager` | 直接运行 Eager。 |
+| 不传参数 | 直接运行 Eager。也可显式指定 `--backend=` 或 `--backend=eager`。 |
+| `--benchmark` | 对比 Eager 和 TileLang，不能与 `--debug` 一起使用。 |
+| `--output DIR` | 仅适用于 `--benchmark`，目录已存在时会报错。 |
+| `--target ascendc` 或 `--target pto` | 选择 TileLang 并覆盖环境变量中的编译目标。 |
 | `--backend=名称` | 使用已注册的 `torch.compile` 后端，如 `tilelang`、`npugraph_ex`。 |
 | `--debug` 或 `--debug=./reports` | 脚本将 `True` 或指定目录传给 TileLang 的 `debug` 选项。其他后端按原方式运行，并提示跳过调试报告。 |
 | `--device npu:1` | 指定可见设备的逻辑编号，默认使用 `npu:0`。 |

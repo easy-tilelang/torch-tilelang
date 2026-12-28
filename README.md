@@ -19,6 +19,17 @@
 
 **当前阶段**聚焦静态形状的前向推理，尚未支持训练、反向传播和通用动态形状。项目在昇腾 NPU 上调测，已接入 AscendC 和 PTO 两种编译目标。GPU 属于后续可探索的方向，当前版本尚未接入。
 
+## 对比 Eager 和查看融合
+
+在已安装本仓的昇腾环境中，从仓库根目录执行以下命令。
+
+```bash
+python examples/ascend/end_to_end/recommendation_dlrm.py --benchmark
+python examples/ascend/end_to_end/recommendation_dlrm.py --debug
+```
+
+第一条命令逐批校验后打印设备计算加速比和 `summary.json` 路径。第二条命令打印本次运行的 HTML 路径。打开总览，点击色块可查看每个内核合并的 FX 节点、上下游、TIR 和设备源码。分类、推荐、图文生成和独立草稿网络共用这两个入口，详见[整网示例和测速范围](docs/02_usage.md#end-to-end)。
+
 ## 阅读顺序
 
 [需求与验收标准](docs/requirements.md)说明图优化要减少哪些设备开销、哪些语义必须保留，以及如何与旧版对照。
