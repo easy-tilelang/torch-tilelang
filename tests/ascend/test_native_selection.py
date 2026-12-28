@@ -23,14 +23,14 @@ from torch_tilelang.compat import profiler
     ids=["single", "fusion"],
 )
 def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, monkeypatch):
-    native_sequences = []
+    comparisons = []
     capture = profiler.capture_kernel_plans
 
     def observe(plans, *args, **kwargs):
         native = getattr(plans[-1], "kernel_count", None) is None
         result = capture(plans, *args, **kwargs)
         if native:
-            native_sequences.append(result.names[-1])
+            comparisons.append(result)
         return result
 
     monkeypatch.setattr(profiler, "capture_kernel_plans", observe)
@@ -52,7 +52,10 @@ def test_native_comparison_profiles_whole_region(tmp_path, fn, shape, target, mo
         assert "measurement unavailable" in decision.reason and part.compiled
         return
     assert len(decision.baseline_device_ms) == len(decision.candidate_device_ms) == 3
-    (sequence,) = native_sequences
+    (sample,) = comparisons
+    sequence = sample.names[-1]
+    expected = [list(row) for row in sample.launches[0]] if decision.accepted else []
+    assert version["device"]["launch_device_ms"] == expected
     assert comparison["native_kernels"] == len(sequence) > 0
     assert part.kernel_count == version["device"]["selected_kernels"]
     assert part.compiled == decision.accepted

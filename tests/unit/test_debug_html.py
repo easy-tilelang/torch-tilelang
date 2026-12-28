@@ -52,7 +52,7 @@ def test_multikernel_plan_never_assigns_partition_total_to_each_launch():
 
     version = dict(
         device=dict(selected_kernels=2, baseline_kernels=3, selected_device_ms=[0.1, 0.2]),
-        launches=[dict(kernel="one", fx=["a", "b"]), dict(kernel="two", fx=["c"])],
+        launches=[dict(kernel="repeated", fx=["a", "b"]), dict(kernel="repeated", fx=["c"])],
     )
     part = dict(
         name="p",
@@ -74,8 +74,15 @@ def test_multikernel_plan_never_assigns_partition_total_to_each_launch():
     plan = snapshot(data, inputs)["plan"]
     assert [p["kind"] for p in plan] == ["fused", "compiled"]
     assert all(p["ms"] is None for p in plan)
+    # Two calls to the same kernel have separate columns in the selected plan.
+    version["device"]["launch_device_ms"] = [(0.08, 0.02), (0.09, 0.11), (0.05, 0.09)]
+    assert [p["ms"] for p in snapshot(data, inputs)["plan"]] == [0.08, 0.09]
+    # A standalone replay takes precedence over the selection samples.
     data["run"]["timings"] = dict(launches=[(), [(0.03, 0.01), (0.01, 0.03), (0.03, 0.01)]])
     assert [p["ms"] for p in snapshot(data, inputs)["plan"]] == [0.03, 0.01]
+    data["run"]["timings"] = None
+    version["device"]["launch_device_ms"][1] = (0.2,)
+    assert all(p["ms"] is None for p in snapshot(data, inputs)["plan"])
 
 
 def test_higher_rank_linear_attributes_the_anonymous_matrix_product_to_its_fx_call():

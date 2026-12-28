@@ -71,6 +71,7 @@ def _times(result):
     return dict(
         baseline_device_ms=fusion.baseline_device_ms,
         selected_device_ms=times,
+        launch_device_ms=result.launch_device_ms,
         baseline_kernels=(result.baseline or result.runner).kernel_count,
         selected_kernels=len(result.native_names) if result.native else result.runner.kernel_count,
     )
@@ -162,6 +163,8 @@ class Recorder:
             if not times["selected_device_ms"]:
                 capture = profiler.capture_kernel_plans((result.runner,), inputs, device, 3)
                 times["selected_device_ms"] = capture.samples[0]
+                if capture.launches:
+                    times["launch_device_ms"] = capture.launches[0]
                 if result.baseline is result.runner:
                     times["baseline_device_ms"] = capture.samples[0]
             if len(self.report.partitions) == 1 and not self.report.native_nodes:

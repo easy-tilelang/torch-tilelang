@@ -234,7 +234,7 @@ def _kernel(kernel, row, directory):
     return html
 
 
-def _region(i, p, peak, max_nodes, neighbors, data, directory):
+def _region(i, p, peak, neighbors, data, directory):
     kind = p["kind"]
     nodes = "".join(
         f'<code title="{escape(t)}">{escape(n)} · {escape(_op(t))}</code>' for n, t in zip(p["node_names"], p["targets"], strict=True)
@@ -254,17 +254,11 @@ def _region(i, p, peak, max_nodes, neighbors, data, directory):
             source = _kernel(part["kernels"][launch], row, directory)
         elif kind == "native":
             source = f'<h4>Torch · {p["count"]} 次启动</h4><p class="note">{escape(p["kernel"])}</p>'
-    if peak:
-        metric = _time_bar(p, peak)
-        sort_key = p.get("ms") if p.get("ms") is not None else -1
-    else:
-        sort_key = len(p["node_names"])
-        width = 100 * sort_key / max_nodes
-        metric = f'<span class="meter {kind}"><i style="width:{width:.2f}%"></i></span><b>{sort_key} 个</b>'
+    sort_key = p.get("ms") if p.get("ms") is not None else -1
     return f"""<div class="part" id="p-{i}" data-kind="{kind}" data-value="{sort_key}">
     <button type="button" class="toggle grid"><code>{escape(p["name"])}</code>
     <strong title="{escape(_operators(p))}">{escape(_operators(p))}</strong><span class="badge {kind}">{_LABEL[kind]}</span>
-    <code>{escape(p.get("kernel", "")) or "—"}</code><span class="time">{metric}</span></button>
+    <code>{escape(p.get("kernel", "")) or "—"}</code><span class="time">{_time_bar(p, peak)}</span></button>
     <div class="inside">{info}{_notice(p.get("reason"))}{neighbors}
     <h4>FX 节点 · {len(p["node_names"])}</h4><div class="tags nodes">{nodes}</div>{source}</div></div>"""
 
@@ -311,7 +305,6 @@ def _decisions(part, record):
 def detail(data, directory=None, home="../graphs.html"):
     parts = data.get("plan", ())
     peak = max((p.get("ms") or 0 for p in parts), default=0)
-    max_nodes = max((len(p["node_names"]) for p in parts), default=0) or 1
     parents, children = [set() for _ in parts], [set() for _ in parts]
     for a, b in data.get("edges", ()):
         parents[b].add(a)
@@ -320,7 +313,7 @@ def detail(data, directory=None, home="../graphs.html"):
     for i, p in enumerate(parts):
         links = _links("上游", parents[i], parts) + _links("下游", children[i], parts)
         neighbors = f'<div class="neighbors">{links}</div>' if links else ""
-        regions.append(_region(i, p, peak, max_nodes, neighbors, data, directory))
+        regions.append(_region(i, p, peak, neighbors, data, directory))
     filters = "".join(
         f'<button aria-pressed="false" data-filter="{k}">{label}</button>'
         for k, label in _LABEL.items()
@@ -349,9 +342,9 @@ def detail(data, directory=None, home="../graphs.html"):
     <button aria-pressed="true" data-filter="all">全部</button>{filters}</div>
     <input type="search" aria-label="搜索执行计划" placeholder="搜索分区、节点或 Kernel"></div>
     <div class="grid columns"><span>顺序</span><span>FX 算子</span><span>路径</span><span>Kernel</span>
-    <button class="sort">{"设备耗时" if peak else "FX 节点"} ↕</button></div>
+    <button class="sort">设备耗时 ↕</button></div>
     <div id="parts">{"".join(regions)}</div><p id="empty" {"hidden" if parts else ""}>没有匹配的记录</p>
-    {_partition_timing(data)}<p class="note">融合表示多个 FX 节点合并为一次内核启动。Torch 原生分区按整体展示。设备耗时为 MSPTI 中位数，缺少单独采样时显示 —。</p></section>
+    {_partition_timing(data)}<p class="note">融合表示多个 FX 节点合并为一次内核启动。Torch 原生分区按整体展示。条形长度表示各次启动的 MSPTI 设备耗时中位数，按本图最慢的内核缩放。未采集时显示 —。</p></section>
     {other}{decisions}<div class="panel fx" id="fx">{_source("FX 源码", data["fx"])}</div>"""
     actions = '<a href="#decisions">分区选优</a>' if decisions else ""
     actions += '<a href="#fx">FX 源码</a><a href="report.json">报告 JSON ↗</a><a href="run.log">日志 ↗</a>'

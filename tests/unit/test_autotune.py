@@ -1,6 +1,7 @@
 """Compare successful candidates even if the preferred variant failed."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -50,6 +51,49 @@ def test_unavailable_trace_preserves_baseline(monkeypatch):
     monkeypatch.setattr(profiler, "measure_kernel_plans", busy)
     optimizer._select(result, list(enumerate(runners)), (), None, None)
     assert result.runner is result.baseline and not result.decision.accepted
+
+
+@pytest.mark.parametrize("winner", [0, 2], ids=["baseline", "reordered-candidate"])
+def test_debug_retains_only_selected_launches_without_replay(monkeypatch, winner):
+    result, runners = _plans()
+    # Strategy IDs need not be contiguous or in measurement order. Identical names
+    # must not merge separate launches or confuse two different schedules.
+    options = list(zip((None, 7, 0), runners, strict=True))
+    names = (("op", "op"), ("fused",), ("fused",))
+    launches = (
+        ((30, 70), (35, 65), (40, 60)),
+        ((90,), (91,), (100,)),
+        ((80,), (82,), (84,)) if winner else ((98,), (97,), (96,)),
+    )
+    samples = tuple(tuple(map(sum, rows)) for rows in launches)
+    capture = Mock(return_value=profiler.KernelCapture(names, samples, launches))
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", Mock(side_effect=AssertionError("duplicate timing")))
+
+    optimizer._select(result, options, (), None, None, debug=True)
+
+    capture.assert_called_once_with(runners, (), None, 3)
+    assert result.runner is runners[winner]
+    assert result.launch_device_ms == launches[winner]
+    assert result.decision.accepted == bool(winner)
+
+
+@pytest.mark.parametrize("has_candidate", [False, True], ids=["single-plan", "capture-unavailable"])
+def test_debug_missing_measurement_does_not_request_extra_capture(monkeypatch, has_candidate):
+    result, runners = _plans()
+    capture = Mock(side_effect=MeasurementUnavailableError("busy"))
+    monkeypatch.setattr(profiler, "capture_kernel_plans", capture)
+    monkeypatch.setattr(profiler, "measure_kernel_plans", Mock(side_effect=AssertionError("unexpected timing")))
+    options = [(None, result.baseline)]
+    if has_candidate:
+        options.append((1, runners[1]))
+
+    optimizer._select(result, options, (), None, None, debug=True)
+
+    assert capture.call_count == int(has_candidate)
+    assert result.runner is result.baseline
+    assert result.launch_device_ms == ()
+    assert result.retry_measurement == has_candidate
 
 
 def test_small_single_map_has_no_alternate_schedule():

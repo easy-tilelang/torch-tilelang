@@ -11,17 +11,21 @@ if not tilelang.testing.ascend_backend_compiled():
 @pytest.fixture
 def kernel_count_timer(monkeypatch, tmp_path):
     """Prefer fewer launches and record the plans compared by each measurement."""
-    # Import both consumers before patching so teardown restores every binding.
     from torch_tilelang.compat import profiler
 
     calls = []
 
-    def measure(runners, inputs, device, repeats, *, accept_short=None):
+    capture = profiler.capture_kernel_plans
+
+    def measure(runners, inputs, device, repeats, **kwargs):
+        # Stub plan selection for both debug modes, leaving replay and native comparison intact.
+        if kwargs or len(runners) < 2:
+            return capture(runners, inputs, device, repeats, **kwargs)
         counts = tuple(runner.kernel_count for runner in runners)
         calls.append(counts)
-        return tuple((float(count),) * repeats for count in counts)
+        return profiler.KernelCapture((), tuple((float(count),) * repeats for count in counts))
 
-    monkeypatch.setattr(profiler, "measure_kernel_plans", measure)
+    monkeypatch.setattr(profiler, "capture_kernel_plans", measure)
     monkeypatch.setenv("TORCH_TILELANG_AUTOTUNE_CACHE", str(tmp_path / "autotune.sqlite3"))
     return calls
 

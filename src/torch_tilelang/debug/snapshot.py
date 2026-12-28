@@ -43,13 +43,15 @@ def _entries(part, version, timings, fallback):
         yield dict(kind="view", node_names=nodes)
     elif version:
         launches = (timings or {}).get("launches")
-        samples = launches[1] if launches else ()
+        # Standalone replay compares (reference, runner). Model reports only reuse selection samples.
+        device = version["device"]
+        samples = launches[1] if launches else device.get("launch_device_ms", ())
+        count = len(version["launches"])
+        if not samples and count == 1:
+            samples = [(t,) for t in device["selected_device_ms"]]
+        valid = count == part["kernel_count"] and samples and all(len(s) == count for s in samples)
         for i, row in enumerate(version["launches"]):
-            ms = None
-            if samples and all(len(s) == part["kernel_count"] for s in samples):
-                ms = median(s[i] for s in samples)
-            elif part["kernel_count"] == 1 and version["device"]["selected_device_ms"]:
-                ms = median(version["device"]["selected_device_ms"])
+            ms = median(s[i] for s in samples) if valid else None
             yield dict(
                 kind="fused" if len(row["fx"]) > 1 else "compiled", node_names=row["fx"], kernel=row["kernel"], count=1, ms=ms, launch=i
             )

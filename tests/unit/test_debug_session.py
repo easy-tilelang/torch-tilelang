@@ -59,6 +59,8 @@ def test_calls_and_versions_are_distinct(tmp_path, monkeypatch):
     html = (root / "index.html").read_text()
     assert 'data-filter="compiled"' in html and "// device operation" in html
     assert "FX 依赖图" in html and 'href="#p-1"' in html
+    assert "设备耗时 ↕" in html and "FX 节点 ↕" not in html
+    assert html.count('title="未单独采集">—') == 2 and '<span class="meter ' not in html
     # Each launch and its nested code blocks must have independent controls.
     assert "<details" not in html and "<summary" not in html
     assert html.count('<button type="button" class="toggle grid">') == 2
@@ -88,10 +90,10 @@ def test_model_report_groups_distinct_runs_even_on_error(tmp_path, monkeypatch):
     assert data["metrics"] == {"NPU": "test"} and data["graph_count"] == 2 and data["error"] == "stopped"
     assert len({g["directory"] for g in data["graphs"]}) == 2
     assert "stopped" in summary.with_name("graphs.html").read_text()
-    assert f'{summary.parent.name}/run.json' in (tmp_path / "graphs.html").read_text()
+    assert f"{summary.parent.name}/run.json" in (tmp_path / "graphs.html").read_text()
     for graph in data["graphs"]:
         page = tmp_path / graph["directory"] / "index.html"
-        assert f'../{summary.parent.name}/graphs.html' in page.read_text()
+        assert f"../{summary.parent.name}/graphs.html" in page.read_text()
 
 
 def test_hooks_are_not_replayed_for_debug(tmp_path):

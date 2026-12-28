@@ -28,6 +28,7 @@ class Result:
     trials: list = field(default_factory=list)
     baseline: TorchGraphRunner | None = None
     retry_measurement: bool = False
+    launch_device_ms: tuple[tuple[float, ...], ...] = ()
 
     @property
     def native(self):
@@ -54,11 +55,16 @@ def _identity(groups):
     return tuple(signature(g) for g in groups)
 
 
-def _select(result, options, inputs, device, cache_key):
+def _select(result, options, inputs, device, cache_key, *, debug=False):
     if len(options) == 1:
         return
+    runners = [r for _, r in options]
     try:
-        times = profiler.measure_kernel_plans([r for _, r in options], inputs, device, 3)
+        if debug:
+            capture = profiler.capture_kernel_plans(runners, inputs, device, 3)
+            times = capture.samples
+        else:
+            times = profiler.measure_kernel_plans(runners, inputs, device, 3)
     except MeasurementUnavailableError as exc:
         result.retry_measurement = True
         result.decision = FusionDecision(False, f"measurement unavailable: {exc}")
@@ -79,6 +85,10 @@ def _select(result, options, inputs, device, cache_key):
         result.runner = winner
         if cache_key:
             autotune.hint(cache_key, index)
+    if debug and capture.launches:
+        # Strategies can be reordered or skipped. The trace follows the actual runners.
+        position = next(i for i, runner in enumerate(runners) if runner is result.runner)
+        result.launch_device_ms = capture.launches[position]
 
 
 def _candidates(graph, base, schedule, config, pool, result, inputs, expected, device):
@@ -113,7 +123,7 @@ def _candidates(graph, base, schedule, config, pool, result, inputs, expected, d
             result.warnings.append(f"candidate validation failed: {error}")
             continue
         options.append((index, runner))
-    _select(result, options, inputs, device, cache_key)
+    _select(result, options, inputs, device, cache_key, debug=config.debug)
 
 
 def prepare(reference, inputs, device, config, pool):
@@ -139,6 +149,8 @@ def prepare(reference, inputs, device, config, pool):
             sample = profiler.capture_kernel_plans((result.runner, reference), inputs, device, 3, calls=64)
             result.comparison = decide(sample.samples[1], sample.samples[0], native=True)
             result.native_names = sample.names[1]
+            if config.debug and result.comparison.candidate_device_ms:
+                result.launch_device_ms = sample.launches[0] if not result.native and sample.launches else ()
         except profiler.NoComputeKernels as exc:
             result.comparison = FusionDecision(False, str(exc))
         except MeasurementUnavailableError as exc:
