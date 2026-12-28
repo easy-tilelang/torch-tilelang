@@ -7,14 +7,14 @@
 * { box-sizing:border-box }
 body,h1,h2,h3,h4,p,dl,dd,pre { margin:0 }
 button,input { font:inherit; color:inherit }
-button,summary { cursor:pointer }
-button { border:0; background:none; padding:0 }
+button { cursor:pointer; border:0; background:none; padding:0 }
 a { color:var(--teal); text-decoration:none }
 a:hover,button:hover { text-decoration:underline }
 :focus-visible { outline:3px solid #1796c0; outline-offset:3px }
 code,pre { font-family:var(--mono) }
-summary { list-style:none }
-summary::-webkit-details-marker { display:none }
+.toggle { width:100%; text-align:left }
+.toggle:hover { text-decoration:none }
+.toggle[aria-expanded="false"] ~ * { display:none }
 header { background:#112137; color:white }
 nav,main { width:min(92%,1320px); margin:auto }
 nav,nav strong,.actions,.row,.tags,.counts,.neighbors,.time,.key { display:flex; align-items:center }
@@ -88,10 +88,10 @@ input { width:268px; margin-left:auto; font-size:13px; border:1px solid #cdd8e5;
 .columns { background:#f6f8fb; color:var(--muted); font-weight:600; font-size:12px; border-top:1px solid var(--line) }
 .sort { text-align:right }
 .part { border-top:1px solid #e4eaf1; scroll-margin:12px }
-.part>summary { font:13px/1.45 var(--mono) }
-.part>summary:hover,.ranking:hover { background:var(--soft) }
-.part[open]>summary { background:#eefaf8; box-shadow:inset 3px 0 #0e9c8a }
-.part:target>summary { box-shadow:inset 3px 0 #0e9c8a }
+.part>.toggle { font:13px/1.45 var(--mono) }
+.part>.toggle:hover,.ranking:hover { background:var(--soft) }
+.part>.toggle[aria-expanded="true"] { background:#eefaf8; box-shadow:inset 3px 0 #0e9c8a }
+.part:target>.toggle { box-shadow:inset 3px 0 #0e9c8a }
 .part code,.ranking>* { overflow-wrap:anywhere }
 .grid strong,.ranking span:first-of-type { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .grid code { color:#506580 }
@@ -100,9 +100,9 @@ input { width:268px; margin-left:auto; font-size:13px; border:1px solid #cdd8e5;
 .time b { min-width:86px }
 .time .meter { flex:1 }
 .muted { color:var(--muted) }
-summary:after { content:""; display:inline-block; height:6px; width:6px; border:solid #74859c; border-width:0 1.5px 1.5px 0;
+.toggle[aria-expanded]:after { content:""; display:inline-block; height:6px; width:6px; border:solid #74859c; border-width:0 1.5px 1.5px 0;
                 transform:rotate(45deg); margin:0 0 3px 5px }
-[open]>summary:after { transform:rotate(225deg); margin-bottom:0 }
+.toggle[aria-expanded="true"]:after { transform:rotate(225deg); margin-bottom:0 }
 .inside { padding:18px 24px 24px; background:#fafcfe }
 .counts,.neighbors { flex-wrap:wrap; gap:8px 24px; color:var(--muted); font-size:13px }
 .counts b { color:var(--ink); margin-left:5px }
@@ -113,12 +113,12 @@ h4 { margin:18px 0 8px; font-size:13px }
 .inside .tags code { background:white }
 .report>.note,#empty { border-top:1px solid var(--line); padding:15px 22px; margin:0 }
 .raw,.fx { margin-top:16px }
-.raw summary,.source summary { padding:16px 22px; font-weight:600 }
+.raw>.toggle,.source>.toggle { padding:16px 22px; font-weight:600 }
 .raw dl { padding:0 22px 12px }
 .source { position:relative }
 .inside .source { border:1px solid var(--line); border-radius:8px; background:white; margin-top:18px }
 .copy { display:none; position:absolute; right:18px; top:16px; color:var(--teal); font-size:13px }
-.source[open] .copy { display:block }
+.toggle[aria-expanded="true"] + .copy { display:block }
 pre { overflow:auto; max-height:60vh; background:#132339; border-radius:0 0 8px 8px; color:#d8e9f9;
       padding:20px; font:13px/1.7 var(--mono); tab-size:4 }
 @media(max-width:960px) {
@@ -148,7 +148,7 @@ pre { overflow:auto; max-height:60vh; background:#132339; border-radius:0 0 8px 
   .ranking { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) 78px; gap:4px; font-size:12px }
   .ranking .meter,.grid>:nth-child(4) { display:none }
   .grid { grid-template-columns:22% 1fr 44px 74px 13px; gap:3px; padding:12px 8px }
-  .part>summary,.time b,.badge,.grid.columns { font-size:11px }
+  .part>.toggle,.time b,.badge,.grid.columns { font-size:11px }
   .time b { min-width:0 }
   .tools input { width:100% }
   .filters button { padding:4px 8px }
@@ -176,7 +176,7 @@ pre { overflow:auto; max-height:60vh; background:#132339; border-radius:0 0 8px 
 .filters { flex-wrap:wrap }
 [hidden] { display:none !important }
 @media(max-width:740px) {
-  .decision summary { font-size:12px }
+  .decision .toggle { font-size:12px }
   .actions { flex-wrap:wrap; gap:8px 16px }
   .state { margin-left:0 }
   .counts a { overflow-wrap:anywhere }

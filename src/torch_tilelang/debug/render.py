@@ -64,9 +64,9 @@ def _metrics(metrics):
 def _source(title, source):
     if not source:
         return ""
-    return f"""<details class="source"><summary>{escape(title)}</summary>
+    return f"""<div class="source"><button type="button" class="toggle">{escape(title)}</button>
         <button class="copy" type="button">复制代码</button>
-        <pre tabindex="0"><code>{escape(source)}</code></pre></details>"""
+        <pre tabindex="0"><code>{escape(source)}</code></pre></div>"""
 
 
 def _links(label, ids, parts):
@@ -109,11 +109,11 @@ def _diagram(parts, parents, children):
             else:
                 route = f"h14 V14 H{x - 16} V{y + 27} H{x - 2}"
             paths.append(f'<path d="M{a} {b} {route}" marker-end="url(#arrow)"/>')
-    return f"""<details class="panel raw diagram"><summary>FX 依赖图</summary>
+    return f"""<div class="panel raw diagram"><button type="button" class="toggle">FX 依赖图</button>
     <div><svg width="{164 * (max(depth) + 1)}" height="{78 * max(counts.values()) + 38}">
     <defs><marker id="arrow" orient="auto" markerWidth="6" markerHeight="6" refX="5" refY="3">
     <polygon points="0 0 6 3 0 6" fill="#8396ab"/></marker></defs>
-    {"".join(paths)}{"".join(boxes)}</svg></div></details>"""
+    {"".join(paths)}{"".join(boxes)}</svg></div></div>"""
 
 
 def _targets(graphs):
@@ -261,12 +261,12 @@ def _region(i, p, peak, max_nodes, neighbors, data, directory):
         sort_key = len(p["node_names"])
         width = 100 * sort_key / max_nodes
         metric = f'<span class="meter {kind}"><i style="width:{width:.2f}%"></i></span><b>{sort_key} 个</b>'
-    return f"""<details class="part" id="p-{i}" data-kind="{kind}" data-value="{sort_key}">
-    <summary class="grid"><code>{escape(p["name"])}</code>
+    return f"""<div class="part" id="p-{i}" data-kind="{kind}" data-value="{sort_key}">
+    <button type="button" class="toggle grid"><code>{escape(p["name"])}</code>
     <strong title="{escape(_operators(p))}">{escape(_operators(p))}</strong><span class="badge {kind}">{_LABEL[kind]}</span>
-    <code>{escape(p.get("kernel", "")) or "—"}</code><span class="time">{metric}</span></summary>
+    <code>{escape(p.get("kernel", "")) or "—"}</code><span class="time">{metric}</span></button>
     <div class="inside">{info}{_notice(p.get("reason"))}{neighbors}
-    <h4>FX 节点 · {len(p["node_names"])}</h4><div class="tags nodes">{nodes}</div>{source}</div></details>"""
+    <h4>FX 节点 · {len(p["node_names"])}</h4><div class="tags nodes">{nodes}</div>{source}</div></div>"""
 
 
 def _decisions(part, record):
@@ -304,8 +304,8 @@ def _decisions(part, record):
         selected = f" · 启动 {device['baseline_kernels']} → {device['selected_kernels']}"
         if device["selected_device_ms"]:
             selected += " · " + _timing(device["selected_device_ms"])
-    return f"""<details class="panel raw decision" id="{name}"><summary>{name} · {len(record.get("versions", ()))} 个规格
-        · {len(part["node_names"])} 个 FX 节点{selected}</summary><div class="inside">{"".join(blocks)}</div></details>"""
+    return f"""<div class="panel raw decision" id="{name}"><button type="button" class="toggle">{name} · {len(record.get("versions", ()))} 个规格
+        · {len(part["node_names"])} 个 FX 节点{selected}</button><div class="inside">{"".join(blocks)}</div></div>"""
 
 
 def detail(data, directory=None, home="../graphs.html"):
@@ -338,7 +338,7 @@ def detail(data, directory=None, home="../graphs.html"):
     ]
     other = ""
     if remaining:
-        other = f'<details class="panel raw"><summary>未单独归属内核的 FX 节点 · {len(remaining)}</summary><div class="tags inside">{"".join(remaining)}</div></details>'
+        other = f'<div class="panel raw"><button type="button" class="toggle">未单独归属内核的 FX 节点 · {len(remaining)}</button><div class="tags inside">{"".join(remaining)}</div></div>'
     title = data["graph_hash"]
     body = f"""<div class="row heading"><h1>计算图 <code>{escape(title)}</code></h1>
     {_targets([data])}<span class="state">{_comparison(data)}</span></div>

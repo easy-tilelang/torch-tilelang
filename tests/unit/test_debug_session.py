@@ -59,6 +59,10 @@ def test_calls_and_versions_are_distinct(tmp_path, monkeypatch):
     html = (root / "index.html").read_text()
     assert 'data-filter="compiled"' in html and "// device operation" in html
     assert "FX 依赖图" in html and 'href="#p-1"' in html
+    # Each launch and its nested code blocks must have independent controls.
+    assert "<details" not in html and "<summary" not in html
+    assert html.count('<button type="button" class="toggle grid">') == 2
+    assert html.count('<div class="source"><button type="button" class="toggle">') == 5
     for version in part["versions"]:
         assert not version["warnings"]
         assert len(version["launches"]) == 2
