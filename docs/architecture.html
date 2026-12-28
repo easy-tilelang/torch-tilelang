@@ -302,7 +302,7 @@ footer .links { gap:19px }
   <div class="heading">
     <div><div class="kicker">02 / Fusion</div>
       <h2 id="fusion-title">哪些中间结果需要写回？</h2>
-      <p>同一个分区有两条计算分支。切换方案，观察每次内核启动覆盖的操作。</p>
+      <p>切换计划查看分组。是否采用融合候选取决于校验结果和整个分区的设备耗时。</p>
     </div>
     <div class="switch" role="group" aria-label="分组方案">
       <button id="base" aria-pressed="false">逐算子基线</button>
@@ -322,6 +322,11 @@ return joined, scaled<span id="extra" hidden>, s</span></code></pre>
       <div class="bar"><div class="count"><b id="count"></b>次内核启动</div><span class="hint">一个框对应一次启动</span></div>
       <div id="branches"></div>
       <p id="reason"></p>
+      <div class="links">
+        <a class="link" href="03_compilation.md#fusion-algorithm">逆向分组算法</a>
+        <a class="link" href="03_compilation.md#fusion-rules">算子组合规则</a>
+        <a class="link" href="03_compilation.md#fusion-diagnosis">排查未融合的原因</a>
+      </div>
     </div>
   </div>
 </section>
@@ -511,10 +516,10 @@ function drawBranches() {
   $("#base").setAttribute("aria-pressed",String(!fused));
   $("#fused").setAttribute("aria-pressed",String(fused));
   $("#reason").textContent = !fused
-    ? "基线逐算子写回结果。返回已有的 s 不需要额外启动。"
-    : (expose ? "s 也是分区输出，加法必须单独写回。后面的激活和乘法仍可融合。"
-              : "拼接和激活分别启动。另一条分支的加法和激活只在组内使用，可以与乘法一起完成。")
-       + "是否采用还要看校验和设备计时。";
+    ? "基线逐算子写回结果。加法已将 s 写回，额外返回 s 不会增加启动次数。"
+    : "第一条分支中，只有 relu 读取 cat 的结果，但当前规则不支持这对算子融合。"
+      + (expose ? "第二条分支还要返回 s，因此加法需要单独写回。relu 和 mul 仍可融合。"
+                : "第二条分支从 mul 逆推，relu 和 add 的结果都只在组内使用，三个逐元素算子可以一起执行。");
 }
 $("#base").onclick=()=>{ fused=false; drawBranches() };
 $("#fused").onclick=()=>{ fused=true; drawBranches() };

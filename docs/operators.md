@@ -2,7 +2,7 @@
 
 [项目概览](../README.md) · [输入范围](02_usage.md#scope) · [架构图解](architecture.html) · [参考资料](../README.md#references)
 
-本页列出 `torch.compile(backend="tilelang")` 和 `make_backend` 在当前昇腾 NPU 实现下的支持范围。查一个调用能否编译时，先看参数写法，再核对类型、形状和布局。实际分区以[调试报告](02_usage.md#debug)为准。
+本页列出 `torch.compile(backend="tilelang")` 和 `make_backend` 在当前昇腾 NPU 实现下的支持范围。查一个调用能否编译时，先看参数写法，再核对类型、形状和布局。查多个调用能否共用一次内核启动，见[算子组合与融合规则](03_compilation.md#fusion-rules)。实际分区以[调试报告](02_usage.md#debug)为准。
 
 开发参考 · [离线导出](#offline-export) · [框架能力与限制](#features) · [准入规则](#operator-registry) · [新增算子](#add-operator) · [验证方法](#verification)
 
