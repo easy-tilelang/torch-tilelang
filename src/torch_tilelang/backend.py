@@ -65,14 +65,12 @@ def make_backend(config: GraphConfig | None = None) -> Callable:
         fallback = None if report.partitions else "no compilable partition"
         report.fallback_reason = _reason(gm, bindings) or fallback
 
-        # FX can compile calls with ordinary placeholders directly. A copied
-        # GraphModule would freeze live attributes, so resolve those on the owner.
+        # Generate ordinary Python containers and calls just like the original FX
+        # forward. Bind to the live owner without reading or copying its attributes.
         if any(n.op in ("get_attr", "call_module") for n in program.nodes):
-
-            def invoke(*args):
-                interpreter = fx.Interpreter(gm, graph=program)
-                interpreter.extra_traceback = False
-                return interpreter.run(*args)
+            generated = fx.GraphModule({}, fx.Graph())
+            generated.graph = program
+            invoke = type(generated).forward.__get__(gm)
         else:
             invoke = fx.GraphModule({}, program).forward
 

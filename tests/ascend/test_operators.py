@@ -400,12 +400,26 @@ def test_graph_gemm_pipeline_and_tile_epochs_numerics(target):
     torch.testing.assert_close(again, torch.relu((a.float() * 2 @ b.float()).to(torch.bfloat16) + bias), rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize("extent,columns,unrolled", [(2, 32, True), (8, 131, True), (9, 128, False), (4, 31, True)])
-def test_column_reduction_dispatch(extent, columns, unrolled):
+@pytest.mark.parametrize(
+    "extent,columns,width,reads",
+    [(2, 32, 4, 2), (8, 131, 1, 8), (9, 128, 2, 9), (31, 64, 2, 31), (32, 64, 2, 16), (33, 128, 4, 1), (4, 31, 1, 4)],
+)
+def test_column_reduction_dispatch(extent, columns, width, reads):
     scheduled = reduction(shape=(3, extent, columns), dim=1, dtype="float32")
     assert scheduled.attrs["tl.graph_schedule"] == "column_reduce"
-    reads = [load for load in nodes(scheduled, tirx.BufferLoad) if load.buffer.scope() == "global"]
-    assert len(reads) == (extent if unrolled else 2)
+    assert scheduled.attrs["tl.graph_vector_width"] == width
+    loads = [load for load in nodes(scheduled, tirx.BufferLoad) if load.buffer.scope() == "global"]
+    assert len(loads) == reads
+
+
+@pytest.mark.parametrize("extent", [1025, 2048])
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_wide_column_reduction_keeps_vector_loads(extent, dtype):
+    scheduled = reduction(shape=(32, extent, 512), dim=1, dtype=dtype)
+    assert scheduled.attrs["tl.graph_schedule"] == "column_reduce"
+    assert scheduled.attrs["tl.graph_vector_width"] == 2
+    loads = [load for load in nodes(scheduled, tirx.BufferLoad) if load.buffer.scope() == "global"]
+    assert loads and all(load.dtype == f"{dtype}x2" for load in loads)
 
 
 @pytest.mark.parametrize("transpose_b", [False, True])

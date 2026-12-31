@@ -128,10 +128,11 @@ def _candidates(graph, base, schedule, config, pool, result, inputs, expected, d
 
 def prepare(reference, inputs, device, config, pool):
     graph = semantics.trace(reference, inputs, matrix_matmul_only=True)
-    matrix_types = {v.spec.dtype for v in reachable(graph) if v.op in MATRIX}
+    nodes = tuple(reachable(graph))
+    matrix_types = {v.spec.dtype for v in nodes if v.op in MATRIX}
     check_precision(matrix_types, device)
     cores = torch.npu.get_device_properties(device).vector_core_num
-    schedule = Schedule(cores=cores)
+    schedule = Schedule(cores=cores).for_device(nodes, device)
     graph, base = plan(graph)
     try:
         baseline = TorchGraphRunner(pool.lower(graph, base, schedule), config, pool)

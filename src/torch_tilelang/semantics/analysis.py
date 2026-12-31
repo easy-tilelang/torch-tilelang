@@ -14,7 +14,7 @@ from ..ir import Graph, Value, transform
 from . import indexing, matrix, reductions  # noqa: F401  Register operator rules.
 from .elementwise import TransposedRows
 from .layout import TENSOR_TYPES, check_layouts, check_read, describe
-from .modules import ParameterRef, expand_module, submodule
+from .modules import ParameterRef, expand_module, registered_tensor
 from .rules import NeedSpec, bind, check, resolve
 
 
@@ -23,6 +23,7 @@ class Analysis:
         self.gm = gm
         self.partial = partial
         self.offline = offline
+        self.attributes = {}
         self.matrix_matmul_only = matrix_matmul_only
         self.fuse_normalization = fuse_normalization
         self.values = {}
@@ -58,22 +59,35 @@ class Analysis:
             self.reinfer.add(node)
         return value
 
+    def attribute(self, path):
+        """Bind each registered tensor once. Only the offline exporter may freeze it."""
+        if path not in self.attributes:
+            x = registered_tensor(self.gm, path)
+            check(type(x) in (torch.Tensor, torch.nn.Parameter) and not x.is_meta, "expected a concrete registered tensor attribute")
+            value = describe(x, path)
+            check(not value.spec.transpose and not x.storage_offset(), "frozen attributes require compact zero-offset storage")
+            if x.device.type == "npu":
+                check_storage(x)
+            self.attributes[path] = value, x
+        return self.attributes[path][0]
+
     def argument(self, x):
         if isinstance(x, fx.Node):
             if x in self.invalid:
                 raise UnsupportedGraphError(self.invalid[x])
             return self.values[x]
         if isinstance(x, ParameterRef):
+            if self.offline:
+                return self.attribute(x.path)
             check(self.partial, "module weights must be passed as graph inputs")
-            path, name = x.path.rsplit(".", 1)
-            return self.input(submodule(self.gm, path)._parameters[name], x.path)
+            return self.input(registered_tensor(self.gm, x.path), x.path)
         return x
 
     def call(self, node):
         if self.reinfer and any(n in self.reinfer for n in node.all_input_nodes):
             self.reinfer.add(node)
         if node.op == "call_module":
-            target, args, kwargs = expand_module(self.gm, node)
+            target, args, kwargs = expand_module(self.gm, node, offline=self.offline)
         else:
             target, args, kwargs = node.target, node.args, node.kwargs
         check(not any(k.startswith("out") and k != "out_dtype" and v is not None for k, v in kwargs.items()), "explicit output buffer")
@@ -133,10 +147,12 @@ class Analysis:
         return result
 
 
-def trace(gm, inputs, *, matrix_matmul_only=False, fuse_normalization=False, offline=False):
+def trace(gm, inputs, *, matrix_matmul_only=False, fuse_normalization=False, frozen=None):
     """Import a pure region. Input order and nested output positions follow the FX signature."""
     check(not (gm._forward_hooks or gm._forward_pre_hooks), "forward hooks require Torch execution")
-    state = Analysis(gm, partial=False, matrix_matmul_only=matrix_matmul_only, fuse_normalization=fuse_normalization, offline=offline)
+    state = Analysis(
+        gm, partial=False, matrix_matmul_only=matrix_matmul_only, fuse_normalization=fuse_normalization, offline=frozen is not None
+    )
     sources = []
     devices = state.devices
     for node in gm.graph.nodes:
@@ -146,20 +162,30 @@ def trace(gm, inputs, *, matrix_matmul_only=False, fuse_normalization=False, off
                 x = inputs[len(sources)]
                 value = state.bind_input(node, x)
                 sources.append(value)
+            elif node.op == "get_attr":
+                check(state.offline, "live attributes must be lifted to region inputs")
+                value = state.attribute(node.target)
             elif node.op == "output":
                 check(len(sources) == len(inputs), "unexpected extra FX inputs")
                 check(len(devices) <= 1, "all floating inputs must be on one device")
+                constants = dict(state.attributes.values())
 
                 def output(n):
                     result = state.argument(n)
                     check(isinstance(result, Value), "expected tensors or nested tuples of tensors as outputs")
+                    if constants:
+                        owner = result
+                        while owner.op == "view":
+                            owner = owner.args[0]
+                        check(owner not in constants, "returning a frozen attribute or its view would change storage ownership")
                     return result
 
-                graph = Graph(tuple(sources), transform(node.args[0], output))
-                check_layouts(graph, inputs)
+                graph = Graph((*sources, *constants), transform(node.args[0], output))
+                check_layouts(graph, (*inputs, *constants.values()))
+                if frozen is not None:
+                    frozen.update(constants)
                 return graph
             else:
-                check(node.op != "get_attr", "live attributes must be lifted to region inputs")
                 value = state.call(node)
             state.values[node] = value
         except (TypeError, UnsupportedGraphError, OverflowError) as error:

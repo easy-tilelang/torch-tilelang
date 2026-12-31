@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
-from .ir import Graph, Group, Value, leaves, reachable, transform
+from .ir import Graph, Group, Value, leaves, postorder, reachable, transform
 
 MAP = frozenset(
     "add sub mul div relu sigmoid exp sqrt rsqrt silu gelu cast broadcast abs reciprocal sign maximum minimum clamp relu6 hardsigmoid hardswish leaky_relu elu selu repeat".split()
@@ -77,18 +77,19 @@ def rewrite(graph, policy):
     if not (policy.normalize or policy.sparse):
         return graph
     users = consumers(graph)
+    replacements = {}
+
+    def parents(node):
+        result = policy.sparse and _dot(node, users) or policy.normalize and _normalization(node, users) or node
+        replacements[node] = result
+        return result.parents
+
     mapped = {x: x for x in graph.inputs}
-
-    def visit(node):
-        if node not in mapped:
-            result = policy.sparse and _dot(node, users) or policy.normalize and _normalization(node, users) or node
-            args = tuple(visit(a) if isinstance(a, Value) else a for a in result.args)
-            mapped[node] = (
-                result if args == result.args else Value(result.op, result.spec, args, result.attrs, result.name, result.autocast_sensitive)
-            )
-        return mapped[node]
-
-    return Graph(graph.inputs, transform(graph.outputs, visit))
+    for node in postorder(leaves(graph.outputs), parents, graph.inputs):
+        result = replacements.pop(node)
+        args = tuple(mapped[a] if isinstance(a, Value) else a for a in result.args)
+        mapped[node] = result if args == result.args else replace(result, args=args)
+    return Graph(graph.inputs, transform(graph.outputs, mapped.__getitem__))
 
 
 def _can_inline(node, cluster, root, policy):
@@ -189,17 +190,8 @@ def plan(graph, policy=Policy()):
                     combined = _group([n for g in part for n in g.nodes], [g.root for g in part])
                     producer.update(dict.fromkeys(combined.outputs, combined))
 
-    launches = []
-    materialized = set(graph.inputs)
+    def producers(values):
+        return tuple(producer[v] for v in values if v in rank)
 
-    def schedule(v):
-        if v not in materialized:
-            group = producer[v]
-            for p in group.inputs:
-                schedule(p)
-            launches.append(group)
-            materialized.update(group.outputs)
-
-    for v in leaves(graph.outputs):
-        schedule(v)
-    return graph, tuple(launches)
+    roots = producers(leaves(graph.outputs))
+    return graph, tuple(postorder(roots, lambda group: producers(group.inputs)))

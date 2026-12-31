@@ -6,8 +6,22 @@ from functools import cache
 from html import escape
 from pathlib import Path
 from statistics import median
+from tempfile import NamedTemporaryFile
 
 _LABEL = {"compiled": "编译", "fused": "融合", "native": "原生", "fallback": "回退", "view": "视图", "unknown": "未知"}
+_INDEX_HEADER = "<!doctype html><!-- torch-tilelang graph index -->"
+
+
+def atomic_write(path, content):
+    """Publish a complete file in one rename, even when several processes share a directory."""
+    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    source = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(content)
+        source.replace(path)
+    finally:
+        source.unlink(missing_ok=True)
 
 
 @cache
@@ -16,8 +30,9 @@ def _asset(suffix):
 
 
 def _page(title, actions, body, *, home=None):
+    header = _INDEX_HEADER if home is None else "<!doctype html>"
     home = f'<a href="{escape(home)}">计算图总览</a>' if home else "计算图总览"
-    return f"""<!doctype html>
+    return f"""{header}
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} · TileLang</title><style>{_asset(".css")}</style></head>
@@ -172,6 +187,13 @@ def _graph_card(number, link, data):
 
 
 def index(root, reports, title="图编译索引", metrics=None, prefix="", run_link="", error=None):
+    path = root / "graphs.html"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise FileExistsError(f"Refusing to overwrite unrelated {path}")
+    if path.exists():
+        with path.open("rb") as existing:
+            if existing.read(len(_INDEX_HEADER)) != _INDEX_HEADER.encode():
+                raise FileExistsError(f"Refusing to overwrite unrelated {path}")
     graphs, cards, timed, others = [], [], [], []
     for data in reports:
         link = escape(prefix + data["directory"] + "/index.html")
@@ -204,7 +226,7 @@ def index(root, reports, title="图编译索引", metrics=None, prefix="", run_l
     if others:
         body += f'<section class="panel card others"><h2>同目录的历史报告</h2>{"".join(others)}</section>'
     actions = f'<a href="{escape(run_link)}">运行 JSON ↗</a>' if run_link else ""
-    (root / "graphs.html").write_text(_page(title, actions, body), encoding="utf-8")
+    atomic_write(path, _page(title, actions, body))
 
 
 def _timing(values):

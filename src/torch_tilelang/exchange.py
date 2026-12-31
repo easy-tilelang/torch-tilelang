@@ -25,10 +25,13 @@ def _pack(objects):
 def write(program: Program, *, offset_alignments=()) -> tvm.IRModule:
     graph = program.graph
     bb = relax.BlockBuilder()
-    values = {v: relax.Var(v.name or f"input_{i}", _tensor(v.spec)) for i, v in enumerate(graph.inputs)}
+    constants = {v: relax.Constant(data) for v, data in program.constants}
+    inputs = tuple(v for v in graph.inputs if v not in constants)
+    params = {v: relax.Var(v.name or f"input_{i}", _tensor(v.spec)) for i, v in enumerate(inputs)}
+    values = params | constants
     attrs = {
-        "tl.alignment": [v.spec.alignment for v in graph.inputs],
-        "tl.transpose": [int(v.spec.transpose) for v in graph.inputs],
+        "tl.alignment": [v.spec.alignment for v in inputs],
+        "tl.transpose": [int(v.spec.transpose) for v in inputs],
         "tl.matrix_types": sorted(program.matrix_types),
         "tl.autocast": int(program.autocast_sensitive),
         "tl.fresh_views": [i for i, g in enumerate(program.groups) if g.root.attrs == ("fresh",)],
@@ -37,7 +40,7 @@ def write(program: Program, *, offset_alignments=()) -> tvm.IRModule:
         attrs["tl.offset_alignment"] = list(offset_alignments)
     symbols = {}
     legalize = False
-    with bb.function("main", params=list(values.values()), attrs=attrs):
+    with bb.function("main", params=list(params.values()), attrs=attrs):
         for group, func in zip(program.groups, program.functions, strict=True):
             args = [values[p] for p in group.inputs]
             root = group.root

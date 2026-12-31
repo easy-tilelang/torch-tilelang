@@ -75,16 +75,21 @@ def transform(tree, apply):
     return apply(tree)
 
 
+def postorder(roots, parents, ready=()):
+    """Visit dependencies once in argument order, independent of Python stack depth."""
+    visited = set(ready)
+    for root in roots:
+        stack = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                yield node
+            elif node not in visited:
+                visited.add(node)
+                stack.append((node, True))
+                stack.extend((p, False) for p in reversed(parents(node)))
+
+
 def reachable(graph):
     """Topological order from the public outputs. Unused work disappears here."""
-    visited = set(graph.inputs)
-
-    def visit(value):
-        if value not in visited:
-            visited.add(value)
-            for parent in value.parents:
-                yield from visit(parent)
-            yield value
-
-    for value in leaves(graph.outputs):
-        yield from visit(value)
+    return postorder(leaves(graph.outputs), lambda v: v.parents, graph.inputs)

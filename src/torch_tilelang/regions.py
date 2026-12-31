@@ -115,20 +115,21 @@ def split(gm, inputs, config, report, target, debug):
         if not pending:
             return
         reference, refs, exports = _isolate(gm, pending)
-        if exports:
-            index = len(report.partitions)
-            part = PartitionReport(
-                f"tilelang_partition_{index}",
-                target_backend=target,
-                node_names=tuple(n.name for n in pending),
-                targets=tuple(target_name(n, compiled=True) for n in pending),
-            )
-            report.partitions.append(part)
-            runner = Region(reference, part, config, debug)
-            args = tuple(mapping[n] if isinstance(n, fx.Node) else program.get_attr(n.path) for n in refs)
-            result = program.call_function(runner, args)
-            for i, n in enumerate(exports):
-                mapping[n] = program.call_function(operator.getitem, (result, i))
+        # Even an unused result may have observable custom dispatch. Only a
+        # validated plan may eliminate all launches for this region.
+        index = len(report.partitions)
+        part = PartitionReport(
+            f"tilelang_partition_{index}",
+            target_backend=target,
+            node_names=tuple(n.name for n in pending),
+            targets=tuple(target_name(n, compiled=True) for n in pending),
+        )
+        report.partitions.append(part)
+        runner = Region(reference, part, config, debug)
+        args = tuple(mapping[n] if isinstance(n, fx.Node) else program.get_attr(n.path) for n in refs)
+        result = program.call_function(runner, args)
+        for i, n in enumerate(exports):
+            mapping[n] = program.call_function(operator.getitem, (result, i))
         pending.clear()
 
     for node in gm.graph.nodes:
