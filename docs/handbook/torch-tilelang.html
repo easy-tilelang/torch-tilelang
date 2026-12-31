@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>torch-tilelang · 昇腾 NPU 推理指南</title>
+<style>
+:root {
+  --ink:#102d45;
+  --text:#243e52;
+  --sub:#465f70;
+  --blue:#124f81;
+  --teal:#00766d;
+  --mint:#e8f6f1;
+  --line:#d6e1e5;
+  --ice:#f1f6f9;
+}
+* {box-sizing:border-box}
+body {
+  margin:0;
+  background:#e5ebee;
+  color:var(--text);
+  font:15px/1.62 Arial,"PingFang SC","Microsoft YaHei","WenQuanYi Micro Hei",sans-serif;
+  line-break:strict;
+}
+article {
+  width:210mm;
+  min-height:296.8mm;
+  padding:11mm 14mm 12mm;
+  margin:22px auto;
+  background:white;
+  box-shadow:0 3px 24px #112d4212;
+}
+header,.brand,.folio {display:flex;align-items:center}
+header {
+  justify-content:space-between;
+  border-bottom:1px solid var(--line);
+  padding-bottom:13px;
+  color:var(--sub);
+  font-size:13px;
+}
+.brand {gap:12px}
+.brand b {font:700 18px/1.2 Arial,sans-serif;color:var(--ink);letter-spacing:-.45px}
+.brand b::before {
+  content:"";display:inline-block;width:8px;height:15px;margin:0 16px 0 2px;
+  background:var(--ink);transform:skew(-22deg);box-shadow:10px 0 var(--teal);
+}
+.brand span {border-left:1px solid #aebec7;padding-left:12px}
+.folio {gap:12px;font:600 13px/1.4 Arial,sans-serif;letter-spacing:1px;color:var(--ink)}
+.folio::before {
+  content:"";width:68px;height:5px;
+  background:repeating-linear-gradient(90deg,transparent 0 14px,white 14px 18px),
+             linear-gradient(90deg,var(--teal) var(--read),#d8e3e7 var(--read));
+}
+h1,h2,p,ol,figure,pre {margin:0}
+h1,h2,b,strong {color:var(--ink)}
+h1 {font-size:35px;line-height:1.36;margin:20px 0 7px;letter-spacing:1px}
+.lead {font-size:16px;line-height:1.62;color:var(--sub)}
+section,figure,aside {margin-top:20px}
+h2 {display:flex;gap:11px;align-items:baseline;font-size:20px;line-height:1.5;margin-bottom:8px}
+h2 span {font:700 15px Arial,sans-serif;letter-spacing:.6px;color:var(--teal)}
+p+p {margin-top:7px}
+code,pre {font-family:"Liberation Mono",Consolas,monospace}
+code {font-size:.94em;color:var(--blue);overflow-wrap:anywhere}
+pre {
+  border-left:3px solid var(--teal);
+  background:var(--ice);
+  color:var(--ink);
+  padding:10px 15px;
+  margin:10px 0;
+  font-size:14px;
+  line-height:1.55;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+ol {list-style:none;padding:0;counter-reset:item}
+p+ol {margin-top:7px}
+li {position:relative;counter-increment:item;padding-left:31px}
+li+li {margin-top:7px}
+li::before {
+  content:counter(item);position:absolute;left:0;top:2px;
+  width:20px;height:20px;border-radius:50%;background:var(--mint);
+  text-align:center;color:var(--teal);font:bold 13px/20px Arial,sans-serif;
+}
+aside {padding:14px 18px;background:var(--mint);border-radius:6px}
+aside strong,aside b {color:#005e55}
+.note {font-size:13.5px;color:var(--sub)}
+.result {
+  display:grid;grid-template-columns:33% 1fr;align-items:center;
+  padding:18px 26px;background:var(--ink);color:white;border-radius:8px;
+}
+.score {font-size:14px;line-height:1.4}
+.amount {display:flex;align-items:baseline;gap:6px;color:#67ecd1;font-size:18px;margin-top:5px}
+.amount b {font:bold 53px/1.03 Arial,sans-serif;color:inherit;letter-spacing:-1.5px}
+.bars {border-left:1px solid #446379;padding-left:28px;font-size:14px}
+.bar {display:grid;align-items:center;grid-template-columns:62px 1fr 25px;gap:8px;margin-top:8px}
+.bar i {display:block;height:10px;border-radius:1px;background:#a9c8df}
+.bar:last-child i {background:#67ecd1;width:55%}
+.bar b {color:white;text-align:right;font:700 16px Arial,sans-serif}
+figcaption {margin-top:8px;color:var(--sub);font-size:14px}
+.flow {display:grid;grid-template-columns:repeat(5,1fr);gap:20px}
+.node {position:relative;background:var(--ice);padding:10px 2px;text-align:center;font-size:13px;color:var(--sub)}
+.node b {display:block;font-size:16px;color:var(--blue)}
+.node:nth-child(2),.node:nth-child(3) {background:var(--mint)}
+.node:nth-child(2) b,.node:nth-child(3) b {color:var(--teal)}
+.node:not(:last-child)::after {
+  content:"";position:absolute;right:-14px;top:calc(50% - 4px);
+  width:7px;height:7px;border:solid #637e8b;border-width:1.5px 1.5px 0 0;transform:rotate(45deg);
+}
+.export {position:relative;margin:13px 0 0;padding:10px 15px;border:1px dashed #81a9ac;border-radius:4px;font-size:14.5px}
+.export b {color:var(--teal)}
+.export::before {content:"";position:absolute;left:50%;margin-top:-24px;height:13px;border-left:1px dashed #81a9ac}
+table {border-spacing:0;border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.57}
+th,td {padding:8px 12px;vertical-align:top;text-align:left;border-bottom:1px solid var(--line)}
+thead th {background:var(--ink);color:white;font-weight:600}
+tbody th {color:var(--ink);font-weight:600;background:var(--ice)}
+tbody th code {font-weight:400}
+.short {width:22%}
+.rules {display:grid;grid-template-columns:1fr 1fr;gap:28px}
+.rules b {display:block;margin-bottom:3px}
+@page {size:A4;margin:0}
+@media print {
+  body {background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  article {min-height:0;margin:0;box-shadow:none;break-after:page;padding-bottom:6mm}
+  article:last-child {break-after:auto}
+}
+@media screen and (max-width:815px) {
+  article {margin:0 auto 14px;padding:26px clamp(18px,5.5vw,44px) 36px;width:100%;min-height:0}
+  .brand span {display:none}
+  .result {padding:17px}
+  .bars {padding-left:14px}
+}
+@media screen and (max-width:620px) {
+  body {font-size:16px}
+  .folio::before {display:none}
+  h1 {font-size:30px}
+  h2 {font-size:19px;text-wrap:balance}
+  p,li,td {text-wrap:pretty}
+  .result,.rules {grid-template-columns:1fr;gap:15px}
+  .score {display:flex;align-items:center;justify-content:space-between}
+  .amount b {font-size:39px}
+  .bars {border:0;padding:0}
+  .flow {grid-template-columns:1fr;gap:16px}
+  .node {display:flex;justify-content:space-between;align-items:center;padding:7px 12px}
+  .node:not(:last-child)::after {left:calc(50% - 4px);top:auto;bottom:-10px;transform:rotate(135deg)}
+  .export::before {display:none}
+  table,tbody,tr,th,td {display:block}
+  thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  table {font-size:15px}
+  th,td {padding:8px 10px;border:0}
+  tbody th {width:100%}
+  tbody th br {display:none}
+  td {padding-bottom:14px}
+}
+</style>
+</head>
+<body>
+<main>
+<article>
+  <header>
+    <div class="brand"><b>torch-tilelang</b><span>昇腾 NPU 推理指南</span></div>
+    <div class="folio" style="--read:25%">01 / 04</div>
+  </header>
+  <h1>使用说明</h1>
+  <p class="lead">在 <code>torch.compile</code> 中指定 <code>backend="tilelang"</code>，即可为昇腾 NPU 上的静态形状前向推理开启算子融合。模型结构、权重和输入接口保持不变。</p>
+
+  <figure>
+    <div class="result">
+      <div class="score">DLRM 设备侧加速比<div class="amount">约 <b>2.4×</b></div></div>
+      <div class="bars">每次前向的计算内核启动次数（中位数）
+        <div class="bar">Eager<i></i><b>20</b></div>
+        <div class="bar">TileLang<i></i><b>11</b></div>
+      </div>
+    </div>
+    <figcaption>Ascend950DT_9574 · AscendC · FP32 · 每批 256 条，共 4 批。数值校验通过，最大绝对误差 1.79e-7。</figcaption>
+  </figure>
+
+  <section>
+    <h2><span>01</span>安装后端</h2>
+    <p>使用 Python 3.10 或更高版本，安装相互匹配的 PyTorch、torch_npu 和 CANN。加载 CANN 的 <code>set_env.sh</code>，确认可用 <code>bisheng</code> 编译器、MSPTI 采集库及 Python 模块 <code>mspti</code>。</p>
+    <p>用 <code>USE_ASCEND=ON</code> 构建 TileLang，使用配套 TVM。激活推理环境，在仓库根目录安装后端。</p>
+    <pre>python -m pip install --no-deps -e .</pre>
+    <p class="note">已验证组合为 Python 3.12.16、PyTorch 2.12.0+cpu、torch_npu 2.12.0、CANN 9.3.0 和 TileLang 0.1.16（01b1ffb0）。其中 torch_npu 提供 NPU 支持。</p>
+  </section>
+
+  <section>
+    <h2><span>02</span>接入已有模型</h2>
+    <ol>
+      <li>导入 <code>torch_npu</code>，将模型和浮点输入放到同一张 NPU，调用 <code>model.eval()</code>。使用 FP32 矩阵乘时，将 <code>torch.npu.matmul.allow_hf32</code> 设为 <code>False</code>。</li>
+      <li>在请求循环外对模型调用 <code>torch.compile</code>，设置 <code>backend="tilelang"</code> 和 <code>dynamic=False</code>。在 <code>torch.inference_mode()</code> 下按原接口调用返回的编译对象。</li>
+      <li>首次调用会编译、校验和选优。用相同输入对照原生 PyTorch（Eager）的输出，再换一批同规格数据验证计划复用。预热后再计时。</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2><span>03</span>复现 DLRM 测速</h2>
+    <p>关闭其他性能采集器，在仓库根目录运行。若已更改默认目标，追加 <code>--target ascendc</code>。</p>
+    <pre>python examples/ascend/end_to_end/<wbr>recommendation_dlrm.py --benchmark</pre>
+    <p>确认终端显示“数值校验通过”，再读 <b>Device speedup</b>，或查看输出目录中 <code>summary.json</code> 的 <code>device_speedup</code>。脚本以 Eager 为基准，配对比较同一输入下完整前向的 NPU 计算内核累计耗时。</p>
+    <p class="note">本次采集的端到端耗时高于 Eager。实际请求延迟还受主机提交、数据搬运和同步等待影响。</p>
+  </section>
+</article>
+<article>
+  <header>
+    <div class="brand"><b>torch-tilelang</b><span>昇腾 NPU 推理指南</span></div>
+    <div class="folio" style="--read:50%">02 / 04</div>
+  </header>
+  <h1>实现原理</h1>
+  <p class="lead">PyTorch 捕获模型的计算过程，torch-tilelang 决定哪些计算可以共用一次内核启动，TileLang 将每个内核编译成昇腾 NPU 可执行的程序。</p>
+
+  <figure>
+    <div class="flow" aria-label="在线编译与执行流程">
+      <div class="node"><b>捕获前向</b>TorchDynamo</div>
+      <div class="node"><b>分析 FX 图</b>分区与分组</div>
+      <div class="node"><b>生成 TIR</b>内核计算与访存</div>
+      <div class="node"><b>生成源码</b>TileLang Codegen</div>
+      <div class="node"><b>设备执行</b>编译、加载、启动</div>
+    </div>
+    <figcaption class="export"><b>可选导出 · Relax</b>　调试时，框架可以把执行计划导出为 Relax 模块，使用 <code>call_tir</code> 串联 TIR 函数，展示内核之间如何传递张量。在线编译直接使用 TIR。</figcaption>
+  </figure>
+
+  <section>
+    <h2><span>01</span>从模型前向到内核分组</h2>
+    <p>TorchDynamo 捕获前向中的算子调用和数据依赖，生成 <b>FX 计算图</b>。后端把连续、无副作用且受支持的操作划入同一个<b>分区</b>。其余调用保留在原位置，由 PyTorch 执行。</p>
+    <p>框架根据实际输入推导张量的形状、类型和布局，再按依赖关系对算子<b>分组</b>。一个计算分组只启动一次内核。组外仍需使用的结果会写回设备内存。</p>
+  </section>
+
+  <section>
+    <h2><span>02</span>从中间表示到设备二进制</h2>
+    <p>IR 是中间表示的统称。<b>Relax</b> 在图级描述内核调用关系，<b>TIR</b> 在内核级描述线程分工、访存和计算。框架为每个计算分组生成 TIR 函数 <code>PrimFunc</code>，交给 <code>tilelang.compile</code>。</p>
+    <p>编译缓存未命中时，TileLang 分离主机与设备代码，由代码生成器（Codegen）将设备端 TIR 翻译成目标源码。工具链编译、链接后，昇腾运行时 ACL 加载设备二进制并启动内核。</p>
+    <p class="note"><b>AscendC</b> 将 <code>.asc</code> 源码编译、链接为 <code>.aibin</code>。<b>PTO</b> 将 PTODSL 源码转换为 <code>.pto</code>，生成临时目标文件 <code>.o</code>，再链接成共享库并提取设备二进制。</p>
+  </section>
+
+  <section>
+    <h2><span>03</span>性能收益从哪里来</h2>
+    <table>
+      <thead><tr><th class="short">优化环节</th><th>框架采取的措施及其收益</th></tr></thead>
+      <tbody>
+        <tr><th>子图改写</th><td>根据下游实际使用的结果缩小计算范围，减少冗余运算和临时存储。</td></tr>
+        <tr><th>算子融合</th><td>在内核内传递中间值，减少读写。合并兼容的独立分支，减少启动。</td></tr>
+        <tr><th>设备选优</th><td>对照 PyTorch 校验候选结果，再以逐算子 TileLang 方案为基线，实测分区的设备耗时。只有收益稳定且达到阈值才采用候选方案。</td></tr>
+        <tr><th>计划复用</th><td>输入规格匹配且精度检查通过时，复用内核，省去重复编译和选优。</td></tr>
+      </tbody>
+    </table>
+  </section>
+</article>
+
+<article>
+  <header>
+    <div class="brand"><b>torch-tilelang</b><span>昇腾 NPU 推理指南</span></div>
+    <div class="folio" style="--read:75%">03 / 04</div>
+  </header>
+  <h1>调试方法</h1>
+  <p class="lead">先确认目标算子实际走了哪条执行路径，再按设备耗时找出最慢的内核。判断一次优化是否值得保留，要比较它所在分区的总耗时，并复测完整前向。</p>
+
+  <section>
+    <h2><span>01</span>开启调试，打开执行报告</h2>
+    <p><b>自己的模型</b>　在 <code>torch.compile</code> 的 <code>options</code> 中将 <code>debug</code> 设为 <code>True</code> 或目录路径。执行前向，打开终端打印的 <code>index.html</code>。默认报告目录为 <code>torch_tilelang_debug/</code>。</p>
+    <p><b>仓库整网脚本</b>　使用 <code>--debug</code> 启动。打开终端输出的 <code>graphs.html</code>，找到目标图并点击“查看执行计划”。调试和 <code>--benchmark</code> 测速分开运行。</p>
+  </section>
+
+  <section>
+    <h2><span>02</span>从耗时最高的内核追到模型算子</h2>
+    <ol>
+      <li>在“执行计划”中点击“设备耗时”按降序排列，也可搜索节点名或内核名。条形长度按本图最慢的内核缩放，跨图比较请看耗时数值。</li>
+      <li>展开目标行，查看“FX 节点”及上下游依赖。“编译”表示执行 TileLang 内核，“融合”表示多个节点共用一次启动。展开“TIR”和“设备源码”可核对内核的计算和访存。</li>
+      <li>点击“查看选优”，在“分区选优与规格”中找到标记为“当前”的规格。对照“分区基线”和“选中方案”的启动次数、设备耗时及采用原因。</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2><span>03</span>根据报告定位瓶颈</h2>
+    <table>
+      <thead><tr><th class="short">报告中的现象</th><th>下一步检查</th></tr></thead>
+      <tbody>
+        <tr><th>原生或回退</th><td>“原生”先看未编译原因。若开启了 <code>compare_native</code>，还需检查选优后是否采用 PyTorch。“回退”则检查梯度、矩阵乘精度和输入布局。</td></tr>
+        <tr><th>许多小内核</th><td>沿上下游检查中间结果是否被组外使用，形状与布局是否兼容。若已有融合候选，查看构建、校验或收益不足的记录。</td></tr>
+        <tr><th>启动减少，<br>耗时未降</th><td>检查耗时集中在哪次启动。融合可能降低并行度，结合 TIR 和设备源码核对线程分工、向量宽度和重复访存。</td></tr>
+        <tr><th>耗时显示“—”</th><td>该项未单独采集。若整图都缺数据，检查 MSPTI，关闭其他采集器后重跑。</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <aside>
+    <p><strong>用整网测速确认收益</strong>　关闭调试，用相同输入复测。查看 <code>summary.json</code> 的 <code>device_speedup</code>。对照 <code>per_call_median</code> 中的 <code>eager</code> 和 <code>compiled</code>，看计算耗时 <code>compute_ms</code>、启动次数 <code>launches</code> 和拷贝次数 <code>copies</code>。请求变慢时再对照 <code>host_ms</code> 和 <code>end_to_end_ms</code>。</p>
+  </aside>
+</article>
+
+<article>
+  <header>
+    <div class="brand"><b>torch-tilelang</b><span>昇腾 NPU 推理指南</span></div>
+    <div class="folio" style="--read:100%">04 / 04</div>
+  </header>
+  <h1>扩展方式</h1>
+  <p class="lead">遇到未支持的算子，先在执行报告中核对 FX 的实际调用目标和未编译原因。已有内核能覆盖该计算时，通常只需补齐调用入口或语义规则。</p>
+
+  <aside class="rules">
+    <div><b>按计算语义扩展</b>按类型、形状和布局限制适用范围。避免针对模型名、节点名或单组样本定制。</div>
+    <div><b>保护已有特性</b>新路径仅覆盖验证过的输入。保留原有行为和回退机制，说明未支持的原因。</div>
+  </aside>
+
+  <section>
+    <h2><span>01</span>注册调用入口，推导输出规格</h2>
+    <p>以下框架路径都相对 <code>src/torch_tilelang/</code>。在 <code>semantics/</code> 下按运算类型选择 <code>elementwise.py</code>、<code>reductions.py</code>、<code>matrix.py</code> 或 <code>indexing.py</code>。</p>
+    <ol>
+      <li>用 <code>@rule</code> 将内部操作名绑定到 FX 捕获的函数、ATen 重载对象或 Tensor 方法名。核对参数顺序和默认值。已有语义和内核完全适用时，补齐入口后即可验证。</li>
+      <li>新规则需检查参数、类型、形状和布局。用 <code>Spec</code> 描述输出规格，返回 <code>Value</code>，在 <code>args</code> 中记录依赖和标量，在 <code>attrs</code> 中记录静态属性。</li>
+      <li>在同目录的 <code>analysis.py</code> 导入新增的规则模块。需展开模块调用时修改 <code>modules.py</code>。</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2><span>02</span>在 planning.py 分类并接入内核</h2>
+    <table>
+      <thead><tr><th class="short">计算类型</th><th>规划规则与内核实现</th></tr></thead>
+      <tbody>
+        <tr><th>逐元素</th><td>加入 <code>MAP</code>，在 <code>device/vector.py</code> 的 <code>_OPERATIONS</code> 注册表达式。</td></tr>
+        <tr><th>归约或矩阵</th><td>归约加入 <code>REDUCE</code>，在 <code>device/reduce.py</code> 实现。矩阵运算加入 <code>MATRIX</code>，在 <code>device/matrix.py</code> 实现。同步核对融合条件。</td></tr>
+        <tr><th>新内核类型</th><td>在 <code>device/</code> 下新增 TIR 生成器，接入 <code>device/__init__.py</code> 的 <code>emit</code>。按 <code>Spec.physical</code> 绑定缓冲区，先输入、后输出。</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2><span>03</span>确认新路径生效，并检查已有功能</h2>
+    <p>在 <code>tests/unit/</code> 补规格、分组和边界测试，在 <code>tests/ascend/</code> 补真机测试。安装 pytest 8 或更高版本，在仓库根目录执行。仅测 AscendC 时，追加 <code>-m "not pto"</code>。</p>
+    <pre>python -m pytest -ra tests/unit tests/ascend</pre>
+    <p>用报告确认目标节点使用预期内核。与 Eager 对照数值、形状、类型、步幅及存储共享关系，换数据验证复用，检查边界回退。对比改动前后已有负载的设备耗时、启动和拷贝次数。</p>
+  </section>
+</article>
+</main>
+</body>
+</html>
