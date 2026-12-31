@@ -1,5 +1,7 @@
 """Ensure that only a complete hardware trace can change a selection."""
 
+import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +49,13 @@ def event(name, start, ns, stream=1):
     return SimpleNamespace(name=name, start=start, end=start + ns, type="KERNEL_AIVEC", device_id=0, stream_id=stream)
 
 
+def test_external_torch_profiler_blocks_tuning(monkeypatch):
+    monkeypatch.setattr(torch.npu, "device", nullcontext)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], acc_events=True):
+        with pytest.raises(MeasurementUnavailableError, match="another profiler"):
+            profiler.capture_kernel_plans((lambda: pytest.fail("unexpected warmup"),), (), None, 3)
+
+
 @pytest.mark.parametrize("count", [1, 2, 3, 7])
 @pytest.mark.parametrize("groups", [1, 4, 8])
 def test_sums_launch_durations_without_gaps(count, groups):
@@ -83,7 +92,8 @@ def monitor(monkeypatch):
         def flush_all(self):
             self.flushes += 1
             if self.flushes >= 3:
-                self.records.extend(self.events)
+                for record in self.events:
+                    self.receive(record)
                 self.events.clear()
 
         def stop(self):
@@ -92,11 +102,26 @@ def monitor(monkeypatch):
     monitor = Monitor()
     trace = profiler._Trace()
     trace.monitor = monitor
-    monitor.records = trace.records
+    monitor.receive = trace.receive
     monkeypatch.setattr(profiler, "_subscription", SimpleNamespace(release=lambda: None))
-    monkeypatch.setattr(profiler, "_current_mspti_stream", lambda: (0, 1))
+    current = SimpleNamespace(device=SimpleNamespace(index=0), npu_stream=1234)
+    runtime = SimpleNamespace(get_logic_dev_id_by_user_dev_id=lambda i: (i, 0), stream_get_id=lambda handle: (1, 0))
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=runtime))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
     monkeypatch.setattr(torch.npu, "synchronize", lambda *_: None)
     return trace, monitor
+
+
+def test_capture_filters_by_mapped_device_and_runtime_stream(monitor):
+    trace, m = monitor
+    runtime = sys.modules["acl"].rt
+    runtime.get_logic_dev_id_by_user_dev_id = {0: (7, 0)}.__getitem__
+    runtime.stream_get_id = {1234: (3, 0)}.__getitem__
+    target = event("selected", 100, 25, stream=3)
+    other = event("other_stream", 150, 25, stream=5)
+    target.device_id = other.device_id = 7
+    m.events.extend([event("other_device", 50, 10, stream=3), target, other])
+    assert trace.window(lambda: None, None, 1) == [target]
 
 
 def test_delivery_poll_and_reversed_records(monitor):
@@ -108,6 +133,8 @@ def test_delivery_poll_and_reversed_records(monitor):
     assert [k.name for k in trace.window(submit, None, 2)] == ["first", "second"]
     assert m.flushes == 3
     assert trace.monitor is m and not m.stopped
+    m.receive(event("late", 450, 30))
+    assert len(trace.records) == 2
     m.events.append(event("between", 400, 50))
     assert [k.name for k in trace.window(lambda: m.events.append(event("next", 500, 50)), None, 1)] == ["next"]
     assert trace.monitor is m and not m.stopped
@@ -120,7 +147,7 @@ def test_invalid_windows_never_succeed(monitor, invalid, monkeypatch):
     trace, m = monitor
     monkeypatch.setattr(profiler, "monotonic", iter([0, 1]).__next__)
     with pytest.raises(MeasurementUnavailableError):
-        trace.window(lambda: trace.records.extend(invalid), None, 1)
+        trace.window(lambda: m.events.extend(invalid), None, 1)
     assert m.stopped
 
 
@@ -148,7 +175,7 @@ def test_nested_sessions_are_lazy_and_released_on_error():
 def test_stop_delivers_buffered_window(monitor, monkeypatch):
     trace, m = monitor
     monkeypatch.setattr(profiler, "monotonic", iter([0, 1]).__next__)
-    monkeypatch.setattr(m, "stop", lambda: trace.records.extend(m.events))
+    monkeypatch.setattr(m, "stop", lambda: trace.receive(m.events[0]))
     assert [k.name for k in trace.window(lambda: m.events.append(event("last", 100, 50)), None, 1)] == ["last"]
     assert trace.monitor is None
 

@@ -41,6 +41,53 @@ def test_manual_graph_distinguishes_rebinding_from_inplace_updates(monkeypatch):
     assert not run.graph_report.fallback_reason
 
 
+def test_live_attributes_preserve_mutable_output_containers(monkeypatch):
+    class WithBuffer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("bias", torch.ones(3))
+
+        def forward(self, x):
+            return {"items": [x + self.bias]}
+
+    gm, x, run = _prepare(monkeypatch, WithBuffer())
+    gm.bias = torch.full_like(x, 2.0)
+    out = run(x)
+    assert type(out) is dict and type(out["items"]) is list
+    out["items"].append(x)
+    out["extra"] = 1
+    torch.testing.assert_close(run(x), gm(x))
+
+
+def test_module_fallback_observes_original_tensor_dispatch(monkeypatch):
+    class CustomTensor(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if func is torch.sigmoid:
+                return args[0].as_subclass(torch.Tensor) + 3
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    gm, x, run = _prepare(monkeypatch, torch.nn.Sequential(torch.nn.Sigmoid()))
+    custom = x.as_subclass(CustomTensor)
+    torch.testing.assert_close(run(custom), gm(custom))
+    assert run.graph_report.partitions[0].fallback_calls == 1
+
+
+def test_unused_region_checks_dispatch_before_skipping_work(monkeypatch):
+    def compute(x):
+        x.relu()
+        return x.sin().square()
+
+    gm, x, run = _prepare(monkeypatch, compute)
+    unused, live = run.graph_report.partitions
+    assert unused.compiled and unused.kernel_count == 0
+    original = x.clone()
+    x.relu = lambda: x.add_(1)
+    torch.testing.assert_close(run(x), (original + 1).sin().square())
+    torch.testing.assert_close(x, original + 1)
+    assert unused.fallback_calls == 1 and live.compiled_calls == 2
+
+
 @pytest.mark.parametrize("root", [True, False])
 def test_late_local_hook_and_removal(monkeypatch, root):
     gm, x, run = _prepare(monkeypatch, torch.nn.Sequential(torch.nn.ReLU()))

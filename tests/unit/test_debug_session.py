@@ -1,6 +1,7 @@
 """Debugging a public graph must never add a user invocation."""
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,22 @@ def test_cpu_fallback_has_no_claim_of_speedup(tmp_path, enabled):
         assert data["device_summary"]["selected_device_ms"] is None
     else:
         assert run.graph_report.debug_report_path is None and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_debug_keeps_unrelated_index_and_publishes_report(tmp_path, grouped, capsys):
+    page = tmp_path / "graphs.html"
+    page.write_text("User report")
+    gm = torch.fx.symbolic_trace(lambda x: x.sin())
+    x = torch.ones(2)
+    with pytest.warns(UserWarning, match="Refusing to overwrite unrelated"):
+        with model_report("test") if grouped else nullcontext():
+            run = make_backend(GraphConfig(debug=str(tmp_path)))(gm, (x,))
+            torch.testing.assert_close(run(x), gm(x))
+    assert page.read_text() == "User report"
+    directory, _ = report(run)
+    output = next(tmp_path.glob("run-*/graphs.html")) if grouped else directory / "index.html"
+    assert output.is_file() and str(output) in capsys.readouterr().out
 
 
 def test_calls_and_versions_are_distinct(tmp_path, monkeypatch):

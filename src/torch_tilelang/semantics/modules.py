@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+import torch
 from torch import nn
 from torch.nn import functional as F
 
@@ -50,6 +51,11 @@ def _bag(module, parameter, input, offsets=None, per_sample_weights=None):
 
 def _unary(module, parameter, input):
     kind = type(module)
+    if kind in _OFFLINE_UNARY:
+        target, fields = _OFFLINE_UNARY[kind]
+        return target, (input,), {key: getattr(module, key) for key in fields}
+    if kind is nn.LayerNorm:
+        return F.layer_norm, (input, module.normalized_shape, parameter("weight"), parameter("bias"), module.eps), {}
     if kind is nn.Dropout:
         return F.dropout, (input, module.p, module.training, module.inplace), {}
     if kind is nn.Linear:
@@ -61,20 +67,34 @@ def _unary(module, parameter, input):
     if kind is nn.Softmax:
         return F.softmax, (input, module.dim), {}
     if kind is nn.Sigmoid:
-        return F.sigmoid, (input,), {}
+        return torch.sigmoid, (input,), {}
     return (F.relu if kind is nn.ReLU else F.silu), (input,), {"inplace": module.inplace}
 
 
+_OFFLINE_UNARY = {
+    nn.ReLU6: (F.relu6, ("inplace",)),
+    nn.Hardtanh: (F.hardtanh, ("min_val", "max_val", "inplace")),
+    nn.LeakyReLU: (F.leaky_relu, ("negative_slope", "inplace")),
+    nn.Hardsigmoid: (F.hardsigmoid, ("inplace",)),
+    nn.Hardswish: (F.hardswish, ("inplace",)),
+    nn.ELU: (F.elu, ("alpha", "inplace")),
+    nn.SELU: (F.selu, ("inplace",)),
+    nn.Tanh: (torch.tanh, ()),
+    nn.Softplus: (F.softplus, ("beta", "threshold")),
+    nn.LogSoftmax: (F.log_softmax, ("dim",)),
+}
+_OFFLINE_FORWARDS = {cls: cls.forward for cls in (*_OFFLINE_UNARY, nn.LayerNorm)}
 _FORWARDS = {
     cls: cls.forward for cls in (nn.Linear, nn.RMSNorm, nn.GELU, nn.Softmax, nn.Sigmoid, nn.ReLU, nn.SiLU, nn.Dropout, nn.EmbeddingBag)
 }
 
 
-def expand_module(gm, node):
+def expand_module(gm, node, *, offline=False):
     module = submodule(gm, node.target)
     kind = type(module)
+    forward = _FORWARDS.get(kind) or (offline and _OFFLINE_FORWARDS.get(kind))
     check(
-        kind in _FORWARDS and kind.forward is _FORWARDS[kind] and "forward" not in vars(module) and module._compiled_call_impl is None,
+        forward and kind.forward is forward and "forward" not in vars(module) and module._compiled_call_impl is None,
         "unknown or overridden module",
     )
     hooks = nn.modules.module
@@ -94,6 +114,8 @@ def expand_module(gm, node):
 
     def parameter(name):
         check(name in module._parameters, "expected a registered parameter")
+        if offline and kind is nn.RMSNorm:
+            check(module._parameters[name] is None, "RMSNorm weights must be passed as graph inputs")
         return None if module._parameters[name] is None else ParameterRef(f"{node.target}.{name}")
 
     expand = _bag if kind is nn.EmbeddingBag else _unary

@@ -3,10 +3,25 @@
 import pytest
 import torch
 
-from torch_tilelang import semantics
+from torch_tilelang import build_runner, fx_to_relax, semantics
 from torch_tilelang.ir import leaves
 from torch_tilelang.planning import Policy, plan
 from tests.unit._helpers import _kernel
+
+
+def test_deep_shared_chain_exports_and_runs_without_recursive_planning():
+    def chain(x):
+        start = x.relu()
+        x = start
+        for _ in range(1100):
+            x = x.relu()
+        return x, start
+
+    x = torch.randn(4, 32)
+    mod = fx_to_relax(torch.fx.symbolic_trace(chain), (x,), fuse_normalization=True)
+    runner = build_runner(mod, kernel_compiler=lambda *_: lambda src, dst: dst.copy_(src.relu()))
+    assert runner.kernel_count == 1101
+    torch.testing.assert_close(runner(x), chain(x))
 
 
 def realize(graph, groups, inputs):

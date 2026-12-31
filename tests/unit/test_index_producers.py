@@ -1,5 +1,7 @@
 """Partition index-producing expressions without inspecting tensor values."""
 
+import operator
+
 import pytest
 import torch
 
@@ -42,12 +44,14 @@ def test_data_dependent_shape_can_determine_index_values(monkeypatch):
     assert part.compiled_calls == 2 and part.kernel_count == 1
 
 
-@pytest.mark.parametrize("update", ["copy", "out"])
+@pytest.mark.parametrize("update", ["copy", "aten", "out"])
 def test_index_write_may_alias_a_later_read(monkeypatch, update):
     def gather(x, table, dest, row, col):
         values = x.sum(-1).long()
         if update == "copy":
             dest.view(-1).copy_(values)
+        elif update == "aten":
+            torch.ops.aten.copy_(dest, values)
         else:
             torch.add(values, 0, out=dest)
         return table[:, row, col]
@@ -61,6 +65,32 @@ def test_index_write_may_alias_a_later_read(monkeypatch, update):
     assert run.graph_report.native_nodes[0].target == "sum"
     (part,) = run.graph_report.partitions
     assert part.compiled and part.kernel_count == 1
+
+
+@pytest.mark.parametrize("update", [operator.iadd, operator.isub])
+def test_augmented_assignment_rechecks_row_aliases(monkeypatch, update):
+    # Preserve the call_function form produced by Dynamo for += and -=.
+    graph = torch.fx.Graph()
+    x, table, dest, row, col = (graph.placeholder(name) for name in ("x", "table", "dest", "row", "col"))
+    values = graph.call_method("long", (graph.call_method("sum", (x, -1)),))
+    graph.call_function(update, (dest, values))
+    graph.output(graph.call_function(operator.getitem, (table, (slice(None), row, col))))
+    gm = torch.fx.GraphModule({}, graph)
+    x = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
+    table = torch.arange(6.0).reshape(1, 3, 2)
+    row, col = torch.zeros(2, dtype=torch.long), torch.tensor([1, 0])
+    run = _cpu_backend(monkeypatch)(gm, (x, table, row.clone(), row, col))
+
+    for shared in (False, True, False):
+        row.zero_()
+        dest = row.view(-1) if shared else row.clone()
+        result = run(x, table, dest, row, col)
+        expected = update(torch.zeros_like(row), x.sum(-1).long())
+        torch.testing.assert_close(dest, expected)
+        torch.testing.assert_close(result, table[:, expected if shared else torch.zeros_like(row), col])
+        assert bool(run.graph_report.fallback_reason) == shared
+    assert run.graph_report.partitions[0].targets == ("sum",)
+    assert all(p.compiled_calls == 2 for p in run.graph_report.partitions)
 
 
 def test_index_metadata_dependency_leaves_table_computation_compiled(monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import operator
 from inspect import isbuiltin
+from types import MethodDescriptorType
 
 import torch
 from torch import fx
@@ -13,6 +14,26 @@ from ..errors import UnsupportedGraphError
 from .indexing import ATEN_BAGS
 from .layout import TENSOR_TYPES
 from .modules import submodule
+
+# Dynamo can represent augmented assignment as a Python function call,
+# with no FX edge from its return value to a subsequent read of an alias.
+_INPLACE_OPERATORS = (
+    operator.iadd,
+    operator.isub,
+    operator.imul,
+    operator.imatmul,
+    operator.itruediv,
+    operator.ifloordiv,
+    operator.imod,
+    operator.ipow,
+    operator.iand,
+    operator.ior,
+    operator.ixor,
+    operator.ilshift,
+    operator.irshift,
+    operator.setitem,
+)
+_INPLACE_METHODS = {f"__{fn.__name__}__" for fn in _INPLACE_OPERATORS}
 
 
 def _index_inputs(gm, node):
@@ -79,12 +100,20 @@ def disjoint_storage(inputs, pairs):
 
 
 def _writes(node):
-    return (
-        node.kwargs.get("out") is not None
-        or (isinstance(node.target, torch._ops.OpOverload) and node.target._schema.is_mutable)
-        or (node.op == "call_method" and node.target.endswith("_") and not node.target.startswith("__"))
-        or node.target is operator.setitem
-    )
+    target = node.target
+    if node.kwargs.get("out") is not None or node.kwargs.get("inplace", False) is not False:
+        return True
+    if isinstance(target, torch._ops.OpOverload):
+        return target._schema.is_mutable
+    if node.op == "call_method":
+        name = target
+    elif isbuiltin(target) or isinstance(target, (MethodDescriptorType, torch._ops.OpOverloadPacket)):
+        if target in _INPLACE_OPERATORS:
+            return True
+        name = target.__name__
+    else:
+        return False
+    return name in _INPLACE_METHODS or (name.endswith("_") and not name.startswith("__"))
 
 
 def _may_rebind(node):

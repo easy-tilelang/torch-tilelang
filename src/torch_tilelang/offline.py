@@ -1,5 +1,6 @@
 """Pure, statically typed exports without an online TileLang schedule."""
 
+import math
 from functools import partial
 
 import torch
@@ -150,14 +151,39 @@ def layer_norm(_, input, normalized_shape, weight=None, bias=None, eps=1e-5):
     check(x.spec.shape[-len(shape) :] == shape and type(eps) in (float, int), "invalid normalized shape or epsilon")
     params = tuple(v for v in (weight, bias) if v is not None)
     check(all(tensor(v).spec.shape == shape for v in params), "invalid layer norm affine parameters")
-    axes = list(range(-len(shape), 0))
 
     def compute(data, *args):
-        bf16 = data.dtype == "bfloat16"
-        if bf16:
-            data, *args = [topi.cast(a, "float32") for a in (data, *args)]
-        gamma = args[0] if weight is not None else topi.full(shape, data.dtype, 1.0)
-        result = topi.nn.layer_norm(data, gamma, args[-1] if bias is not None else None, axes, float(eps))
-        return topi.cast(result, "bfloat16") if bf16 else result
+        rows = data.shape[: -len(shape)]
+        count = tirx.const(math.prod(shape), "float32")
+
+        def row_sum(term, name):
+            axes = tuple(te.reduce_axis((0, size), name=f"k{i}") for i, size in enumerate(shape))
+            return te.compute(rows, lambda *row: te.sum(term(row, data[row + axes].astype("float32")), axis=axes), name=name)
+
+        # Shift each row before summing to retain small differences around a
+        # large offset. Squaring centered values avoids cancellation in E[x²] - E[x]².
+        def origin(row):
+            return data[row + (0,) * len(shape)].astype("float32")
+
+        total = row_sum(lambda row, value: value - origin(row), "shifted_sum")
+        mean = te.compute(rows, lambda *row: origin(row) + total[row] / count, name="mean")
+
+        def square(row, value):
+            delta = value - mean[row]
+            return delta * delta
+
+        squares = row_sum(square, "centered_squares")
+        scale = te.compute(rows, lambda *row: tirx.rsqrt(squares[row] / count + float(eps)), name="inv_std")
+
+        def normalize(*index):
+            row, col = index[: len(rows)], index[len(rows) :]
+            result = (data[index].astype("float32") - mean[row]) * scale[row]
+            if weight is not None:
+                result *= args[0][col].astype("float32")
+            if bias is not None:
+                result += args[-1][col].astype("float32")
+            return result.astype(data.dtype)
+
+        return te.compute(data.shape, normalize, name="layer_norm")
 
     return _emit(partial(_te, compute), x, *params)

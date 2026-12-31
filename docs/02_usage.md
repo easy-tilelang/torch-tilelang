@@ -41,7 +41,9 @@ with model_report("推理") as metrics:
     metrics["设备"] = str(inputs[0].device)
 ```
 
-根目录的 `graphs.html` 指向最近一次生成的总览。终端打印的 `run-*/graphs.html` 与同目录下的 `run.json` 包含本次调用的图、分区数和应用写入 `metrics` 的信息。作用域内没有执行图时不生成新报告。运行中途抛出异常时，已完成的图和异常信息仍会保存。
+终端打印的 `run-*/graphs.html` 与同目录下的 `run.json` 包含本次调用的图、分区数和应用写入 `metrics` 的信息。作用域内没有执行图时不生成新报告。运行中途抛出异常时，已完成的图和异常信息仍会保存。
+
+根目录的 `graphs.html` 展示最近一次生成的总览。单图和整网报告都在写完新索引后原子替换旧索引。若同名文件没有本工具的索引标记，或该路径是符号链接，后端会保留原文件并发出警告。此时仍可通过终端打印的路径查看本次报告。
 
 总览中的色块按各图的执行计划排列。紫色表示多个 FX 节点进入同一个内核，绿色表示独立编译的内核。Torch 原生分区按整体展示，分区外节点单列。点击色块可跳转并展开对应行，按名称搜索或通过「FX 依赖图」追踪上下游。再次点击同一链接会保留展开状态。点击行标题或箭头可以收起面板。浏览器允许会话存储时，在同一标签页刷新会恢复已展开的面板。`report.json` 中 `plan` 对应这些行，`edges` 用从 0 开始的下标连接它们。每个分区的 `current` 指向最后选中的规格，`versions` 保留历次编译记录。
 
@@ -96,7 +98,7 @@ python examples/ascend/operators/partition.py
 <details>
 <summary>从 Python 读取分区信息和调用次数</summary>
 
-命中已有执行计划时，后端不会重新导出调试报告。[混合分区示例](../examples/ascend/operators/partition.py)用 `capture` 包装 [make_backend](../src/torch_tilelang/backend.py) 返回的后端，保存运行器的 `graph_report`，在两次调用后读取最新计数。计数不含校验、预热和计时。
+命中已有执行计划时，后端会更新调用计数和当前选中的规格。[混合分区示例](../examples/ascend/operators/partition.py)用 `capture` 包装 [make_backend](../src/torch_tilelang/backend.py) 返回的后端，保存运行器的 `graph_report`，在两次调用后读取最新计数。计数不含校验、预热和计时。
 
 示例已启用 `debug=True`。在 `capture` 中可通过 `run.graph_report.debug_report_path` 读取该图的 `index.html` 路径，也可以在遍历 `reports` 时读取 `report.debug_report_path`。未开启调试模式时，该字段为 `None`。
 
@@ -217,6 +219,8 @@ TILELANG_DEFAULT_TARGET=pto python examples/ascend/end_to_end/deepseek_v41_draft
 `--benchmark` 的两种实现复用相同的预生成位置张量和注意力索引。两种实现使用相同的权重和主模型输入，逐步核对候选 token、logits、置信度和每层 KV 缓存。
 
 TileLang 在一次多分区 FX 图执行中尽量复用 MSPTI。若设备只在停止订阅后交付记录，下一分区会重新订阅。像这个示例一样，预热会触发多张图编译时，可以用 [`tuning_session()`](../src/torch_tilelang/compat/profiler.py) 把同一线程上的选优采集延长到整个预热阶段。首次需要计时时才启动，命中已有计划不会启动采集。MSPTI 订阅由整个进程共享，请在退出作用域后再启动外部性能采集器。
+
+通过 `ASCEND_RT_VISIBLE_DEVICES` 指定可见设备后，后端用 ACL 将 PyTorch 的设备编号和流句柄映射到 MSPTI 记录中的设备号和流号。检测到外部 PyTorch 性能分析器或其他 MSPTI 采集时，后端暂停选优计时，先使用已通过校验的方案，待外部采集结束后再择机重测。
 
 ```python
 from torch_tilelang import tuning_session

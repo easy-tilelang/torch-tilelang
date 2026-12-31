@@ -231,6 +231,39 @@ def test_cached_lookup_uses_live_device_indices_without_host_readback(target):
 
 @tilelang.testing.requires_ascend
 @runtime_targets
+@torch.inference_mode()
+def test_cached_lookup_observes_augmented_assignment_through_alias(target):
+    def lookup(x, table, dest, rows, cols):
+        dest += x.sum(-1).long()
+        return table[:, rows, cols]
+
+    torch._dynamo.reset()
+    backend, reports = _capture_backend(GraphConfig(target=target))
+    compiled = torch.compile(lookup, backend=backend, fullgraph=True, dynamic=False)
+    table = torch.tensor([[[10.0, 11.0], [20.0, 21.0]]], device="npu")
+    rows = torch.zeros(512, dtype=torch.long, device="npu")
+    cols = torch.zeros_like(rows)
+    generator = torch.Generator().manual_seed(1305)
+    # Both 0 and 1 are valid rows. On the second call, rounding near 1
+    # can change the truncated index when the reduction tree changes.
+    for scale in (0.5, 1.0):
+        values = torch.rand(512, 257, generator=generator)
+        x = (values / values.sum(-1, keepdim=True) * scale).npu()
+        expected_rows = torch.zeros_like(rows)
+        expected = lookup(x, table, expected_rows.view(-1), expected_rows, cols)
+        rows.zero_()
+        actual = compiled(x, table, rows.view(-1), rows, cols)
+        torch.testing.assert_close(rows, expected_rows, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    (report,) = reports
+    assert any(n.target == "sum" for n in report.native_nodes)
+    (part,) = report.partitions
+    assert part.compiled_calls == 2 and part.kernel_count == 1
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
 @pytest.mark.parametrize("role", ["paired", "indices", "offsets"])
 @torch.inference_mode()
 def test_cached_lookup_preserves_rounding_of_computed_indices(target, role):

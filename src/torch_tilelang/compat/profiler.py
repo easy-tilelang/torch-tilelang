@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from statistics import mean
 from time import monotonic, sleep
@@ -28,8 +28,12 @@ class KernelCapture:
 
 
 def profiling_active():
-    if _subscription.locked():
+    """Check for competing profilers, excluding this thread's tuning session."""
+    if torch.autograd._profiler_enabled():
         return True
+    if _subscription.locked():
+        trace = getattr(_local, "trace", None)
+        return trace is None or trace.monitor is None
     try:
         lib = ctypes.CDLL("libmspti.so")
         running = ctypes.c_uint8()
@@ -37,6 +41,7 @@ def profiling_active():
             return lib.msptiIsTracingSessionRunning(ctypes.byref(running)) == 0 and bool(running.value)
         from mspti import MsptiActivityKind
 
+        lib.msptiActivityIsEnabled.restype = ctypes.c_bool
         return bool(lib.msptiActivityIsEnabled(MsptiActivityKind.MSPTI_ACTIVITY_KIND_KERNEL.value))
     except (ImportError, OSError, AttributeError):
         return False
@@ -52,6 +57,15 @@ class _Trace:
     def __init__(self):
         self.records = []
         self.monitor = None
+        self.stream = None
+        self._accept = None
+
+    def receive(self, record):
+        # A monitor can outlive a window. Ignore validation and user launches
+        # delivered between windows or on a different stream.
+        accept = self._accept
+        if accept is not None and accept(record):
+            self.records.append(record)
 
     def start(self):
         if self.monitor:
@@ -64,7 +78,7 @@ class _Trace:
             raise MeasurementUnavailableError("MSPTI already active")
         try:
             monitor = mspti.KernelMonitor()
-            if monitor.start(self.records.append) != mspti.MsptiResult.MSPTI_SUCCESS:
+            if monitor.start(self.receive) != mspti.MsptiResult.MSPTI_SUCCESS:
                 raise MeasurementUnavailableError("Cannot start MSPTI")
             self.monitor = monitor
         except BaseException:
@@ -86,22 +100,26 @@ class _Trace:
             self.monitor.flush_all()
         self.start()
         self.records.clear()
-        call()
-        torch.npu.synchronize(device)
-        if expected and hasattr(self.monitor, "flush_all"):
-            deadline = monotonic() + 0.1
-            while True:
-                self.monitor.flush_all()
-                if len(self.records) >= expected:
-                    break
-                if monotonic() >= deadline:
-                    # Some runtimes deliver short captures only on stop.
-                    self.close()
-                    break
-                sleep(0.001)
-        else:
-            self.close()
-        records = sorted((k for k in self.records if not stream or (k.device_id, k.stream_id) == stream), key=lambda k: k.start)
+        self._accept = lambda k: stream is None or (k.device_id, k.stream_id) == stream
+        try:
+            call()
+            torch.npu.synchronize(device)
+            if expected and hasattr(self.monitor, "flush_all"):
+                deadline = monotonic() + 0.1
+                while True:
+                    self.monitor.flush_all()
+                    if len(self.records) >= expected:
+                        break
+                    if monotonic() >= deadline:
+                        # Some runtimes deliver short captures only on stop.
+                        self.close()
+                        break
+                    sleep(0.001)
+            else:
+                self.close()
+        finally:
+            self._accept = None
+        records = sorted(self.records, key=lambda k: k.start)
         if not expected and not records:
             raise NoComputeKernels("no native compute kernels to compare")
         if (
@@ -122,10 +140,11 @@ def tuning_session():
         return
     trace = _local.trace = _Trace()
     try:
-        yield
+        # stop() may deliver the last records to the active session.
+        with closing(trace):
+            yield
     finally:
         del _local.trace
-        trace.close()
 
 
 def _round_order(count, iteration):
@@ -173,12 +192,22 @@ def capture_kernel_plans(runners, inputs, device, rounds, *, raw=False, calls=No
         batches = calls // repeats
     with tuning_session(), torch.npu.device(device):
         trace = _local.trace
-        if not trace.monitor and profiling_active():
+        if profiling_active():
             raise MeasurementUnavailableError("another profiler is active")
         for fn in runners:
             for _ in range(WARMUP_CALLS):
                 fn(*inputs)
         try:
+            # Keep measured launches separate from validation and warmup work
+            # while a subscription spans several partitions.
+            if all(getattr(fn, "kernel_reports", ()) for fn in runners) and _current_mspti_stream() is not None:
+                current = torch.npu.current_stream()
+                if trace.stream is None or trace.stream.device != current.device or trace.stream == current:
+                    trace.stream = torch.npu.Stream(device=device)
+                with torch.npu.stream(trace.stream):
+                    return _capture(trace, runners, inputs, device, rounds, batches, repeats, raw)
+            # The reference launch count is unknown. Delimit it with a fresh subscription.
+            trace.close()
             return _capture(trace, runners, inputs, device, rounds, batches, repeats, raw)
         except NoComputeKernels:
             raise
@@ -216,13 +245,16 @@ def measure_kernel_plans(runners, inputs, device, rounds, **kwargs):
 
 
 def _current_mspti_stream():
-    """Torch stream ordinals are distinct from runtime stream identifiers."""
-    stream = torch.npu.current_stream()
+    """MSPTI uses ACL logical device IDs and runtime stream IDs."""
     try:
-        runtime = ctypes.CDLL("libruntime.so")
-        stream_id = ctypes.c_int32()
-        status = runtime.rtGetStreamId(ctypes.c_void_p(stream.npu_stream), ctypes.byref(stream_id))
-        if not status:
-            return stream.device_index, stream_id.value
-    except (AttributeError, OSError):
+        import acl
+
+        stream = torch.npu.current_stream()
+        # ASCEND_RT_VISIBLE_DEVICES can renumber the devices visible to Torch.
+        device_id, status = acl.rt.get_logic_dev_id_by_user_dev_id(stream.device.index)
+        if status:
+            return None
+        stream_id, status = acl.rt.stream_get_id(stream.npu_stream)
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
         return None
+    return None if status else (device_id, stream_id)

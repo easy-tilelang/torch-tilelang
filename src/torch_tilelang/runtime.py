@@ -148,6 +148,17 @@ class TorchGraphRunner:
         self.backend_context = resolve_graph_context(config) if compiler is None else None
         self.target_backend = self.backend_context.module.name if self.backend_context else None
         self.execution_backend = self.backend_context.execution_backend.name if self.backend_context else None
+        self.constants = dict(program.constants)
+        if self.constants:
+            # Rebinding kernels preserves the same snapshots and their device copies.
+            self._constant_lock = Lock()
+            self._device_constants = {}
+            self._returned_constants = set()
+            for ref in leaves(program.graph.outputs):
+                while ref.op == "view":
+                    ref = ref.args[0]
+                if ref in self.constants:
+                    self._returned_constants.add(ref)
         self._bind(pool.link(program, config, compiler))
 
     def _bind(self, bound):
@@ -164,7 +175,6 @@ class TorchGraphRunner:
         self.output_specs = {call: tuple(map(_TensorSpec.of, outputs)) for call, outputs in program.calls}
         self.output_reductions = program.output_reductions
         self.reshape_inputs = program.reshape_inputs
-        self.constants = dict(program.constants)
         self.has_reduction = any(n.op in REDUCE for g in program.groups for n in g.nodes)
         self.requires_fp32_matmul = "float32" in program.matrix_types
         self.has_transposed_inputs = any(v.spec.transpose for v in program.graph.inputs)
@@ -205,11 +215,28 @@ class TorchGraphRunner:
     def __call__(self, *inputs):
         return self.execute(inputs, self.check_context(inputs))
 
+    def _constants_on(self, device):
+        if device not in self._device_constants:
+            with self._constant_lock:
+                if device not in self._device_constants:
+                    # Blocking transfers complete before publication to other streams.
+                    self._device_constants[device] = {
+                        ref: torch.from_dlpack(data).to(device=device) for ref, data in self.constants.items()
+                    }
+        return self._device_constants[device]
+
     def execute(self, inputs, device):
         """Execute after checking the signature. Never retain a caller's tensor."""
-        register_inputs(inputs, device)
         values = dict(zip(self.program.graph.inputs, inputs, strict=True))
-        values.update((ref, torch.from_dlpack(data).to(device=device)) for ref, data in self.constants.items())
+        if self.constants:
+            values.update(self._constants_on(device))
+            register_inputs(values.values(), device)
+            # Handwritten Relax may return a constant or its views. Keep their
+            # aliasing within one call without exposing cached storage to writes.
+            for ref in self._returned_constants:
+                values[ref] = values[ref].clone()
+        else:
+            register_inputs(inputs, device)
         copies = {}
         for group, kernel, drops in self._steps:
             if kernel is None:

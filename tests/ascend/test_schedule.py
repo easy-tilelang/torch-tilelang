@@ -70,6 +70,35 @@ def test_packed_domain_with_wide_offsets(fn, shape, target):
     assert ("pto.si64" if target == "pto" else "int64_t") in source(scheduled, target)
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("extent,width,packed_loads", [(16385, 1, 0), (16386, 2, 2), (17408, 2, 2), (32768, 2, 1)])
+def test_long_row_sum_loads_full_chunks_and_tail(target, extent, width, packed_loads):
+    sample = torch.empty((4, extent), device="meta")
+    kernel = single(lambda x: x.sum(-1), (sample,))
+    assert int(kernel.attrs["tl.graph_vector_width"]) == width
+    # Complete chunks share a load site. A packed tail has its own shorter loop.
+    packed = "contiguous=2" if target == "pto" else "__gm__ float2*"
+    assert source(kernel, target).count(packed) == packed_loads
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("extent", [16386, 17408, 32768])
+def test_long_row_sum_preserves_last_pack_across_cast(target, dtype, extent):
+    def model(x):
+        return x.sum(-1, dtype=torch.float32)
+
+    x = torch.zeros((4, extent), dtype=dtype, device="npu")
+    x[:, 0] = 1
+    x[:, -4:] = torch.arange(16, dtype=torch.float32, device=x.device).reshape(4, 4).to(dtype)
+    scheduled = single(model, (x,))
+    width = 2 if dtype == torch.float32 or extent == 16386 else 4
+    assert int(scheduled.attrs["tl.graph_vector_width"]) == width
+    kernel = compile_kernel(scheduled, target)
+    torch.testing.assert_close(kernel(x), model(x), rtol=0, atol=0)
+
+
 def test_injective_producer_chain_has_no_global_intermediate():
     scheduled = _injective((7, 65), broadcast=True, schedule=Schedule(cores=2, threads=64))
     VFChecker()(tvm.IRModule.from_expr(scheduled))

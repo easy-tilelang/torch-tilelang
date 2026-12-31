@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
+import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -15,14 +16,34 @@ import warnings
 from ..compat import profiler
 from ..errors import MeasurementUnavailableError
 from ..exchange import write
-from .render import index, detail
+from .render import atomic_write, index, detail
 from .snapshot import dependencies, launch_origins, snapshot
 
 _run = ContextVar("model_report", default=None)
 
 
 def _json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+    atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n")
+
+
+def _summaries(root):
+    for path in sorted(root.glob("graph-*/summary.json")):
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(entry, dict) and entry.get("format") == 1 and entry.get("directory") == path.parent.name and "rows" in entry:
+            yield entry
+
+
+def _update_index(root, reports=None, **kwargs):
+    try:
+        # Include the directory scan in the lock so a stale snapshot cannot win.
+        with (root / ".graphs.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            index(root, _summaries(root) if reports is None else reports, **kwargs)
+    except OSError as exc:
+        warnings.warn(f"Unable to update graph index: {exc}", stacklevel=2)
 
 
 @contextmanager
@@ -59,7 +80,7 @@ def _publish_run(root, graphs, title, metrics, error):
     )
     _json(directory / "run.json", run)
     index(directory, reports, title, metrics, prefix="../", run_link="run.json", error=error)
-    index(root, reports, title, metrics, run_link=f"{directory.name}/run.json", error=error)
+    _update_index(root, reports, title=title, metrics=metrics, run_link=f"{directory.name}/run.json", error=error)
     print(f"TileLang HTML report  {directory / 'graphs.html'}")
 
 
@@ -182,15 +203,7 @@ class Recorder:
             return
         first = not self.report.debug_report_path
         self.write_report("../graphs.html")
-        summaries = []
-        for p in sorted(self.root.glob("graph-*/summary.json")):
-            try:
-                entry = json.loads(p.read_text())
-            except (OSError, ValueError):
-                continue
-            if isinstance(entry, dict) and entry.get("format") == 1 and entry.get("directory") == p.parent.name and "rows" in entry:
-                summaries.append(entry)
-        index(self.root, summaries)
+        _update_index(self.root)
         if first:
             print(f"TileLang HTML report  {self.report.debug_report_path}")
 
@@ -242,10 +255,9 @@ class Recorder:
         )
         _json(self.directory / "report.json", data)
         _json(self.directory / "summary.json", summary)
-        (self.directory / "run.log").write_text(
-            "\n".join(str(e) for r in self.partitions.values() for v in r["versions"] for e in v["events"] + v["warnings"])
-        )
+        events = (str(e) for r in self.partitions.values() for v in r["versions"] for e in v["events"] + v["warnings"])
+        atomic_write(self.directory / "run.log", "\n".join(events))
         path = self.directory / "index.html"
-        path.write_text(detail(data, self.directory, home))
+        atomic_write(path, detail(data, self.directory, home))
         self.report.debug_report_path = str(path)
         return summary

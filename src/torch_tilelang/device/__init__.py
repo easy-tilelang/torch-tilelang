@@ -14,6 +14,12 @@ class Schedule:
     cores: int = 56
     threads: int = 256
     width: int = 4
+    column_spans: tuple = ()
+
+    def for_device(self, nodes, device):
+        from .reduce import column_spans
+
+        return replace(self, column_spans=column_spans(nodes, device))
 
 
 def alternatives(nodes, schedule):
@@ -41,12 +47,15 @@ def signature(group):
 
 def emit(group, schedule):
     ops = {v.op for v in group.nodes}
+    options = {}
     if ops <= MAP:
         from . import vector as backend
     elif ops & MATRIX:
         from . import matrix as backend
     elif ops & REDUCE:
         from . import reduce as backend
+
+        options["column_spans"] = schedule.column_spans
     elif "normalize" in ops:
         from . import normalize as backend
     else:
@@ -60,7 +69,7 @@ def emit(group, schedule):
     if "bag" in ops:
         work = sum(ceil(v.spec.size / schedule.width) for v in group.outputs)
         cores = min(cores, max(len(group.outputs), ceil(work / schedule.threads)))
-    program = backend.emit(group, cores, schedule.threads, schedule.width)
+    program = backend.emit(group, cores, schedule.threads, schedule.width, **options)
     names = {"mul": "multiply", "sub": "subtract", "div": "divide", "cat": "concatenate", "mm": "matmul", "amax": "max"}
     symbol = names.get(group.root.op, group.root.op)
     if len(group.nodes) > 1:

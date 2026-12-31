@@ -41,6 +41,8 @@ def validate_inputs(inputs, *, require_npu=True):
             devices.add(x.device)
     if len(devices) > 1:
         raise UnsupportedGraphError("all floating inputs must be on the same device")
+    if require_npu and not devices:
+        raise UnsupportedGraphError("Ascend graph execution requires at least one NPU input to select the device")
     return next(iter(devices), torch.device("cpu"))
 
 
