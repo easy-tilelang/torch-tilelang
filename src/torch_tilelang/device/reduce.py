@@ -68,6 +68,7 @@ def _short(data, src, base, extent, cols, width, maximum=None):
 _CHUNK = 16384
 _COLUMN_GROUP = 16
 _COLUMN_STEPS = 1024
+_COLUMN_TILE = 16
 
 
 def _column_sum(node):
@@ -143,7 +144,84 @@ def _lane_offset(lane, stride):
     return offset
 
 
-def _chunked(group, node, extent, cols, cores, threads):
+def _tiled_columns(group, node, extent, cols, cores, lanes, lane_rows, stride):
+    """Coalesce adjacent columns without changing the addition tree for each output."""
+    src = node.args[0]
+    tile = _COLUMN_TILE
+    tasks = src.spec.size // extent // tile
+    rounds = ceil(tasks / cores)
+    span = lane_rows * stride
+    groups, tail = divmod(extent, lane_rows)
+    # One thread per partial sum in the final reduction. The shared tile
+    # transposes the work from adjacent loads to consecutive lanes per column.
+    parallel_cols = 512 // lanes
+
+    @T.prim_func
+    def tiled():
+        data, outputs = vector.buffers(group)
+        with T.Kernel(cores) as block:
+            scratch = T.alloc_shared((lanes, tile), "float32")
+            with T.SimtVF(threads=lanes * parallel_cols):
+                for step in T.serial(rounds):
+                    item = vector.step_index(step, rounds * cores * tile * extent) * cores + block
+                    if item < tasks:
+                        dst = item * tile
+                        for j, c in T.Parallel(lanes, tile // 2, coalesced_width=T.int32(1)):
+                            # A tile may straddle batches, but each pair stays in one row.
+                            col = dst + c * 2
+                            base = col // cols * extent * cols + col % cols
+                            if j < groups:
+                                row = j // stride * span + _lane_offset(j, stride)
+                                xs = _short(data, src, base + row * cols, lane_rows, cols * stride, 2)
+                                for k in (0, 1):
+                                    scratch[j, c * 2 + k] = xs[k]
+                            elif tail and j == groups:
+                                last = _short(data, src, base + groups * lane_rows * cols, tail, cols, 2)
+                                for k in (0, 1):
+                                    scratch[j, c * 2 + k] = last[k]
+                            else:
+                                for k in (0, 1):
+                                    scratch[j, c * 2 + k] = T.float32(0)
+                        for start in T.serial(tile // parallel_cols):
+                            part = T.alloc_fragment((parallel_cols, lanes), "float32")
+                            total = T.alloc_fragment((parallel_cols,), "float32")
+                            for c, j in T.Parallel(parallel_cols, lanes, coalesced_width=T.int32(1)):
+                                part[c, j] = scratch[j, start * parallel_cols + c]
+                            T.reduce_sum(part, total, dim=1)
+                            for c in T.Parallel(parallel_cols):
+                                result = _mean(total[c], node, extent) if node.op == "mean" else total[c]
+                                _finish(group, data, outputs, node, dst + start * parallel_cols + c, (result,))
+
+    return vector.schedule(tiled, "column_reduce", 2)
+
+
+def _row_sum_width(group, node, extent, cols, width):
+    # Preserve the scalar reducer's assignment of up to eight adjacent
+    # bytes per lane. A fused cast still reads its input's storage type.
+    if cols != 1 or node.op not in ("sum", "mean") or extent % 2:
+        return 1
+    src = node.args[0]
+    if src not in group.inputs and src.op == "cast":
+        src = src.args[0]
+    if src not in group.inputs:
+        return 1
+    lanes = 2 if src.spec.dtype == "float32" or extent % 4 else 4
+    return lanes if width >= lanes else 1
+
+
+@T.macro
+def _row_sum_step(data, src, offset, count, width, total):
+    # Pack only the loads. Keep the original order of the FP32 additions.
+    partial = T.alloc_reducer((1,), "float32", op="sum")
+    T.reducer_init(partial, total[0])
+    for j in T.Parallel(count // width, coalesced_width=T.int32(1)):
+        xs = _read(data, src, offset + j * width, width)
+        for k in tuple(range(width)):
+            T.reducer_update(partial[0], xs[k])
+    T.finalize_reducer(partial, total)
+
+
+def _chunked(group, node, extent, cols, cores, threads, width):
     """Accumulate bounded FP32 partial sums in parallel, then combine the chunks."""
     src = node.args[0]
     tasks = src.spec.size // extent
@@ -160,10 +238,23 @@ def _chunked(group, node, extent, cols, cores, threads):
     groups = ceil(chunk / lane_rows)
     tail = extent % lane_rows
     threads = min(threads, max(32, 1 << (groups - 1).bit_length()))
+    if (
+        column_sum
+        and cols >= 32
+        and cols % 2 == 0
+        and width >= 2
+        and chunks == 1
+        and threads in (128, 256)
+        and tasks >= cores * _COLUMN_TILE
+        and tasks % _COLUMN_TILE == 0
+    ):
+        return _tiled_columns(group, node, extent, cols, cores, threads, lane_rows, stride)
     softmax = node.op == "softmax"
     rms = node.op == "rms_norm"
     weight = node.args[1] if rms and len(node.args) > 1 else None
     expand = node.spec.size != group.root.spec.size
+    row_width = _row_sum_width(group, node, extent, cols, width)
+    full_chunks, remaining = divmod(extent, chunk)
     padded = rounds * blocks * extent + (chunks * chunk - extent) * cols
     # Rounding the final chunk can bring the loop domain up to 2**31.
     step_dtype = "uint32" if chunks * chunk * cols >= 2**31 else "int32"
@@ -188,22 +279,28 @@ def _chunked(group, node, extent, cols, cores, threads):
                                         x = _read(data, src, base + row * cols, 1)[0]
                                         T.reducer_update(peak[0], x)
                             T.finalize_reducer(peak, maximum)
-                        partial = T.alloc_reducer((1,), "float32", op="sum")
                         total = T.alloc_fragment((1,), "float32")
                         for j in T.Parallel(1):
                             total[j] = T.float32(0)
-                        for step in T.serial(chunks):
-                            T.reducer_init(partial, total[0])
-                            for j in T.Parallel(groups):
-                                row = T.Cast(step_dtype, step) * chunk + j // stride * span
-                                if row + (span - 1) < extent:
-                                    x = _short(data, src, base + (row + _lane_offset(j, stride)) * cols, lane_rows, cols * stride, 1)[0]
-                                    term = T.exp(x - maximum[0]) if softmax else x * x if rms else x
-                                    T.reducer_update(partial[0], term)
-                                if tail and row == extent - tail:
-                                    last = _short(data, src, base + row * cols, tail, cols, 1)[0]
-                                    T.reducer_update(partial[0], last)
-                            T.finalize_reducer(partial, total)
+                        if row_width > 1:
+                            for step in T.serial(full_chunks):
+                                _row_sum_step(data, src, base + step * chunk, chunk, row_width, total)
+                            if remaining:
+                                _row_sum_step(data, src, base + (extent - remaining), remaining, row_width, total)
+                        else:
+                            partial = T.alloc_reducer((1,), "float32", op="sum")
+                            for step in T.serial(chunks):
+                                T.reducer_init(partial, total[0])
+                                for j in T.Parallel(groups):
+                                    row = T.Cast(step_dtype, step) * chunk + j // stride * span
+                                    if row + (span - 1) < extent:
+                                        x = _short(data, src, base + (row + _lane_offset(j, stride)) * cols, lane_rows, cols * stride, 1)[0]
+                                        term = T.exp(x - maximum[0]) if softmax else x * x if rms else x
+                                        T.reducer_update(partial[0], term)
+                                    if tail and row == extent - tail:
+                                        last = _short(data, src, base + row * cols, tail, cols, 1)[0]
+                                        T.reducer_update(partial[0], last)
+                                T.finalize_reducer(partial, total)
                         if softmax or rms or expand:
                             for step in T.serial(chunks):
                                 for j in T.Parallel(chunk):
@@ -225,7 +322,7 @@ def _chunked(group, node, extent, cols, cores, threads):
                                 result = _mean(total[j], node, extent) if node.op == "mean" else total[j]
                                 _finish(group, data, outputs, node, dst, (result,))
 
-    return vector.schedule(chunked, "column_reduce" if cols > 1 else "row_reduce", 1)
+    return vector.schedule(chunked, "column_reduce" if cols > 1 else "row_reduce", row_width)
 
 
 @T.macro
@@ -443,7 +540,7 @@ def emit(group: Group, cores, threads=256, width=4, *, column_spans=()):
     # to occupy at least one quarter of the cores with packed sums.
     wide = cols >= 32 * width and prod(shape) // extent >= cores * 8 * min(width, 2)
     if node.op != "amax" and extent > (_CHUNK if cols == 1 or wide else _COLUMN_STEPS):
-        return _chunked(group, node, extent, cols, cores, threads)
+        return _chunked(group, node, extent, cols, cores, threads, width)
     key = _column_sum(node)
     span = dict(column_spans).get(key, _COLUMN_GROUP) if key else 1
     if wide and extent > _COLUMN_STEPS and node.op in ("sum", "mean"):

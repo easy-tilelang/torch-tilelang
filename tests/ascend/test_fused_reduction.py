@@ -57,7 +57,11 @@ _CASES = pytest.mark.parametrize(
         pytest.param(
             lambda x, w: torch.relu((x * w).sum(1)), [((2, 1025, 5), _FP), ((2, 1025, 1), _FP)], "column_reduce", id="long-weighted-sum"
         ),
+        pytest.param(
+            lambda x, w: torch.relu((x * w).sum(1)), [((16, 2049, 64), _FP), ((16, 2049, 1), _FP)], "column_reduce", id="tiled-weighted-sum"
+        ),
         pytest.param(lambda x: x * x.mean(-1, keepdim=True), [((2, 16385), _FP)], "row_reduce", id="long-row-broadcast"),
+        pytest.param(lambda x: x * x.mean(-1, keepdim=True), [((2, 17408), _FP)], "row_reduce", id="packed-row-broadcast"),
         pytest.param(
             weighted_sum,
             [((1, 3, 5), _FP), ((1, 1, 5), _FP), ((1, 3, 5), _FP)],

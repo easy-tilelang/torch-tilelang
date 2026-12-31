@@ -118,6 +118,8 @@ def test_long_accumulation_on_first_call_and_reuse(target, shape, dim, random):
         ((4, 2048, 64), (0, 1, 16)),
         ((4, 2048, 64), (0, 1, 256)),
         ((4, 2048, 64), (0, 62, 63)),
+        ((256, 2048, 112), (0, 16, 17)),
+        ((128, 2048, 96), (0, 62, 63)),
         ((4, 8192, 256), (0, 16, 4096)),
         ((4, 8192, 256), (0, 128, 256)),
         ((2, 65536, 4), (0, 1, 256)),
@@ -139,6 +141,27 @@ def test_column_cancellation_on_first_call_and_reuse(target, shape, indices):
     x[:, indices] = rows.repeat(1, shape[-1] // 4)
     x[1::2].neg_()
     _check_sum_and_mean(target, x.npu(), 1, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape,width",
+    [((256, 2048, 112), 2), ((4, 2048, 64), 1), ((64, 2048, 63), 1), ((17, 2048, 62), 1), ((64, 4097, 112), 1)],
+)
+def test_column_pair_loads_require_complete_output_tiles(shape, width):
+    kernel = single(lambda x: x.sum(1), (torch.empty(shape, device="meta"),))
+    assert int(kernel.attrs["tl.graph_vector_width"]) == width
+
+
+@tilelang.testing.requires_ascend
+@runtime_targets
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_column_tile_crosses_batches_with_incomplete_row_group(target, dtype):
+    # A 16-column tile spans two batches. Give the first and last rows
+    # independent batch and column markers so a misplaced pair is visible.
+    x = torch.zeros((32, 2049, 62), dtype=dtype)
+    x[:, 0] = torch.arange(32)[:, None]
+    x[:, -1] = torch.arange(62)
+    _check_sum_and_mean(target, x.npu(), 1, rtol=1e-6, atol=0)
 
 
 @tilelang.testing.requires_ascend
